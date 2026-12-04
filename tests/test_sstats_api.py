@@ -521,6 +521,98 @@ class SStatsTests(unittest.TestCase):
         self.assertIn("LeagueId=991", "\n".join(logs))
         self.assertTrue(cache_put.called)
 
+    @patch.object(sstats, "_sstats_timezone")
+    @patch.object(sstats, "cache_get")
+    @patch.object(sstats, "_sstats_league_catalog", return_value=[])
+    def test_history_coverage_checks_only_selected_numeric_leagues_and_fresh_ft_cache(
+        self, _catalog, cache_get, timezone_mock
+    ):
+        from datetime import datetime
+        timezone_mock.return_value = (datetime(2026, 12, 4, 12, 0), 3)
+        fixtures = [
+            {
+                "League": "League A", "Div": "D_A",
+                "sstats_league_id": "101", "sstats_game_id": 1,
+                "market_odds": {"П1": 1.8},
+            },
+            {
+                "League": "League B", "Div": "D_B",
+                "sstats_league_id": "102", "sstats_game_id": 2,
+                "market_odds": {},
+            },
+            {
+                "League": "League B", "Div": "D_B",
+                "sstats_league_id": "102", "sstats_game_id": 3,
+                "market_odds": {},
+            },
+            {
+                "League": "League B", "Div": "D_B",
+                "sstats_league_id": "102", "sstats_game_id": 4,
+                "market_odds": {},
+            },
+            {
+                "League": "League C", "Div": "D_C",
+                "sstats_league_id": "103", "sstats_game_id": 5,
+                "market_odds": {"П1": 2.0},
+            },
+            {
+                "League": "League C", "Div": "D_C",
+                "sstats_league_id": "103", "sstats_game_id": 6,
+                "market_odds": {"П1": 2.1},
+            },
+            {
+                "League": "Unresolved Cup", "Div": "S_UNRESOLVED",
+                "sstats_league_id": "", "sstats_game_id": 7,
+                "market_odds": {},
+            },
+        ]
+
+        def cached_value(cache_key, _max_age):
+            if cache_key.endswith("_meta_v1"):
+                if "_103_D_C_" in cache_key:
+                    return {"count": 12}
+                if "_101_D_A_" in cache_key:
+                    return {"count": 0}
+            return None
+
+        cache_get.side_effect = cached_value
+        status = sstats.sstats_history_coverage_for_fixtures(
+            fixtures, "private-key", years_back=5, max_leagues=2,
+        )
+
+        self.assertEqual(status["selected_competitions"], 2)
+        self.assertEqual(status["skipped_leagues"], 1)
+        self.assertEqual(status["cached_with_rows"], 1)
+        self.assertEqual(status["cached_empty"], 1)
+        self.assertEqual(status["cached_ft_rows"], 12)
+        self.assertEqual(status["required_divisions"], ["D_C"])
+        self.assertEqual(status["cache_misses"], 0)
+        self.assertEqual(status["unresolved_rows"], 1)
+
+    @patch.object(sstats, "_sstats_timezone")
+    @patch.object(sstats, "cache_get", return_value=None)
+    def test_history_coverage_requests_refresh_only_for_missing_selected_cache(
+        self, cache_get, timezone_mock
+    ):
+        from datetime import datetime
+        timezone_mock.return_value = (datetime(2026, 12, 4, 12, 0), 3)
+        fixtures = [{
+            "League": "Premier League",
+            "Div": "S_101",
+            "sstats_league_id": "101",
+            "sstats_game_id": 10,
+            "market_odds": {"П1": 1.9},
+        }]
+
+        status = sstats.sstats_history_coverage_for_fixtures(
+            fixtures, "private-key", years_back=5, max_leagues=30,
+        )
+
+        self.assertEqual(status["selected_competitions"], 1)
+        self.assertEqual(status["cache_misses"], 1)
+        self.assertEqual(status["required_divisions"], [])
+        self.assertEqual(status["cached_empty"], 0)
+
     @patch.object(sstats, "_sstats_request")
     @patch.object(sstats, "_sstats_timezone")
     @patch.object(sstats, "cache_put")
