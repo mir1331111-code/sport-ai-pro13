@@ -3744,6 +3744,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 f"FT в свежем кэше={int(sstats_history_status.get('cached_ft_rows') or 0)}, "
                 f"пустых ответов={int(sstats_history_status.get('cached_empty') or 0)}, "
                 f"кэш нужно обновить={int(sstats_history_status.get('cache_misses') or 0)}, "
+                f"разрешено по каталогу={int(sstats_history_status.get('resolved_rows') or 0)}, "
                 f"без LeagueId={int(sstats_history_status.get('unresolved_rows') or 0)}, "
                 f"неоднозначных={int(sstats_history_status.get('ambiguous_rows') or 0)}, "
                 f"за лимитом={int(sstats_history_status.get('skipped_leagues') or 0)}. "
