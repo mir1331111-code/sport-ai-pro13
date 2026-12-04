@@ -484,7 +484,8 @@ class SStatsTests(unittest.TestCase):
             if str(call.args[0]).endswith("_meta_v1")
         ]
         self.assertTrue(meta_calls)
-        self.assertEqual(meta_calls[-1].args[1], {"count": 1})
+        self.assertEqual(meta_calls[-1].args[1]["count"], 1)
+        self.assertGreater(meta_calls[-1].args[1]["expires_at"], 0)
 
     @patch.object(sstats, "_sstats_request")
     @patch.object(sstats, "_sstats_timezone")
@@ -576,9 +577,9 @@ class SStatsTests(unittest.TestCase):
         def cached_value(cache_key, _max_age):
             if cache_key.endswith("_meta_v1"):
                 if "_103_D_C_" in cache_key:
-                    return {"count": 12}
+                    return {"count": 12, "expires_at": 9999999999}
                 if "_101_D_A_" in cache_key:
-                    return {"count": 0}
+                    return {"count": 0, "expires_at": 9999999999}
             return None
 
         cache_get.side_effect = cached_value
