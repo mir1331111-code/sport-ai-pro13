@@ -479,6 +479,12 @@ class SStatsTests(unittest.TestCase):
         self.assertIn("LeagueId=991", joined_logs)
         self.assertIn("Div=S_TEST991", joined_logs)
         self.assertIn("источник=API", joined_logs)
+        meta_calls = [
+            call for call in cache_put.call_args_list
+            if str(call.args[0]).endswith("_meta_v1")
+        ]
+        self.assertTrue(meta_calls)
+        self.assertEqual(meta_calls[-1].args[1], {"count": 1})
 
     @patch.object(sstats, "_sstats_request")
     @patch.object(sstats, "_sstats_timezone")
