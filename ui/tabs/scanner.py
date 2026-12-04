@@ -89,6 +89,55 @@ from ui.scanner_engine import (
     _train_engine, _shared_engine_cache, _load_engine, has_cached_engine,
 )
 
+def _repeated_probability_vector_diagnostic(cards, *, precision=3):
+    """Report a dominant repeated raw 1X2 vector without changing any forecast or gate."""
+    buckets = {}
+    total = 0
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        raw = card.get("raw_model_probabilities")
+        if isinstance(raw, dict):
+            values = (raw.get("H"), raw.get("D"), raw.get("A"))
+        else:
+            values = (card.get("p1"), card.get("px"), card.get("p2"))
+        try:
+            vector = tuple(float(value) for value in values)
+        except (TypeError, ValueError):
+            continue
+        if (
+            any(not math.isfinite(value) or value < 0 or value > 1 for value in vector)
+            or not 0.98 <= sum(vector) <= 1.02
+        ):
+            continue
+        key = tuple(round(value, max(0, int(precision))) for value in vector)
+        entry = buckets.setdefault(key, {"count": 0, "vector": vector})
+        entry["count"] += 1
+        total += 1
+
+    if not buckets or total == 0:
+        return None
+    repeated = max(buckets.values(), key=lambda item: item["count"])
+    share = repeated["count"] / total
+    if repeated["count"] < 3 or share < 0.25:
+        return {
+            "total": total,
+            "unique_vectors": len(buckets),
+            "dominant_count": repeated["count"],
+            "dominant_share": share,
+            "vector": repeated["vector"],
+            "warning": False,
+        }
+    return {
+        "total": total,
+        "unique_vectors": len(buckets),
+        "dominant_count": repeated["count"],
+        "dominant_share": share,
+        "vector": repeated["vector"],
+        "warning": True,
+    }
+
+
 def _recheck_value_after_priority_context(
     card, refreshed_context, *, bank=None, context_store=None,
 ):
@@ -3708,7 +3757,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     sstats_history_rows = sstats_historical_matches_for_fixtures(
                         rows, sstats_key, years_back=5,
                         max_leagues=history_league_limit, logs=logs,
-                        force_refresh=explicit_history_refresh,
+                        force_refresh=bool(explicit_history_refresh or explicit_team_history_refresh),
                     )
                 except Exception as exc:
                     logs.append(
@@ -4958,6 +5007,30 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             except Exception as snapshot_exc:
                 logs.append(
                     f"⚠️ Финальное обновление карточки не записано: {type(snapshot_exc).__name__}."
+                )
+
+        vector_diagnostic = _repeated_probability_vector_diagnostic(cards)
+        if vector_diagnostic is not None:
+            dominant = vector_diagnostic["vector"]
+            diagnostic_text = (
+                f"{dominant[0]:.1%}/{dominant[1]:.1%}/{dominant[2]:.1%}"
+            )
+            if vector_diagnostic["warning"]:
+                logs.append(
+                    "⚠️ Повторяющийся сырой 1X2-вектор: "
+                    f"{vector_diagnostic['dominant_count']}/{vector_diagnostic['total']} матчей "
+                    f"({vector_diagnostic['dominant_share']:.0%}) имеют примерно "
+                    f"{diagnostic_text}; уникальных векторов "
+                    f"{vector_diagnostic['unique_vectors']}. Проверь полноту истории "
+                    "SStats и соответствие LeagueId/Div. Прогнозы и Value-гейты не изменены."
+                )
+            else:
+                logs.append(
+                    "✅ Диагностика 1X2: "
+                    f"{vector_diagnostic['unique_vectors']} разных векторов на "
+                    f"{vector_diagnostic['total']} матчах; доминирующий вектор "
+                    f"{vector_diagnostic['dominant_count']}/{vector_diagnostic['total']} "
+                    f"({vector_diagnostic['dominant_share']:.0%})."
                 )
 
         # Persist both forecasters before the fixture starts. The ledger keeps the

@@ -927,6 +927,34 @@ def _sstats_league_text_key(value):
     return _norm_name(str(value or ""))
 
 
+def _sstats_country_key(value):
+    """Normalize common provider country aliases without conflating England and UK."""
+    key = _sstats_league_text_key(value)
+    aliases = {
+        "uae": "unitedarabemirates",
+        "unitedarabemirates": "unitedarabemirates",
+        "usa": "unitedstates",
+        "us": "unitedstates",
+        "unitedstatesofamerica": "unitedstates",
+        "unitedstates": "unitedstates",
+        "republicofkorea": "southkorea",
+        "korearepublic": "southkorea",
+        "southkorea": "southkorea",
+        "czechrepublic": "czechia",
+        "czechia": "czechia",
+        "turkiye": "turkey",
+        "turkey": "turkey",
+        "ivorycoast": "cotedivoire",
+        "cotedivoire": "cotedivoire",
+        "holland": "netherlands",
+        "thenetherlands": "netherlands",
+        "netherlands": "netherlands",
+        "russianfederation": "russia",
+        "russia": "russia",
+    }
+    return aliases.get(key, key)
+
+
 def _sstats_league_catalog(api_key: str, logs=None) -> list[dict]:
     """Fetch/cache the SStats league directory used to resolve fixture LeagueIds."""
     key = str(api_key or "").strip()
@@ -1034,13 +1062,13 @@ def _sstats_resolve_fixture_league_ids(fixtures, catalog, logs=None) -> dict[str
             unresolved += 1
             continue
         candidates = by_name.get(name_key, [])
-        country_key = _sstats_league_text_key(
+        country_key = _sstats_country_key(
             row.get("league_country") or row.get("country") or row.get("countryName")
         )
         if country_key:
             candidates = [
                 item for item in candidates
-                if _sstats_league_text_key(item.get("country")) == country_key
+                if _sstats_country_key(item.get("country")) == country_key
             ]
         candidate_ids = {str(item.get("id")) for item in candidates}
         if len(candidate_ids) != 1:
@@ -1052,6 +1080,15 @@ def _sstats_resolve_fixture_league_ids(fixtures, catalog, logs=None) -> dict[str
 
         league_id = next(iter(candidate_ids))
         row["sstats_league_id"] = league_id
+        selected_catalog_entry = next(
+            item for item in candidates if str(item.get("id") or "").strip() == league_id
+        )
+        catalog_country = str(selected_catalog_entry.get("country") or "").strip()
+        if catalog_country:
+            # Store the catalogue spelling as the canonical league country.
+            # This also lets the division resolver map known competitions such
+            # as England's Premier League back to their established Div codes.
+            row["league_country"] = catalog_country
         # Keep recognized major divisions (E0, I1, etc.) on their existing
         # validated archive. Unmapped competitions receive a stable ID namespace
         # so two countries with the same display label cannot share team history.
@@ -1605,6 +1642,20 @@ def sstats_historical_matches_for_fixtures(
     successful_competitions = 0
     cached_competitions = 0
     for item, rows, source, parser_counts in results:
+        if logs is not None:
+            if source == "api":
+                source_label = "API"
+            elif source == "cache":
+                source_label = "кэш 24ч"
+            else:
+                source_label = f"ошибка {source or 'unknown'}"
+            fetched_count = int(parser_counts.get("fetched") or 0) if isinstance(parser_counts, dict) else 0
+            accepted_count = int(parser_counts.get("accepted") or len(rows or [])) if isinstance(parser_counts, dict) else len(rows or [])
+            logs.append(
+                f"🏟 SStats FT: {item['league']} · LeagueId={item['league_id']} · "
+                f"Div={item['division']} · FT={len(rows or [])} · источник={source_label} · "
+                f"получено={fetched_count} · принято={accepted_count}."
+            )
         if source in {"api", "cache"}:
             successful_competitions += 1
             cached_competitions += int(source == "cache")
