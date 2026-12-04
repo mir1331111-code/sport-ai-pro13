@@ -23,7 +23,7 @@ try:
 except Exception:
     _HAS_RETRY = False
 
-from security import cache_get, cache_put
+from security import cache_get, cache_put, _cache_path
 from data.team_names import normalize_team
 
 
@@ -1130,6 +1130,18 @@ def _sstats_history_cache_meta_key(cache_key):
     return f"{cache_key}_meta_v1"
 
 
+def _sstats_history_cache_meta_value(cache_key, row_count):
+    """Keep sidecar expiry aligned with the actual FT cache file's mtime."""
+    try:
+        cached_at = os.path.getmtime(_cache_path(cache_key))
+    except OSError:
+        cached_at = datetime.now().timestamp()
+    return {
+        "count": max(0, int(row_count)),
+        "expires_at": float(cached_at) + 24 * 60 * 60,
+    }
+
+
 def sstats_history_coverage_for_fixtures(
     fixtures,
     api_key: str,
@@ -1227,9 +1239,12 @@ def sstats_history_coverage_for_fixtures(
         )
         meta_key = _sstats_history_cache_meta_key(cache_key)
         meta = cache_get(meta_key, 24 * 60 * 60)
-        if isinstance(meta, dict) and "count" in meta:
+        if isinstance(meta, dict) and "count" in meta and "expires_at" in meta:
             try:
                 row_count = max(0, int(meta.get("count") or 0))
+                meta_expiry = float(meta.get("expires_at") or 0)
+                if meta_expiry <= now.timestamp():
+                    row_count = -1
             except (TypeError, ValueError, OverflowError):
                 row_count = -1
         else:
@@ -1241,7 +1256,10 @@ def sstats_history_coverage_for_fixtures(
             cached_rows = cache_get(cache_key, 24 * 60 * 60)
             if isinstance(cached_rows, list):
                 row_count = len(cached_rows)
-                cache_put(meta_key, {"count": row_count})
+                cache_put(
+                    meta_key,
+                    _sstats_history_cache_meta_value(cache_key, row_count),
+                )
             else:
                 cache_misses += 1
                 continue
@@ -1609,9 +1627,6 @@ def sstats_historical_matches_for_fixtures(
         meta_key = _sstats_history_cache_meta_key(cache_key)
         cached = None if force_refresh else cache_get(cache_key, 24 * 60 * 60)
         if isinstance(cached, list):
-            # Maintain the compact freshness/count marker for cache entries
-            # created before the cache-aware training gate was introduced.
-            cache_put(meta_key, {"count": len(cached)})
             return item, cached, "cache", {
                 "fetched": len(cached), "accepted": len(cached),
             }
@@ -1765,7 +1780,10 @@ def sstats_historical_matches_for_fixtures(
         # cache_get enforces the 24-hour freshness window; cache_put writes
         # the atomic payload and intentionally has no TTL argument.
         cache_put(cache_key, normalized)
-        cache_put(meta_key, {"count": len(normalized)})
+        cache_put(
+            meta_key,
+            _sstats_history_cache_meta_value(cache_key, len(normalized)),
+        )
         return item, normalized, "api", parser_counts
 
     results = []
