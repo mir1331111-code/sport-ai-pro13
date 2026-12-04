@@ -1609,6 +1609,9 @@ def sstats_historical_matches_for_fixtures(
         meta_key = _sstats_history_cache_meta_key(cache_key)
         cached = None if force_refresh else cache_get(cache_key, 24 * 60 * 60)
         if isinstance(cached, list):
+            # Maintain the compact freshness/count marker for cache entries
+            # created before the cache-aware training gate was introduced.
+            cache_put(meta_key, {"count": len(cached)})
             return item, cached, "cache", {
                 "fetched": len(cached), "accepted": len(cached),
             }
