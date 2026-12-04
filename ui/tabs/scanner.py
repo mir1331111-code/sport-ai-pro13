@@ -30,6 +30,7 @@ from model.scan_ledger import ScanLedger
 from data.sources import (load_seasonal, season_str, fdorg_matches, fdorg_match_result,
                           parse_date, tsdb_matches, espn_matches,
                           sstats_upcoming_matches, sstats_historical_matches_for_fixtures,
+                          sstats_history_coverage_for_fixtures,
                           sstats_context_enrich, sstats_odds_fixture,
                           footballapi_xg_history, team_badge_url_by_id)
 from data.fixture_merge import (
@@ -3689,19 +3690,37 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             for item in rows
             if isinstance(item, dict) and str(item.get("Div") or "").strip()
         ))
-        # A fitted model is not ready for this scan merely because it exists:
-        # every SStats competition in the slate must have actual historical
-        # league observations. Otherwise the Poisson model can emit the same
-        # prior-only 42/29/29 distribution for unrelated teams indefinitely.
-        sstats_history_divisions = list(dict.fromkeys(
-            str(item.get("Div") or "").strip()
-            for item in rows
-            if (
-                isinstance(item, dict)
-                and item.get("sstats_game_id") not in (None, "")
-                and str(item.get("Div") or "").strip()
+        # Only numeric LeagueId/Div pairs actually selected by the SStats history
+        # loader can gate model-cache reuse. Unresolved fixtures and competitions
+        # beyond the configured history limit remain forecast-only; they must not
+        # force a full archive check/retrain on every ordinary scan.
+        history_league_limit = _runtime_int(
+            "sstats_history_max_leagues",
+            "SSTATS_HISTORY_MAX_LEAGUES",
+            default=30,
+            minimum=1,
+        )
+        sstats_history_status = (
+            sstats_history_coverage_for_fixtures(
+                rows, sstats_key, years_back=5,
+                max_leagues=history_league_limit,
             )
-        ))
+            if sstats_key else {
+                "selected_competitions": 0,
+                "required_divisions": [],
+                "cache_misses": 0,
+                "cached_with_rows": 0,
+                "cached_empty": 0,
+                "cached_ft_rows": 0,
+                "skipped_leagues": 0,
+                "unresolved_rows": 0,
+                "ambiguous_rows": 0,
+                "resolved_rows": 0,
+            }
+        )
+        sstats_history_divisions = list(
+            sstats_history_status.get("required_divisions") or []
+        )
         model_cache_ready = has_cached_engine(
             matrix_n,
             footballapi_key=footballapi_key,
@@ -3710,8 +3729,26 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             required_divisions=sstats_history_divisions if sstats_key else None,
         )
         auto_team_history_refresh = bool(
-            sstats_key and sstats_history_divisions and not model_cache_ready
+            sstats_key
+            and int(sstats_history_status.get("selected_competitions") or 0) > 0
+            and (
+                int(sstats_history_status.get("cache_misses") or 0) > 0
+                or not model_cache_ready
+            )
         )
+        if sstats_key:
+            logs.append(
+                "📦 SStats history cache gate: "
+                f"выбрано числовых лиг={int(sstats_history_status.get('selected_competitions') or 0)}, "
+                f"с непустым FT-кэшем={int(sstats_history_status.get('cached_with_rows') or 0)}, "
+                f"FT в свежем кэше={int(sstats_history_status.get('cached_ft_rows') or 0)}, "
+                f"пустых ответов={int(sstats_history_status.get('cached_empty') or 0)}, "
+                f"кэш нужно обновить={int(sstats_history_status.get('cache_misses') or 0)}, "
+                f"без LeagueId={int(sstats_history_status.get('unresolved_rows') or 0)}, "
+                f"неоднозначных={int(sstats_history_status.get('ambiguous_rows') or 0)}, "
+                f"за лимитом={int(sstats_history_status.get('skipped_leagues') or 0)}. "
+                "Неопознанные и невыбранные лиги остаются forecast-only."
+            )
         refresh_history = bool(
             explicit_history_refresh or explicit_team_history_refresh
             or auto_team_history_refresh or not model_cache_ready
@@ -3748,12 +3785,6 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     # sstats_historical_matches_for_fixtures resolves missing IDs
                     # from the exact Leagues catalogue before applying this limit.
                     # Do not cap it by the IDs present in the initial fixture payload.
-                    history_league_limit = _runtime_int(
-                        "sstats_history_max_leagues",
-                        "SSTATS_HISTORY_MAX_LEAGUES",
-                        default=30,
-                        minimum=1,
-                    )
                     sstats_history_rows = sstats_historical_matches_for_fixtures(
                         rows, sstats_key, years_back=5,
                         max_leagues=history_league_limit, logs=logs,
