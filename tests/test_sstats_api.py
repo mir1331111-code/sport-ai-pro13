@@ -148,6 +148,29 @@ class SStatsTests(unittest.TestCase):
         self.assertEqual(report["ambiguous"], 1)
         self.assertEqual(fixtures[0]["sstats_league_id"], "")
 
+    def test_league_catalog_country_aliases_resolve_and_store_canonical_country(self):
+        fixtures = [{
+            "League": "Pro League",
+            "league_country": "UAE",
+            "Div": "S_OLD_LABEL",
+            "sstats_league_id": "",
+        }]
+        catalog = [{
+            "id": "741",
+            "name": "Pro League",
+            "country": "United Arab Emirates",
+        }]
+
+        report = sstats._sstats_resolve_fixture_league_ids(fixtures, catalog)
+
+        self.assertEqual(report["resolved"], 1)
+        self.assertEqual(fixtures[0]["sstats_league_id"], "741")
+        self.assertEqual(fixtures[0]["league_country"], "United Arab Emirates")
+        self.assertEqual(
+            fixtures[0]["Div"],
+            "S_" + sstats.hashlib.sha1(b"sstats-league:741").hexdigest()[:10].upper(),
+        )
+
     @patch.object(sstats, "_sstats_request")
     @patch.object(sstats, "cache_put")
     @patch.object(sstats, "cache_get", return_value=None)
@@ -451,7 +474,52 @@ class SStatsTests(unittest.TestCase):
         self.assertEqual(params["To"], "2026-11-19")
         self.assertEqual(params["From"], "2021-11-20")
         self.assertTrue(cache_put.called)
-        self.assertIn("1 FT-матчей", "\n".join(logs))
+        joined_logs = "\n".join(logs)
+        self.assertIn("1 FT-матчей", joined_logs)
+        self.assertIn("LeagueId=991", joined_logs)
+        self.assertIn("Div=S_TEST991", joined_logs)
+        self.assertIn("источник=API", joined_logs)
+
+    @patch.object(sstats, "_sstats_request")
+    @patch.object(sstats, "_sstats_timezone")
+    @patch.object(sstats, "cache_put")
+    @patch.object(sstats, "cache_get", return_value=[{"cached": "empty-old-history"}])
+    def test_force_refresh_bypasses_cached_empty_league_history(
+        self, cache_get, cache_put, timezone_mock, request_mock
+    ):
+        from datetime import datetime
+        timezone_mock.return_value = (datetime(2026, 11, 19, 12, 0), 3)
+        request_mock.return_value = _Response(200, {
+            "status": "success",
+            "data": [{
+                "id": 5,
+                "date": "2026-05-01T18:00:00",
+                "status": 8,
+                "homeTeam": {"name": "Home FC"},
+                "awayTeam": {"name": "Away FC"},
+                "homeResult": 2,
+                "awayResult": 0,
+            }],
+        })
+
+        logs = []
+        rows = sstats.sstats_historical_matches_for_fixtures(
+            [{
+                "sstats_league_id": "991",
+                "Div": "S_TEST991",
+                "League": "Local Premier League",
+            }],
+            "private-api-key",
+            logs=logs,
+            force_refresh=True,
+        )
+
+        cache_get.assert_not_called()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["FTHG"], 2)
+        self.assertEqual(request_mock.call_args.kwargs["params"]["LeagueId"], "991")
+        self.assertIn("LeagueId=991", "\n".join(logs))
+        self.assertTrue(cache_put.called)
 
     @patch.object(sstats, "_sstats_request")
     @patch.object(sstats, "_sstats_timezone")
