@@ -23,7 +23,7 @@ try:
 except Exception:
     _HAS_RETRY = False
 
-from security import cache_get, cache_put
+from security import cache_get, cache_put, _cache_path
 from data.team_names import normalize_team
 
 
@@ -1118,6 +1118,173 @@ def _sstats_resolve_fixture_league_ids(fixtures, catalog, logs=None) -> dict[str
     return report
 
 
+
+def _sstats_history_cache_key(league_id, division, from_text, to_text, token_tag):
+    return (
+        f"sstats_history_v1_{league_id}_{division}_"
+        f"{from_text}_{to_text}_{token_tag}"
+    )
+
+
+def _sstats_history_cache_meta_key(cache_key):
+    return f"{cache_key}_meta_v1"
+
+
+def _sstats_history_cache_meta_value(cache_key, row_count):
+    """Keep sidecar expiry aligned with the actual FT cache file's mtime."""
+    try:
+        cached_at = os.path.getmtime(_cache_path(cache_key))
+    except OSError:
+        cached_at = datetime.now().timestamp()
+    return {
+        "count": max(0, int(row_count)),
+        "expires_at": float(cached_at) + 24 * 60 * 60,
+    }
+
+
+def sstats_history_coverage_for_fixtures(
+    fixtures,
+    api_key: str,
+    *,
+    years_back: int = 5,
+    max_leagues: int = 30,
+) -> dict:
+    """Return the cache-backed set of SStats leagues that should gate model reuse.
+
+    Only competitions that have a numeric LeagueId are eligible. The same
+    fixture/price ranking and league limit as the historical loader are used.
+    A fresh empty FT response is not repeatedly treated as missing history.
+    """
+    key = str(api_key or "").strip()
+    if not key or not isinstance(fixtures, (list, tuple)) or not fixtures:
+        return {
+            "selected_competitions": 0,
+            "required_divisions": [],
+            "cache_misses": 0,
+            "cached_with_rows": 0,
+            "cached_empty": 0,
+            "cached_ft_rows": 0,
+            "skipped_leagues": 0,
+            "unresolved_rows": 0,
+            "ambiguous_rows": 0,
+            "resolved_rows": 0,
+        }
+
+    try:
+        year_span = max(1, min(8, int(years_back)))
+    except (TypeError, ValueError, OverflowError):
+        year_span = 5
+    try:
+        league_limit = max(1, min(60, int(max_leagues)))
+    except (TypeError, ValueError, OverflowError):
+        league_limit = 60
+
+    now, _timezone_offset = _sstats_timezone()
+    to_date = now.date()
+    from_date = to_date - timedelta(days=365 * year_span)
+    from_text, to_text = from_date.isoformat(), to_date.isoformat()
+    token_tag = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+    fixtures = list(fixtures)
+    missing_ids = [
+        row for row in fixtures
+        if isinstance(row, dict)
+        and not str(row.get("sstats_league_id") or "").strip().isdigit()
+        and str(row.get("League") or row.get("league") or "").strip()
+    ]
+    catalog_report = {
+        "resolved": 0, "ambiguous": 0, "unresolved": 0, "catalog_entries": 0,
+    }
+    if missing_ids:
+        catalog = _sstats_league_catalog(key, logs=None)
+        catalog_report = _sstats_resolve_fixture_league_ids(
+            fixtures, catalog, logs=None,
+        )
+
+    competitions = {}
+    for fixture in fixtures:
+        if not isinstance(fixture, dict):
+            continue
+        league_id = str(fixture.get("sstats_league_id") or "").strip()
+        division = str(fixture.get("Div") or "").strip()
+        if not league_id.isdigit() or not division:
+            continue
+        identity = (league_id, division)
+        item = competitions.setdefault(identity, {
+            "league_id": league_id,
+            "division": division,
+            "league": str(fixture.get("League") or division),
+            "fixtures": 0,
+            "priced": 0,
+        })
+        item["fixtures"] += 1
+        item["priced"] += int(bool(fixture.get("market_odds")))
+
+    ordered = sorted(
+        competitions.values(),
+        key=lambda item: (
+            -(item["fixtures"] + 2 * item["priced"]),
+            item["division"],
+            item["league_id"],
+        ),
+    )
+    selected = ordered[:league_limit]
+    required_divisions = []
+    cache_misses = cached_with_rows = cached_empty = cached_ft_rows = 0
+
+    for item in selected:
+        cache_key = _sstats_history_cache_key(
+            item["league_id"], item["division"],
+            from_text, to_text, token_tag,
+        )
+        meta_key = _sstats_history_cache_meta_key(cache_key)
+        meta = cache_get(meta_key, 24 * 60 * 60)
+        if isinstance(meta, dict) and "count" in meta and "expires_at" in meta:
+            try:
+                row_count = max(0, int(meta.get("count") or 0))
+                meta_expiry = float(meta.get("expires_at") or 0)
+                if meta_expiry <= now.timestamp():
+                    row_count = -1
+            except (TypeError, ValueError, OverflowError):
+                row_count = -1
+        else:
+            row_count = -1
+
+        if row_count < 0:
+            # One-time compatibility path for cache entries written before
+            # the compact metadata sidecar was introduced.
+            cached_rows = cache_get(cache_key, 24 * 60 * 60)
+            if isinstance(cached_rows, list):
+                row_count = len(cached_rows)
+                cache_put(
+                    meta_key,
+                    _sstats_history_cache_meta_value(cache_key, row_count),
+                )
+            else:
+                cache_misses += 1
+                continue
+
+        if row_count > 0:
+            cached_with_rows += 1
+            cached_ft_rows += row_count
+            required_divisions.append(item["division"])
+        else:
+            cached_empty += 1
+
+    return {
+        "selected_competitions": len(selected),
+        "required_divisions": list(dict.fromkeys(required_divisions)),
+        "cache_misses": cache_misses,
+        "cached_with_rows": cached_with_rows,
+        "cached_empty": cached_empty,
+        "cached_ft_rows": cached_ft_rows,
+        "skipped_leagues": max(0, len(ordered) - len(selected)),
+        "unresolved_rows": int(catalog_report.get("unresolved") or 0),
+        "ambiguous_rows": int(catalog_report.get("ambiguous") or 0),
+        "resolved_rows": int(catalog_report.get("resolved") or 0),
+    }
+
+
 def _sstats_division_for_game(
     game: dict, league_obj: dict, league_name: str,
 ) -> str:
@@ -1454,10 +1621,10 @@ def sstats_historical_matches_for_fixtures(
 
     def _fetch_competition(item):
         league_id = item["league_id"]
-        cache_key = (
-            f"sstats_history_v1_{league_id}_{item['division']}_"
-            f"{from_text}_{to_text}_{token_tag}"
+        cache_key = _sstats_history_cache_key(
+            league_id, item["division"], from_text, to_text, token_tag,
         )
+        meta_key = _sstats_history_cache_meta_key(cache_key)
         cached = None if force_refresh else cache_get(cache_key, 24 * 60 * 60)
         if isinstance(cached, list):
             return item, cached, "cache", {
@@ -1613,6 +1780,10 @@ def sstats_historical_matches_for_fixtures(
         # cache_get enforces the 24-hour freshness window; cache_put writes
         # the atomic payload and intentionally has no TTL argument.
         cache_put(cache_key, normalized)
+        cache_put(
+            meta_key,
+            _sstats_history_cache_meta_value(cache_key, len(normalized)),
+        )
         return item, normalized, "api", parser_counts
 
     results = []
