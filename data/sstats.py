@@ -1632,8 +1632,9 @@ def sstats_historical_matches_for_fixtures(
             }
 
         records = []
-        offsets = (0, 1000)
-        for offset in offsets:
+        # A 20-team league is about 380 matches a season. Five seasons need more
+        # than the first two pages; stop on a short page or at 6000 rows.
+        for offset in range(0, 6000, 1000):
             params = {
                 "LeagueId": league_id,
                 "From": from_text,

@@ -490,6 +490,47 @@ class SStatsTests(unittest.TestCase):
     @patch.object(sstats, "_sstats_request")
     @patch.object(sstats, "_sstats_timezone")
     @patch.object(sstats, "cache_put")
+    @patch.object(sstats, "cache_get", return_value=None)
+    def test_historical_loader_reads_past_the_first_two_thousand_matches(
+        self, _cache_get, _cache_put, timezone_mock, request_mock
+    ):
+        from datetime import datetime
+        timezone_mock.return_value = (datetime(2026, 11, 19, 12, 0), 3)
+
+        def page(offset_games, count, day):
+            return [{
+                "id": offset_games + index,
+                "date": f"2024-05-{day:02d}T18:00:00",
+                "status": 8,
+                "homeTeam": {"name": f"Home {offset_games + index}"},
+                "awayTeam": {"name": "Away FC"},
+                "homeResult": 1,
+                "awayResult": 0,
+            } for index in range(count)]
+
+        request_mock.side_effect = [
+            _Response(200, {"data": page(0, 1000, 1)}),
+            _Response(200, {"data": page(1000, 1000, 2)}),
+            _Response(200, {"data": page(2000, 2, 3)}),
+        ]
+        rows = sstats.sstats_historical_matches_for_fixtures(
+            [{
+                "sstats_league_id": "991",
+                "Div": "S_TEST991",
+                "League": "Local Premier League",
+            }],
+            "private-api-key",
+        )
+        self.assertEqual(request_mock.call_count, 3)
+        self.assertEqual(
+            [call.kwargs["params"]["Offset"] for call in request_mock.call_args_list],
+            [0, 1000, 2000],
+        )
+        self.assertEqual(len(rows), 2002)
+
+    @patch.object(sstats, "_sstats_request")
+    @patch.object(sstats, "_sstats_timezone")
+    @patch.object(sstats, "cache_put")
     @patch.object(sstats, "cache_get", return_value=[{"cached": "empty-old-history"}])
     def test_force_refresh_bypasses_cached_empty_league_history(
         self, cache_get, cache_put, timezone_mock, request_mock
