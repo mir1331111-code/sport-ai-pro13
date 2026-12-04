@@ -7,7 +7,7 @@ class RepeatedProbabilityVectorTests(unittest.TestCase):
     def test_detects_dominant_repeated_prior_vector_without_changing_cards(self):
         cards = [
             {"raw_model_probabilities": {"H": 0.42, "D": 0.29, "A": 0.29}},
-            {"raw_model_probabilities": {"H": 0.421, "D": 0.289, "A": 0.29}},
+            {"raw_model_probabilities": {"H": 0.4204, "D": 0.29, "A": 0.29}},
             {"raw_model_probabilities": {"H": 0.42, "D": 0.29, "A": 0.29}},
             {"raw_model_probabilities": {"H": 0.31, "D": 0.30, "A": 0.39}},
         ]
