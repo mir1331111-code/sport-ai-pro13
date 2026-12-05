@@ -1587,7 +1587,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             ai_forecast_count += 1
     pending_count = sum(1 for b in (D.get("bets") or []) if b.get("status") == "pending")
     k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("Матчи в последнем скане", len(previous_cards))
+    k1.metric("Матчи в последнем запуске", len(previous_cards))
     k2.metric("Прогнозы 1X2", model_forecast_count)
     k3.metric("Прогнозы ИИ", ai_forecast_count)
     k4.metric("С реальными кэфами", priced_count)
@@ -1600,12 +1600,21 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         last_from = str(last_scan_meta.get("date_from") or "—")
         last_to = str(last_scan_meta.get("date_to_inclusive") or last_from)
         last_analysed = int(last_scan_meta.get("analysed_matches") or 0)
-        st.caption(
-            f"Последний завершённый скан: {last_horizon} календарн. дн. "
-            f"({last_from} — {last_to}) · в окне проанализировано {last_analysed} матчей. "
-            "Изменение ползунка применяется только к следующему запуску; "
-            "сохранённые карточки предыдущего скана не меняются."
-        )
+        last_status = str(last_scan_meta.get("status") or "completed")
+        if last_status == "failed" and last_scan_meta.get("partial_run"):
+            st.warning(
+                f"Последний запуск прерван: {last_horizon} дн. "
+                f"({last_from} — {last_to}); в SQLite сохранено "
+                f"{len(D.get('cards') or [])} частичных карточек. "
+                "Показаны сохранённые результаты этого запуска, а не старый успешный скан."
+            )
+        else:
+            st.caption(
+                f"Последний завершённый скан: {last_horizon} календарн. дн. "
+                f"({last_from} — {last_to}) · в окне проанализировано {last_analysed} матчей. "
+                "Изменение ползунка применяется только к следующему запуску; "
+                "сохранённые карточки предыдущего скана не меняются."
+            )
     else:
         st.caption(
             "Ползунок задаёт горизонт следующего сканирования. "
@@ -3455,7 +3464,12 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 "обновление истории команд без market benchmark."
                 if explicit_team_history_refresh else
                 "обычный скан: полный market benchmark пропущен."
-            )
+            ),
+            (
+                f"🕒 Окно текущего запуска: {today_date.isoformat()} — "
+                f"{(today_date + timedelta(days=int(days) - 1)).isoformat()} · "
+                f"часовой пояс {getattr(scan_timezone, 'key', str(scan_timezone))}."
+            ),
         ]
 
         token = _runtime_secret("fdorg_token_input", "FDORG_TOKEN", "fdorg_token")
@@ -3481,7 +3495,9 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         # fixtures: keep those providers as failover only.
         if sstats_key:
             try:
-                sstats_rows = sstats_upcoming_matches(days, sstats_key, logs)
+                sstats_rows = sstats_upcoming_matches(
+                    days, sstats_key, logs, force_refresh=True,
+                )
                 source_counts["SStats"] = len(sstats_rows)
             except Exception as exc:
                 logs.append(f"⚠️ SStats fixtures/odds: {type(exc).__name__}")
@@ -5244,6 +5260,8 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         D2["cards"] = cards
         D2["report"] = logs
         D2["scan_meta"] = {
+            "status": "completed",
+            "partial_run": False,
             "scan_run_id": scan_run_id,
             "scan_started_at": scan_now.isoformat(),
             "scan_completed_at": datetime.now(scan_timezone).isoformat(),
@@ -5349,18 +5367,52 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             D2 = dict(st.session_state.get("data") or D)
             report = list(D2.get("report") or [])
             report.append(message)
-            D2["report"] = report[-100:]
-            st.session_state.data = D2
-            usage.set_local_data(D2)
-            try:
-                active_run = str(st.session_state.get("_active_scan_run_id") or "")
-                if active_run:
-                    ScanLedger(DB_FILE).mark_run_failed(active_run, message)
+            active_run = str(st.session_state.get("_active_scan_run_id") or "")
+            if active_run:
+                try:
+                    failed_ledger = ScanLedger(DB_FILE)
+                    failed_ledger.mark_run_failed(active_run, message)
+                    failed_run = next(
+                        (
+                            item for item in failed_ledger.runs(limit=20)
+                            if str(item.get("scan_run_id") or "") == active_run
+                        ),
+                        {},
+                    )
+                    partial_cards = failed_ledger.cards_for_run(active_run)
+                    if partial_cards:
+                        # The per-fixture cards were already committed to SQLite.
+                        # Load them into the visible app state instead of leaving
+                        # the previous successful scan on screen after a failure.
+                        D2["cards"] = partial_cards
+                        D2["scan_meta"] = {
+                            "status": "failed",
+                            "partial_run": True,
+                            "scan_run_id": active_run,
+                            "scan_started_at": failed_run.get("started_at"),
+                            "scan_completed_at": failed_run.get("completed_at"),
+                            "horizon_days": int(failed_run.get("horizon_days") or days),
+                            "date_from": failed_run.get("date_from"),
+                            "date_to_inclusive": failed_run.get("date_to_inclusive"),
+                            "analysed_matches": len(partial_cards),
+                            "forecast_cards": len(partial_cards),
+                            "source_counts": failed_run.get("source_counts") or {},
+                        }
+                        report.append(
+                            "♻️ Восстановлены частичные карточки прерванного запуска: "
+                            f"{len(partial_cards)}; исходные снимки уже были сохранены в SQLite."
+                        )
                     if _runtime_secret("github_token_input", "GITHUB_TOKEN"):
                         from storage.remote_backup import backup_database_to_gist
                         backup_database_to_gist(DB_FILE)
-            except Exception:
-                pass
+                except Exception as partial_exc:
+                    report.append(
+                        "⚠️ Не удалось показать частичный скан из SQLite: "
+                        f"{type(partial_exc).__name__}."
+                    )
+            D2["report"] = report[-100:]
+            st.session_state.data = D2
+            usage.set_local_data(D2)
         except Exception:
             pass
         st.error(message)
