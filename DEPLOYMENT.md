@@ -9,6 +9,8 @@ SStats is the primary match feed and the only automatic source of bookmaker quot
 
 SStats also supplies optional match context through its own Games/injuries, Ls/GameInfo and Ls/GameLineups endpoints. Ls/List only resolves the SStats/Flashscore event ID for a fixture already selected by Games/list; it never adds or replaces scanner fixtures.
 
+A routine scan reuses the fitted model and refreshes the current fixture feeds. An expired SStats history cache or a new competition leaves matches with limited training coverage in the forecast view. Use the scanner's **Обновить историю команд текущих лиг** button to request a history update, or **Полное обновление архивов + market benchmark** to rerun the market checks. A fresh container without a fitted cache builds the base model from seasonal CSVs and the saved SQLite archive.
+
 1. Open [share.streamlit.io](https://share.streamlit.io/) and switch to the GitHub workspace for mir1331111-code.
 2. Manage the app connected to `mir1331111-code/sport-ai-pro13`, branch `main`, entry point `App.py`.
 3. Before adding credentials or portfolio data, open **Manage app → Settings → Sharing** and select **Only specific people can view this app**. The GitHub repository is public, so a Streamlit app deployed from it is public by default unless its Sharing setting is explicitly changed. This project is single-tenant and has no app-level login or per-user data isolation.

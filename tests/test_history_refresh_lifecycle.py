@@ -30,14 +30,19 @@ class HistoricalRefreshLifecycleTests(unittest.TestCase):
         with (
             patch.object(scanner_engine, "_shared_engine_cache", return_value=cache),
             patch.object(scanner_engine, "_load_seasonal_history") as load_history,
+            patch.object(scanner_engine, "_legacy_live_slate_engine_key") as legacy_key,
+            patch.object(scanner_engine, "_promote_stable_engine_cache") as promote,
         ):
             actual = scanner_engine._load_engine(
                 12, logs, lambda *args, **kwargs: None,
-                refresh_history=False,
+                refresh_history=False, extra_divisions=["S_NEW"],
+                custom_historical_rows=[{"Div": "X1"}],
             )
 
         self.assertIs(actual, engine)
         load_history.assert_not_called()
+        legacy_key.assert_not_called()
+        promote.assert_not_called()
         self.assertTrue(any("Исторический архив не перечитывался" in line for line in logs))
 
     def test_cache_presence_check_does_not_read_historical_sources(self):
@@ -109,9 +114,13 @@ class HistoricalRefreshLifecycleTests(unittest.TestCase):
             patch.object(scanner_engine, "DISK_CACHE_DIR", cache_dir),
             patch.object(scanner_engine, "_shared_engine_cache", return_value=cache),
         ):
-            self.assertTrue(scanner_engine.has_cached_engine(
-                12, extra_divisions=["ZZ1", "ZZ2"],
-            ))
+            self.assertIs(
+                scanner_engine._load_engine(
+                    12, [], lambda *args, **kwargs: None,
+                    refresh_history=False, extra_divisions=["ZZ1", "ZZ2"],
+                ),
+                engine,
+            )
             self.assertIs(cache["engines"][canonical], engine)
             self.assertIs(
                 scanner_engine._load_engine(

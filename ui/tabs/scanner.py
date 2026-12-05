@@ -30,7 +30,6 @@ from model.scan_ledger import ScanLedger
 from data.sources import (load_seasonal, season_str, fdorg_matches, fdorg_match_result,
                           parse_date, tsdb_matches, espn_matches,
                           sstats_upcoming_matches, sstats_historical_matches_for_fixtures,
-                          sstats_history_coverage_for_fixtures,
                           sstats_context_enrich, sstats_odds_fixture,
                           footballapi_xg_history, team_badge_url_by_id)
 from data.fixture_merge import enforce_sstats_market_card, is_sstats_market_source
@@ -85,7 +84,7 @@ from model.independent_forecasts import (
 from ui.cards import (render_verdict_card, translate_team,
                       parse_card_date, day_label, render_fixture_header)
 from ui.scanner_engine import (
-    _train_engine, _shared_engine_cache, _load_engine, has_cached_engine,
+    _train_engine, _shared_engine_cache, _load_engine,
 )
 
 def _scan_snapshot_metadata(run, card_count, *, fallback_horizon=1):
@@ -1786,8 +1785,9 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             st.warning(f"Архив сканирований недоступен: {type(archive_exc).__name__}.")
 
         st.caption(
-            "Обычный скан использует сохранённую модель и постоянный архив. "
-            "Историю команд для лиг текущего расписания можно обновить отдельно "
+            "Обычный скан использует готовую модель. Если модели в кэше нет, "
+            "сезонная история нужна для первоначального обучения. "
+            "Историю команд текущих лиг можно обновить отдельно "
             "без запуска тяжёлого market benchmark. Полная рыночная проверка — отдельная операция."
         )
         if st.button(
@@ -2041,14 +2041,11 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             line for line in report_lines
             if "SStats history" in line or "SStats LeagueId" in line
         ]
-        history_is_unavailable = (
-            not history_lines
-            or any(
-                "загружено 0 FT-матчей" in line
-                or "нет ни одного безопасно определённого LeagueId" in line
-                or "API key отсутствует" in line
-                for line in history_lines
-            )
+        history_is_unavailable = any(
+            "загружено 0 FT-матчей" in line
+            or "нет ни одного безопасно определённого LeagueId" in line
+            or "API key отсутствует" in line
+            for line in history_lines
         )
         if history_is_unavailable:
             st.warning(
@@ -2057,7 +2054,13 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 "загруженные FT-результаты и точная причина отказа."
             )
         else:
-            st.caption(" · ".join(history_lines[-2:]))
+            history_status = history_lines or [
+                line for line in report_lines
+                if "Исторический архив не перечитывался" in line
+                or "Готовой модели в кэше нет." in line
+            ]
+            if history_status:
+                st.caption(" · ".join(history_status[-2:]))
         with st.expander("🔌 Диагностика", expanded=history_is_unavailable):
             for line in report_lines:
                 st.text(line)
@@ -3646,71 +3649,12 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             for item in rows
             if isinstance(item, dict) and str(item.get("Div") or "").strip()
         ))
-        # Only numeric LeagueId/Div pairs actually selected by the SStats history
-        # loader can gate model-cache reuse. Unresolved fixtures and competitions
-        # beyond the configured history limit remain forecast-only; they must not
-        # force a full archive check/retrain on every ordinary scan.
-        history_league_limit = _runtime_int(
-            "sstats_history_max_leagues",
-            "SSTATS_HISTORY_MAX_LEAGUES",
-            default=30,
-            minimum=1,
-        )
-        sstats_history_status = (
-            sstats_history_coverage_for_fixtures(
-                rows, sstats_key, years_back=5,
-                max_leagues=history_league_limit,
-            )
-            if sstats_key else {
-                "selected_competitions": 0,
-                "required_divisions": [],
-                "cache_misses": 0,
-                "cached_with_rows": 0,
-                "cached_empty": 0,
-                "cached_ft_rows": 0,
-                "skipped_leagues": 0,
-                "unresolved_rows": 0,
-                "ambiguous_rows": 0,
-                "resolved_rows": 0,
-            }
-        )
-        sstats_history_divisions = list(
-            sstats_history_status.get("required_divisions") or []
-        )
-        model_cache_ready = has_cached_engine(
-            matrix_n,
-            footballapi_key=footballapi_key,
-            custom_historical_rows=custom_historical_rows,
-            extra_divisions=scan_divisions,
-            required_divisions=sstats_history_divisions if sstats_key else None,
-        )
-        auto_team_history_refresh = bool(
-            sstats_key
-            and int(sstats_history_status.get("selected_competitions") or 0) > 0
-            and (
-                int(sstats_history_status.get("cache_misses") or 0) > 0
-                or not model_cache_ready
-            )
-        )
-        if sstats_key:
-            logs.append(
-                "📦 SStats history cache gate: "
-                f"выбрано числовых лиг={int(sstats_history_status.get('selected_competitions') or 0)}, "
-                f"с непустым FT-кэшем={int(sstats_history_status.get('cached_with_rows') or 0)}, "
-                f"FT в свежем кэше={int(sstats_history_status.get('cached_ft_rows') or 0)}, "
-                f"пустых ответов={int(sstats_history_status.get('cached_empty') or 0)}, "
-                f"кэш нужно обновить={int(sstats_history_status.get('cache_misses') or 0)}, "
-                f"разрешено по каталогу={int(sstats_history_status.get('resolved_rows') or 0)}, "
-                f"без LeagueId={int(sstats_history_status.get('unresolved_rows') or 0)}, "
-                f"неоднозначных={int(sstats_history_status.get('ambiguous_rows') or 0)}, "
-                f"за лимитом={int(sstats_history_status.get('skipped_leagues') or 0)}. "
-                "Неопознанные и невыбранные лиги остаются forecast-only."
-            )
-        refresh_history = bool(
-            explicit_history_refresh or explicit_team_history_refresh
-            or auto_team_history_refresh or not model_cache_ready
-        )
-        if explicit_history_refresh or explicit_team_history_refresh or auto_team_history_refresh:
+        # The current slate can contain new leagues or expired provider caches.
+        # Neither invalidates a fitted model. Fetch training data only when the
+        # operator asks for an update. _load_engine handles a genuine cold start.
+        refresh_history = explicit_history_refresh or explicit_team_history_refresh
+        footballapi_xg_rows = None
+        if refresh_history:
             if explicit_history_refresh:
                 logs.append(
                     "🔄 Запрошено полное обновление архивов и market benchmark: "
@@ -3720,21 +3664,16 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 footballapi_xg_rows = footballapi_xg_history(
                     footballapi_key, logs, force_refresh=True,
                 )
-            elif explicit_team_history_refresh:
-                logs.append(
-                    "📚 Запрошено адресное обновление истории команд: загружаю FT-результаты "
-                    "только соревнований из текущего расписания. Walk-forward market benchmark "
-                    "не запускается; Value-гейты останутся fail-closed."
-                )
-                footballapi_xg_rows = None
             else:
                 logs.append(
-                    "⚙️ Автообновление истории: у обученной модели нет результатов по одному "
-                    "или нескольким SStats-соревнованиям текущего расписания. Загружаю их "
-                    "историю до построения прогнозов; Value-допуск останется закрытым."
+                    "📚 Запрошено адресное обновление истории команд текущих лиг. "
+                    "Рыночная проверка запускается отдельной кнопкой."
                 )
-                footballapi_xg_rows = None
 
+            history_league_limit = _runtime_int(
+                "sstats_history_max_leagues", "SSTATS_HISTORY_MAX_LEAGUES",
+                default=30, minimum=1,
+            )
             update_loader("📚 Обновляю архивы завершённых матчей SStats текущих лиг...", 0.18, logs)
             sstats_history_rows = []
             if sstats_key and rows:
@@ -3745,7 +3684,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     sstats_history_rows = sstats_historical_matches_for_fixtures(
                         rows, sstats_key, years_back=5,
                         max_leagues=history_league_limit, logs=logs,
-                        force_refresh=bool(explicit_history_refresh or explicit_team_history_refresh),
+                        force_refresh=True,
                     )
                 except Exception as exc:
                     logs.append(
@@ -3788,25 +3727,6 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     "⚠️ Адресная история SStats не вернула завершённых матчей для текущих лиг. "
                     "Проверьте строки SStats LeagueId в журнале; прогнозы останутся предварительными."
                 )
-        elif refresh_history:
-            # Cold start still needs the core seasonal match archive and any
-            # previously persisted SStats/custom rows. Never crawl the entire
-            # provider history or run market validation implicitly.
-            footballapi_xg_rows = None
-            logs.append(
-                "🧠 Первичный запуск: обучаю базовую модель на сезонных CSV и "
-                f"сохранённом архиве ({len(custom_historical_rows)} дополнительных матчей). "
-                "Полный массовый сбор SStats/xG и walk-forward benchmark отложены; "
-                "Value-гейты останутся закрытыми."
-            )
-        else:
-            footballapi_xg_rows = None
-            logs.append(
-                "⚡ Исторические источники пропущены: использую готовую обученную модель. "
-                "SStats live-составы, травмы, расписание и текущие коэффициенты "
-                "по-прежнему обновляются для каждого скана."
-            )
-
         update_loader("🧠 Загрузка обученной модели...", 0.20, logs)
         engine = _load_engine(
             matrix_n, logs, update_loader,

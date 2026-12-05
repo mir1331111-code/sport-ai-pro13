@@ -97,8 +97,12 @@ class ScanUIRecoveryTests(unittest.TestCase):
                 now + timedelta(days=7),
             ])
         ]
-        for days, expected in ((1, ["Home 0"]), (7, ["Home 0", "Home 1"])):
-            with self.subTest(days=days):
+        for days, expected, refresh in (
+            (1, ["Home 0"], False),
+            (7, ["Home 0", "Home 1"], False),
+            (7, ["Home 0", "Home 1"], True),
+        ):
+            with self.subTest(days=days, refresh=refresh):
                 app = AppTest.from_string("from ui.tabs.scanner import render\nrender(.65, .25, 9)")
                 app.session_state["data"] = {"cards": [{"fixture_id": "previous"}]}
                 engine = Mock(trained_n=0)
@@ -112,9 +116,8 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     patch.object(scanner, "sstats_context_enrich", return_value=({}, [])) as enrich,
                     patch.object(scanner, "tsdb_matches", return_value=[]),
                     patch.object(scanner, "espn_matches", return_value=[]),
-                    patch.object(scanner, "sstats_history_coverage_for_fixtures", return_value={}),
-                    patch.object(scanner, "has_cached_engine", return_value=True),
-                    patch.object(scanner, "_load_engine", return_value=engine),
+                    patch.object(scanner, "sstats_historical_matches_for_fixtures", return_value=[]) as history,
+                    patch.object(scanner, "_load_engine", return_value=engine) as load_engine,
                     patch.object(scanner, "ForecastLedger"),
                     patch.object(scanner, "ContextStore"),
                     patch("storage.remote_backup.backup_database_to_gist", return_value={"ok": True}),
@@ -129,9 +132,18 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     slider = app.slider(key="scanner_horizon_days_v6")
                     self.assertEqual((slider.min, slider.max), (1, 7))
                     slider.set_value(days)
+                    if refresh:
+                        app.button(key="scanner_team_history_refresh").click().run()
                     next(b for b in app.button if b.label == "⚡ Запустить сканирование").click().run()
                     self.assertFalse(app.exception)
                     self.assertEqual(schedule.call_args.args[0], days)
+                    self.assertEqual(load_engine.call_args.kwargs["refresh_history"], refresh)
+                    self.assertFalse(load_engine.call_args.kwargs["run_market_validation"])
+                    if refresh:
+                        history.assert_called_once()
+                        self.assertTrue(history.call_args.kwargs["force_refresh"])
+                    else:
+                        history.assert_not_called()
                     self.assertEqual(ledger.return_value.start_run.call_args.kwargs["horizon_days"], days)
                     self.assertEqual([row["HomeTeam"] for row in enrich.call_args.args[0]], expected)
                     self.assertEqual([call.args[0] for call in engine.predict.call_args_list], expected)
