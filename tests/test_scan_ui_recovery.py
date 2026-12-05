@@ -56,21 +56,17 @@ class ScanUIRecoveryTests(unittest.TestCase):
                 self.assertEqual(meta["partial_run"], status != "completed")
                 self.assertEqual(meta["forecast_cards"], 2)
 
-    def test_dashboard_offers_exactly_one_refresh_button_for_empty_or_stale_schedule(self):
+    def test_dashboard_hides_stale_fixtures_without_adding_scan_buttons(self):
         for cards in ([], [{"fixture_id": "old", "kickoff_utc": "2020-01-01T15:00:00Z"}]):
             with self.subTest(cards=cards):
-                app = AppTest.from_string(
-                    "import streamlit as st\nfrom ui.tabs.dashboard import render\nrender()"
-                )
+                app = AppTest.from_string("from ui.tabs.dashboard import render\nrender()")
                 app.session_state["data"] = {"cards": cards}
                 app.run()
                 self.assertFalse(app.exception)
-                actions = [button for button in app.button
-                           if (button.key or "").startswith("dashboard_start_fresh_schedule_scan")]
-                self.assertEqual(len(actions), 1)
-                actions[0].click().run()
-                self.assertFalse(app.exception)
-                self.assertTrue(app.session_state["_scanner_autostart_next"])
+                self.assertFalse(app.button)
+                self.assertFalse(app.selectbox)
+                self.assertTrue(any("Предстоящих матчей с прогнозом пока нет" in item.value
+                                    for item in app.info))
 
     def test_scanner_calendar_window_includes_day_seven_but_not_day_eight(self):
         now = datetime(2026, 12, 5, 12, tzinfo=ZoneInfo("Asia/Yekaterinburg"))
@@ -87,25 +83,37 @@ class ScanUIRecoveryTests(unittest.TestCase):
             self.assertEqual(counts["outside_horizon"], 8 - days)
             self.assertEqual(window[-1][0]["date_iso"], (now.date() + timedelta(days=days - 1)).isoformat())
 
-    def test_dashboard_explains_deferred_market_and_opens_saved_forecasts(self):
+    def test_dashboard_displays_forecasts_and_prices_without_match_context(self):
         from ui.tabs import dashboard
 
         now = datetime(2026, 12, 5, 18, tzinfo=ZoneInfo("Asia/Yekaterinburg"))
+        kickoff = (now + timedelta(hours=1)).isoformat()
+        prices = {
+            "market_odds": {"П1": 1.90, "X": 3.40, "П2": 4.10},
+            "odds_source": "sstats",
+            "bookmaker_by_pick": {pick: "Pinnacle" for pick in ("П1", "X", "П2")},
+        }
         app = AppTest.from_string("from ui.tabs.dashboard import render\nrender()")
-        app.session_state["data"] = {"cards": [{
-            "fixture_id": "today", "kickoff_utc": (now + timedelta(hours=1)).isoformat(),
-            "p1": .70, "px": .15, "p2": .15,
-            "winner_market_validation_report": {"state": "deferred"},
-        }]}
+        app.session_state["data"] = {"cards": [
+            {"fixture_id": "today", "kickoff_utc": kickoff, "match_ru": "Хозяева — Гости",
+             "p1": .70, "px": .15, "p2": .15, "model_support_status": "team_supported", **prices},
+            {"fixture_id": "market-only", "kickoff_utc": kickoff, "match_ru": "Клуб A — Клуб B", **prices},
+        ]}
         with patch.object(dashboard, "datetime", wraps=datetime) as clock:
             clock.now.return_value = now
             app.run()
             self.assertFalse(app.exception)
-            self.assertTrue(any("Рыночная проверка модели отложена" in row.value for row in app.caption))
-            app.button(key="dashboard_open_current_forecasts").click().run()
+            self.assertFalse(app.button)
+            markup = "".join(el.proto.body for el in app.get("html"))
+            self.assertIn("70.0%", markup)
+            self.assertIn("Коэф. 1.90", markup)
+            self.assertIn("Нет подтверждения", markup)
+            self.assertIn("Клуб A", str(app.selectbox(key="mc_focus").options))
+            app.selectbox(key="mc_focus").set_value("market-only").run()
             self.assertFalse(app.exception)
-            self.assertEqual(app.session_state["terminal_navigation_v16"], "🏟 Сканер матчей")
-            self.assertNotIn("_scanner_autostart_next", app.session_state)
+            markup = "".join(el.proto.body for el in app.get("html"))
+            self.assertIn("Оценка по рынку", markup)
+            self.assertNotIn("Модельный прогноз", markup)
 
     def test_scanner_slider_horizon_is_used_for_schedule_context_and_prediction(self):
         from ui.tabs import scanner

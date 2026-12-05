@@ -110,7 +110,7 @@ class DashboardHelperTests(unittest.TestCase):
         self.assertEqual(report["examples"][0]["home_sample"], 4)
 
 
-    def test_dashboard_signals_keep_status_diagnostics_but_render_approved_only(self):
+    def test_dashboard_keeps_value_gates_and_displays_all_upcoming_forecasts(self):
         from data.fixture_time import app_timezone
 
         now = datetime(2026, 11, 23, 10, 0, tzinfo=app_timezone())
@@ -224,12 +224,15 @@ class DashboardHelperTests(unittest.TestCase):
         app.session_state["data"] = ui_data
         with patch("ui.tabs.dashboard.datetime", SimpleNamespace(now=lambda tz: now, combine=datetime.combine)):
             app.run()
+            self.assertFalse(app.exception)
+            select = app.selectbox(key="mc_focus")
+            self.assertEqual(len(select.options), 5)
+            select.set_value("fixture:Strong FC").run()
         self.assertFalse(app.exception)
-        html = "\n".join(block.value for block in app.markdown)
-        self.assertIn("Approved FC", html)
+        html = "\n".join(block.proto.body for block in app.get("html"))
+        self.assertIn("Strong FC", html)
         self.assertIn("1.85", html)
-        for hidden in ("Strong FC", "Near FC", "Background FC", "Weaker Approved FC", "3.50", "Тотал голов"):
-            self.assertNotIn(hidden, html)
+        self.assertIn("3.50", html)
 
     def test_dashboard_displays_real_bookmaker_quotes_for_each_market_family(self):
         card = {
