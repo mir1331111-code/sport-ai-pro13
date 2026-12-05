@@ -70,7 +70,7 @@ class SStatsTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["HomeTeam"], "Home FC")
         self.assertEqual(rows[0]["Date"][:10], "2026-12-05")
-        joined_logs = "\\n".join(logs)
+        joined_logs = "\n".join(logs)
         self.assertIn("From=2026-12-05", joined_logs)
         self.assertIn("2026-12-05=1", joined_logs)
         self.assertTrue(cache_put.called)
