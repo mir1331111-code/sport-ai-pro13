@@ -4642,6 +4642,25 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 _durable_card.pop("_value_recheck", None)
                 scan_ledger.save_fixture_snapshot(scan_run_id, _durable_card)
                 saved_fixture_snapshots += 1
+                # Persist the raw primary forecast independently of the later
+                # AI/context pass. Never freeze preliminary Value recommendations.
+                try:
+                    _primary_card = dict(_durable_card)
+                    _primary_card.pop("best", None)
+                    _primary_card.pop("best_by_market", None)
+                    _primary_stats = record_scan_forecasts(
+                        [_primary_card], provider=llm_prov, model=llm_model,
+                        db_path=DB_FILE,
+                        timezone_name=getattr(scan_timezone, "key", "UTC"),
+                        now=datetime.now(scan_timezone), scan_run_id=scan_run_id,
+                    )
+                    if _primary_stats["invalid"] or _primary_stats["learning_errors"]:
+                        logs.append("⚠️ Промежуточная запись прогноза: "
+                                    f"{_primary_stats['invalid']} ошибок записи, "
+                                    f"{_primary_stats['learning_errors']} ошибок обучения.")
+                except Exception as forecast_exc:
+                    logs.append("⚠️ Промежуточный прогноз не записан: "
+                                f"{type(forecast_exc).__name__}: {str(forecast_exc)[:120]}")
                 if (
                     saved_fixture_snapshots - last_remote_checkpoint >= 25
                     and _runtime_secret("github_token_input", "GITHUB_TOKEN")
@@ -5094,7 +5113,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             tracked = record_scan_forecasts(
                 cards, provider=llm_prov, model=llm_model, db_path=DB_FILE,
                 timezone_name=getattr(scan_timezone, "key", "UTC"),
-                now=scan_now, scan_run_id=scan_run_id,
+                now=datetime.now(scan_timezone), scan_run_id=scan_run_id,
             )
             logs.append(
                 "📚 Журнал прогнозов: "
