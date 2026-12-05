@@ -225,12 +225,20 @@ class DashboardHelperTests(unittest.TestCase):
         with patch("ui.tabs.dashboard.datetime", SimpleNamespace(now=lambda tz: now, combine=datetime.combine)):
             app.run()
             self.assertFalse(app.exception)
-            select = app.selectbox(key="mc_focus")
-            self.assertEqual(len(select.options), 5)
-            select.set_value("fixture:Strong FC").run()
+            table = app.dataframe[0]
+            self.assertEqual(len(table.value), 5)
+            self.assertEqual(table.value["Value"].notna().sum(), 1)
+            self.assertIn("Strong FC", table.value.iloc[1]["Матч"])
+            table_key = table.proto.id.rsplit("-", 1)[-1]
+            app.session_state[table_key] = {"selection": {"rows": [1], "columns": [], "cells": []}}
+            app.run()
+            self.assertEqual(app.session_state["mc_selected_fixture"], "fixture:Strong FC")
+            app.button_group(key="mc_match_filter").set_value("Value 1X2").run()
+            self.assertEqual(len(app.dataframe[0].value), 1)
         self.assertFalse(app.exception)
         html = "\n".join(block.proto.body for block in app.get("html"))
-        self.assertIn("Strong FC", html)
+        self.assertIn("Approved FC", html)
+        self.assertIn("Подтверждённый Value", html)
         self.assertIn("1.85", html)
         self.assertIn("3.50", html)
 

@@ -64,7 +64,7 @@ class ScanUIRecoveryTests(unittest.TestCase):
                 app.run()
                 self.assertFalse(app.exception)
                 self.assertFalse(app.button)
-                self.assertFalse(app.selectbox)
+                self.assertFalse(app.dataframe)
                 self.assertTrue(any("Предстоящих матчей с прогнозом пока нет" in item.value
                                     for item in app.info))
 
@@ -108,12 +108,17 @@ class ScanUIRecoveryTests(unittest.TestCase):
             self.assertIn("70.0%", markup)
             self.assertIn("Коэф. 1.90", markup)
             self.assertIn("Нет подтверждения", markup)
-            self.assertIn("Клуб A", str(app.selectbox(key="mc_focus").options))
-            app.selectbox(key="mc_focus").set_value("market-only").run()
+            table = app.dataframe[0]
+            self.assertEqual(list(table.value["Матч"]), ["Хозяева — Гости", "Клуб A — Клуб B"])
+            self.assertAlmostEqual(table.value.iloc[0]["П1"], .70)
+            table_key = table.proto.id.rsplit("-", 1)[-1]
+            app.session_state[table_key] = {"selection": {"rows": [1], "columns": [], "cells": []}}
+            app.run()
             self.assertFalse(app.exception)
             markup = "".join(el.proto.body for el in app.get("html"))
             self.assertIn("Оценка по рынку", markup)
             self.assertNotIn("Модельный прогноз", markup)
+            self.assertEqual(app.session_state["mc_selected_fixture"], "market-only")
 
     def test_scanner_slider_horizon_is_used_for_schedule_context_and_prediction(self):
         from ui.tabs import scanner
