@@ -985,7 +985,7 @@ with st.sidebar:
         or st.session_state.get("_sqlite_remote_status_check")
         or {}
     )
-    if _backup_ok:
+    if _backup_state.get("ok"):
         _backup_label = "Резервная копия · проверена"
     elif _backup_state.get("state") == "not_configured":
         _backup_label = "Резервная копия · GITHUB_TOKEN не задан"
