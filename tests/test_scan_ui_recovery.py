@@ -87,6 +87,26 @@ class ScanUIRecoveryTests(unittest.TestCase):
             self.assertEqual(counts["outside_horizon"], 8 - days)
             self.assertEqual(window[-1][0]["date_iso"], (now.date() + timedelta(days=days - 1)).isoformat())
 
+    def test_dashboard_explains_deferred_market_and_opens_saved_forecasts(self):
+        from ui.tabs import dashboard
+
+        now = datetime(2026, 12, 5, 18, tzinfo=ZoneInfo("Asia/Yekaterinburg"))
+        app = AppTest.from_string("from ui.tabs.dashboard import render\nrender()")
+        app.session_state["data"] = {"cards": [{
+            "fixture_id": "today", "kickoff_utc": (now + timedelta(hours=1)).isoformat(),
+            "p1": .70, "px": .15, "p2": .15,
+            "winner_market_validation_report": {"state": "deferred"},
+        }]}
+        with patch.object(dashboard, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any("Рыночная проверка модели отложена" in row.value for row in app.caption))
+            app.button(key="dashboard_open_current_forecasts").click().run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.session_state["terminal_navigation_v16"], "🏟 Сканер матчей")
+            self.assertNotIn("_scanner_autostart_next", app.session_state)
+
     def test_scanner_slider_horizon_is_used_for_schedule_context_and_prediction(self):
         from ui.tabs import scanner
 

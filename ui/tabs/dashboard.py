@@ -1757,6 +1757,9 @@ def dashboard_schedule_diagnostics(
         "already_started": 0,
         "outside_period": 0,
         "valid_1x2": 0,
+        "upcoming_1x2": 0,
+        "winner_validation_deferred": 0,
+        "context_confirmed": 0,
     }
     seen = set()
     for card in cards if isinstance(cards, list) else []:
@@ -1779,10 +1782,11 @@ def dashboard_schedule_diagnostics(
         result["total"] += 1
 
         probabilities = [num(card.get(key)) for key in ("p1", "px", "p2")]
-        if (
+        valid_1x2 = (
             all(value is not None and 0 <= value <= 1 for value in probabilities)
             and 0.90 <= sum(probabilities) <= 1.10
-        ):
+        )
+        if valid_1x2:
             result["valid_1x2"] += 1
 
         kickoff = fixture_kickoff_local(card)
@@ -1794,6 +1798,14 @@ def dashboard_schedule_diagnostics(
             result["outside_period"] += 1
         else:
             result["in_period"] += 1
+            if valid_1x2:
+                result["upcoming_1x2"] += 1
+                validation = card.get("winner_market_validation_report")
+                if isinstance(validation, dict) and validation.get("state") == "deferred":
+                    result["winner_validation_deferred"] += 1
+                context = card.get("context_quality")
+                if isinstance(context, dict) and context.get("strong_value_eligible") is True:
+                    result["context_confirmed"] += 1
     return result
 
 
@@ -2008,14 +2020,29 @@ def render(matrix_n=12):
     )
     if dashboard_needs_fresh_schedule(schedule):
         st.warning("Все сохранённые матчи по этому фильтру уже начались.")
-    st.info(
-        "В выбранном окне нет сильных прогнозов, прошедших все проверки. "
-        "Матчи без допуска на дашборде не показываются."
-    )
+    st.info("В выбранном окне нет прогнозов, прошедших все проверки допуска.")
+    upcoming = schedule["upcoming_1x2"]
+    if upcoming:
+        deferred = schedule["winner_validation_deferred"]
+        confirmed = schedule["context_confirmed"]
+        reasons = [f"В сканере доступны прогнозы 1X2 на {upcoming} предстоящих матчей."]
+        if deferred:
+            reasons.append(f"Рыночная проверка модели отложена для {deferred} из {upcoming} прогнозов 1X2.")
+        if confirmed < upcoming:
+            reasons.append(f"Подтверждённые составы и судья есть у {confirmed} из {upcoming} матчей.")
+        st.caption(" ".join(reasons))
+        st.button(
+            "Открыть прогнозы в сканере",
+            key="dashboard_open_current_forecasts",
+            type="primary",
+            width="stretch",
+            on_click=st.session_state.__setitem__,
+            args=("terminal_navigation_v16", "🏟 Сканер матчей"),
+        )
     st.button(
         "⚡ Обновить расписание и запустить сканирование",
         key="dashboard_start_fresh_schedule_scan_v1",
-        type="primary",
+        type="secondary" if upcoming else "primary",
         use_container_width=True,
         on_click=_start_dashboard_live_scan,
     )

@@ -2863,6 +2863,14 @@ def sstats_context_enrich(
     # _kickoff parsing plus list membership previously added avoidable work for
     # every fixture in the SStats context pass.
     kickoff_by_identity = {id(row): _kickoff(row) for row in valid_rows}
+    fixture_keys = {
+        id(row): (
+            str(row.get("date_iso") or row.get("Date") or row.get("date") or "")[:10],
+            _norm_name(str(row["HomeTeam"])),
+            _norm_name(str(row["AwayTeam"])),
+        )
+        for row in valid_rows
+    }
     injury_candidates = sorted(
         [
             row for row in valid_rows
@@ -2871,10 +2879,12 @@ def sstats_context_enrich(
         ],
         key=lambda row: kickoff_by_identity[id(row)],
     )[:max(0, int(max_injury_checks))]
+    # Reserve the lineup budget for fixtures the detail endpoints can query.
     lineup_candidates = sorted(
         [
             row for row in valid_rows
-            if kickoff_by_identity[id(row)] is not None
+            if fixture_keys[id(row)] in ls_by_key
+            and kickoff_by_identity[id(row)] is not None
             and timedelta(0) <= kickoff_by_identity[id(row)] - current_utc <= timedelta(hours=24)
         ],
         key=lambda row: kickoff_by_identity[id(row)],
@@ -2889,8 +2899,7 @@ def sstats_context_enrich(
     for row in valid_rows:
         home = str(row.get("HomeTeam") or "")
         away = str(row.get("AwayTeam") or "")
-        date_key = str(row.get("date_iso") or row.get("Date") or row.get("date") or "")[:10]
-        fixture_key_value = (date_key, _norm_name(home), _norm_name(away))
+        fixture_key_value = fixture_keys[id(row)]
         ls_match = ls_by_key.get(fixture_key_value)
         ls_id = ls_match[0] if ls_match else ""
         linked_fixtures += int(bool(ls_id))
