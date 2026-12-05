@@ -55,16 +55,24 @@
 .mc-metrics strong { display: block; margin-top: .15rem; font: 700 1.06rem 'IBM Plex Mono', monospace; }
 .mc-positive { color: var(--mc-lime); }
 
-.st-key-mc_focus { max-width: 36rem; }
-.st-key-mc_focus [data-baseweb="select"] > div { min-height: 2.1rem; border-color: #265561; background: #0a1b24; }
+.st-key-mc_workspace [data-testid="stHorizontalBlock"] { align-items: flex-start; }
+.st-key-mc_workspace [data-testid="stColumn"] { min-width: 0; }
+.st-key-mc_workspace [data-testid="stDataFrame"] {
+  border: 1px solid #24515c;
+  border-radius: .6rem;
+  overflow: hidden;
+}
+.st-key-mc_match_filter button { font-size: .75rem; }
 
 .mc-grid {
   display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-template-areas:
-    "goals goals goals hero hero hero hero hero market market market market"
-    "context context context hero hero hero hero hero sample sample sample sample"
-    "history history history history history distribution distribution distribution details details details details";
+    "hero hero"
+    "market goals"
+    "details context"
+    "distribution sample"
+    "history history";
   gap: .65rem;
   font-size: .83rem;
 }
@@ -201,10 +209,10 @@
 
 @media (max-width: 1160px) {
   .mc-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .mc-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-template-areas: "hero hero" "goals market" "context sample" "history distribution" "details details";
-  }
+}
+@media (max-width: 1010px) {
+  .st-key-mc_workspace [data-testid="stHorizontalBlock"] { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .st-key-mc_workspace [data-testid="stColumn"] { width: 100%; }
 }
 @media (max-width: 600px) {
   .mc-heading { align-items: flex-start; }
