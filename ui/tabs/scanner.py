@@ -1663,22 +1663,38 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         "</div>",
         unsafe_allow_html=True,
     )
-    # Compact dashboard summary keeps the first screen useful before and after a scan.
-    previous_cards = [c for c in (D.get("cards") or []) if isinstance(c, dict)]
+    # Keep the saved scan intact so it can still be opened from the archive.
+    previous_cards = cleaned_cards
+    last_scan_meta = D.get("scan_meta") if isinstance(D.get("scan_meta"), dict) else {}
+    archive_view = bool(last_scan_meta.get("restored_from_scan_ledger"))
+    now = datetime.now(app_timezone())
+    if archive_view:
+        visible_cards = previous_cards
+    else:
+        visible_cards = []
+        for card in previous_cards:
+            kickoff = fixture_kickoff_local(card, timezone_name=getattr(now.tzinfo, "key", None))
+            if kickoff is not None:
+                if kickoff > now:
+                    visible_cards.append(card)
+            else:
+                day = parse_date(card.get("date_iso") or card.get("date") or card.get("Date"))
+                if day is not None and day.date() > now.date():
+                    visible_cards.append(card)
     priced_count = sum(
         bool(c.get("market_odds")) and is_sstats_market_source(c.get("odds_source"))
-        for c in previous_cards
+        for c in visible_cards
     )
     qualified_count = sum(
         bool(c.get("best") is not None
              and is_sstats_market_source(c.get("best_odds_source"))
              and (c.get("verdict") or {}).get("real_odds")
              and (c.get("verdict") or {}).get("value_passed"))
-        for c in previous_cards
+        for c in visible_cards
     )
     model_forecast_count = 0
     ai_forecast_count = 0
-    for card in previous_cards:
+    for card in visible_cards:
         try:
             probabilities = [float(card.get(key)) for key in ("p1", "px", "p2")]
             if (
@@ -1692,7 +1708,10 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             ai_forecast_count += 1
     pending_count = sum(1 for b in (D.get("bets") or []) if b.get("status") == "pending")
     k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("Матчи в последнем запуске", len(previous_cards))
+    k1.metric(
+        "Матчи в архиве скана" if archive_view else "Предстоящие с прогнозом",
+        len(visible_cards),
+    )
     k2.metric("Прогнозы 1X2", model_forecast_count)
     k3.metric("Прогнозы ИИ", ai_forecast_count)
     k4.metric("С реальными кэфами", priced_count)
@@ -1703,12 +1722,13 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
     if isinstance(scan_failure, dict):
         st.error(str(scan_failure.get("message") or "Сканирование прервано."))
         if not scan_failure.get("recovered_cards"):
-            if previous_cards:
-                st.info("Новые карточки не восстановлены. Показан предыдущий набор.")
+            if visible_cards:
+                st.info("Новые карточки не восстановлены. Показаны доступные карточки предыдущего скана.")
+            elif previous_cards:
+                st.info("Новые карточки не восстановлены. Предыдущий скан сохранён в архиве.")
             else:
                 st.info("Новые карточки не восстановлены; сохранённых результатов пока нет.")
 
-    last_scan_meta = D.get("scan_meta") if isinstance(D.get("scan_meta"), dict) else {}
     if last_scan_meta:
         last_horizon = max(1, int(last_scan_meta.get("horizon_days") or 1))
         last_from = str(last_scan_meta.get("date_from") or "—")
@@ -2114,9 +2134,9 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             for line in report_lines:
                 st.text(line)
 
-        all_cards = [c for c in D.get("cards", []) if isinstance(c, dict)]
+        all_cards = list(visible_cards)
         if not all_cards:
-            st.info("Нажми ⚡ СКАН.")
+            st.info("Предстоящих матчей с готовым прогнозом пока нет.")
             return
 
         qualified = _qualified_bet_cards(all_cards)

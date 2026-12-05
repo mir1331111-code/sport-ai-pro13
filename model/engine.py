@@ -8,7 +8,7 @@ from collections import defaultdict
 
 from data.team_names import normalize_team
 from model.calibration import PlattCalibrator
-from model.temporal import days_since_last_match, estimate_dixon_coles_rho, weighted_mean
+from model.temporal import _as_date, days_since_last_match, estimate_dixon_coles_rho, weighted_mean
 
 
 def _new_team():
@@ -242,6 +242,18 @@ class Engine:
             values, dates, as_of,
             default=default,
             half_life_days=self.half_life_days,
+        )
+
+    def _league_goal_rates(self, league, match_date):
+        home = self.lg_hg.get(league, [])
+        away = self.lg_ag.get(league, [])
+        home_weight = min(1.0, len(home) / 20.0)
+        away_weight = min(1.0, len(away) / 20.0)
+        home_rate = self._m(home, 1.5, self.lg_hg_dates.get(league, []), match_date)
+        away_rate = self._m(away, 1.2, self.lg_ag_dates.get(league, []), match_date)
+        return (
+            max(0.05, 1.5 * (1.0 - home_weight) + home_rate * home_weight),
+            max(0.05, 1.2 * (1.0 - away_weight) + away_rate * away_weight),
         )
 
     def _p(self, lam, k):
@@ -602,6 +614,7 @@ class Engine:
         cup=False,
         *,
         apply_h2h=True,
+        _batch_league_rates=None,
     ) -> dict:
         """
         Строит прогноз до добавления результата текущего матча.
@@ -621,14 +634,13 @@ class Engine:
         # Never borrow fallback averages from other competitions. Sparse
         # competitions shrink only toward neutral football priors, while their
         # own historical scoring rates gain weight as that competition grows.
-        home_samples = self.lg_hg.get(lg, [])
-        away_samples = self.lg_ag.get(lg, [])
-        home_weight = min(1.0, len(home_samples) / 20.0)
-        away_weight = min(1.0, len(away_samples) / 20.0)
-        home_rate = self._m(home_samples, 1.5, self.lg_hg_dates.get(lg, []), match_date)
-        away_rate = self._m(away_samples, 1.2, self.lg_ag_dates.get(lg, []), match_date)
-        lh_g = max(0.05, 1.5 * (1.0 - home_weight) + home_rate * home_weight)
-        la_g = max(0.05, 1.2 * (1.0 - away_weight) + away_rate * away_weight)
+        if _batch_league_rates is None:
+            lh_g, la_g = self._league_goal_rates(lg, match_date)
+        else:
+            key = (lg, _as_date(match_date))
+            if key not in _batch_league_rates:
+                _batch_league_rates[key] = self._league_goal_rates(lg, match_date)
+            lh_g, la_g = _batch_league_rates[key]
 
         sh = self.st[home_key]
         sa = self.st[away_key]
@@ -940,7 +952,7 @@ class Engine:
         )
 
         games = min(gh, ga)
-        league_history_matches = min(len(home_samples), len(away_samples))
+        league_history_matches = min(len(self.lg_hg.get(lg, [])), len(self.lg_ag.get(lg, [])))
         if league_history_matches == 0:
             model_support_status = "prior_only"
         elif gh == 0 or ga == 0:
@@ -1037,6 +1049,9 @@ class Engine:
             raise TypeError("matches must be a list of mappings")
         pending = []
         predictions = []
+        # All forecasts in the batch see the same league history before any
+        # result is applied, so the dated goal rates can be shared.
+        league_rates = {}
         for item in matches:
             if not isinstance(item, dict):
                 raise TypeError("each match must be a mapping")
@@ -1059,6 +1074,7 @@ class Engine:
                 home, away, league,
                 match_date=item.get("match_date"),
                 cup=is_cup(league),
+                _batch_league_rates=league_rates,
             )
             clean = dict(item)
             clean.update({

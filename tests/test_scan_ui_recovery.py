@@ -238,7 +238,9 @@ class ScanUIRecoveryTests(unittest.TestCase):
         self.assertEqual([card["fixture_id"] for card in app.session_state["data"]["cards"]], ["old"])
         self.assertFalse(app.session_state["_scan_in_progress"])
         self.assertTrue(any("Сканирование прервано: RuntimeError" in error.value for error in app.error))
-        self.assertTrue(any("Показан предыдущий набор" in info.value for info in app.info))
+        self.assertTrue(any("Предыдущий скан сохранён в архиве" in info.value for info in app.info))
+        self.assertEqual(app.metric[0].label, "Предстоящие с прогнозом")
+        self.assertEqual(app.metric[0].value, "0")
 
 
 if __name__ == "__main__":

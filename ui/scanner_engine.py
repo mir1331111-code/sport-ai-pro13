@@ -854,9 +854,12 @@ def _train_engine(
         )
 
     training_start = 0.76 if run_market_validation else 0.24
+    last_progress = 0
 
     def _training_progress(processed, total):
-        if processed % 50 == 0 or processed == total:
+        nonlocal last_progress
+        if processed - last_progress >= 500 or processed == total:
+            last_progress = processed
             update_loader(
                 f"Хронологическое обучение [{processed}/{total}]",
                 training_start + processed / max(1, total) * (0.98 - training_start),
