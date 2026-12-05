@@ -13,6 +13,7 @@ import copy
 import threading
 import uuid
 import requests
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import streamlit as st
@@ -25,7 +26,9 @@ from config import (
 )
 from storage import usage
 from storage import user_datasets
-from storage.scan_state import publish_scan_results
+from storage.scan_state import (
+    load_scan_schedule_snapshot, publish_scan_results, save_scan_schedule, schedule_preview_rows,
+)
 from model.scan_ledger import ScanLedger
 from data.sources import (load_seasonal, season_str, fdorg_matches, fdorg_match_result,
                           parse_date, tsdb_matches, espn_matches,
@@ -1568,6 +1571,40 @@ def _merge_sstats_historical_rows(existing_rows, fetched_rows):
     return merged, stats
 
 
+def _show_schedule_preview(placeholder, snapshot, *, results_run_id=None):
+    if not snapshot:
+        return
+    now = datetime.now(app_timezone())
+    fetched = datetime.fromisoformat(snapshot["fetched_at"]).astimezone(now.tzinfo)
+    items = schedule_preview_rows(snapshot, now=now)
+    if not items:
+        if fetched.date() == now.date():
+            placeholder.info(
+                f"Расписание получено в {fetched:%H:%M}. "
+                "В этом окне нет предстоящих матчей с известным временем начала."
+            )
+        return
+    today = sum(kickoff.date() == now.date() for kickoff, _ in items)
+    with placeholder.container():
+        with st.expander(
+            f"Расписание · сегодня {today} · всего {len(items)}",
+            expanded=snapshot["run_id"] != results_run_id,
+        ):
+            st.caption(f"Получено {fetched:%d.%m.%Y %H:%M} · время приложения")
+            st.dataframe(
+                [
+                    {
+                        "Начало": kickoff.strftime("%d.%m %H:%M"),
+                        "Матч": f"{row['home']} — {row['away']}",
+                        "Турнир": row["league"],
+                    }
+                    for kickoff, row in items
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+
+
 def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
     D = st.session_state.data
     # User-imported history must survive Streamlit session recreation and app reboot.
@@ -1717,6 +1754,18 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         dashboard_auto_start
         and not st.session_state.get("_scan_in_progress", False)
     )
+
+    schedule_preview = st.empty()
+    if not scan:
+        try:
+            recent_schedule = load_scan_schedule_snapshot()
+            _show_schedule_preview(
+                schedule_preview, recent_schedule,
+                results_run_id=(last_scan_meta.get("scan_run_id")
+                                if previous_cards and last_scan_meta.get("status") == "completed" else None),
+            )
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            _print_log(f"Расписание не восстановлено: {type(exc).__name__}.")
 
     with st.expander("📚 Данные контекста и исторические архивы", expanded=False):
         st.caption(
@@ -3570,6 +3619,11 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         rows = [row for row, *_ in scan_fixtures]
         if not rows and "ok" not in schedule.source_status.values():
             raise ScheduleUnavailable()
+        try:
+            live_schedule = save_scan_schedule(scan_run_id, datetime.now(scan_timezone), scan_fixtures)
+            _show_schedule_preview(schedule_preview, live_schedule)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            logs.append(f"Расписание промежуточного этапа не сохранено: {type(exc).__name__}.")
 
         # Team-name search is restricted on TheSportsDB's free tier.
         # Use the exact provider team IDs attached to matching event records.

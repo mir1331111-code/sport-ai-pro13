@@ -1,3 +1,6 @@
+import sqlite3
+import tempfile
+from pathlib import Path
 import unittest
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -151,6 +154,44 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     start = datetime.fromisoformat(enrich.call_args.kwargs["date_from"]).date()
                     end = datetime.fromisoformat(enrich.call_args.kwargs["date_to"]).date()
                     self.assertEqual((end - start).days + 1, days)
+
+    def test_current_schedule_remains_visible_when_training_fails(self):
+        from storage import sqlite_store
+        from ui.tabs import scanner
+
+        now = datetime(2026, 12, 5, 19, 45, tzinfo=ZoneInfo("Asia/Yekaterinburg"))
+        app = AppTest.from_string("from ui.tabs.scanner import render\nrender(.65, .25, 9)")
+        app.session_state["data"] = {
+            "cards": [{"fixture_id": "old"}],
+            "scan_meta": {"status": "completed", "scan_run_id": "old"},
+        }
+        app.session_state["_scanner_autostart_next"] = True
+        fixture = {
+            "HomeTeam": "Current Home", "AwayTeam": "Current Away", "Div": "E0",
+            "League": "Example League", "kickoff_utc": (now + timedelta(hours=1)).isoformat(),
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = str(Path(temp_dir) / "scan.sqlite")
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            with (
+                patch.object(scanner, "DB_FILE", db_path),
+                patch.object(sqlite_store, "DB_FILE", db_path),
+                patch.object(scanner, "datetime", wraps=datetime) as clock,
+                patch.object(scanner, "app_timezone", return_value=now.tzinfo),
+                patch.object(scanner, "_runtime_secret", return_value=""),
+                patch.object(scanner, "tsdb_matches", return_value=[]),
+                patch.object(scanner, "espn_matches", return_value=[fixture]),
+                patch.object(scanner, "_load_engine", side_effect=RuntimeError("training failed")),
+                patch.object(scanner.usage, "set_local_data", return_value=True),
+            ):
+                clock.now.return_value = now
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertTrue(any("Расписание · сегодня 1" in item.label for item in app.expander))
+                self.assertEqual(app.dataframe[0].value.iloc[0]["Матч"], "Current Home — Current Away")
+                self.assertEqual(app.session_state["data"]["scan_meta"]["scan_run_id"], "old")
+                self.assertTrue(any("Сканирование прервано" in item.value for item in app.error))
 
     def test_total_schedule_outage_retains_last_successful_cards(self):
         from ui.tabs import scanner
