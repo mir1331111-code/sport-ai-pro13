@@ -4649,7 +4649,9 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     _primary_card.pop("best", None)
                     _primary_card.pop("best_by_market", None)
                     _primary_stats = record_scan_forecasts(
-                        [_primary_card], provider=llm_prov, model=llm_model,
+                        [_primary_card],
+                        provider=D.get("meta", {}).get("llm_provider", "Groq (бесплатно, быстро)"),
+                        model=D.get("meta", {}).get("llm_model", ""),
                         db_path=DB_FILE,
                         timezone_name=getattr(scan_timezone, "key", "UTC"),
                         now=datetime.now(scan_timezone), scan_run_id=scan_run_id,
