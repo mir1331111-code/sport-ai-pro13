@@ -23,6 +23,58 @@ class SStatsTests(unittest.TestCase):
         self.assertEqual(getattr(now.tzinfo, "key", None), "Asia/Yekaterinburg")
         self.assertEqual(offset, 5)
 
+    @patch.object(sstats, "_sstats_timezone")
+    @patch.object(sstats, "_sstats_request")
+    @patch.object(sstats, "cache_put")
+    @patch.object(sstats, "cache_get", return_value=[
+        {"HomeTeam": "STALE", "AwayTeam": "CACHE", "Date": "2026-11-27"},
+    ])
+    def test_manual_schedule_refresh_bypasses_cached_fixtures_and_reports_date_coverage(
+        self, cache_get, cache_put, request_mock, timezone_mock
+    ):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        timezone_mock.return_value = (
+            datetime(2026, 12, 5, 10, 0, tzinfo=ZoneInfo("Europe/Warsaw")),
+            1,
+        )
+        request_mock.return_value = _Response(200, {
+            "status": "success",
+            "data": [{
+                "id": 12345,
+                "date": "2026-12-05T12:30:00+01:00",
+                "homeTeam": {"name": "Home FC"},
+                "awayTeam": {"name": "Away FC"},
+                "league": {
+                    "id": 991,
+                    "name": "Premier League",
+                    "country": "England",
+                },
+                "odds": [],
+            }],
+        })
+        logs = []
+
+        rows = sstats.sstats_upcoming_matches(
+            3, "private-api-key", logs, force_refresh=True,
+        )
+
+        cache_get.assert_not_called()
+        request_mock.assert_called_once()
+        self.assertEqual(request_mock.call_args.args[0], "Games/list")
+        params = request_mock.call_args.kwargs["params"]
+        self.assertEqual(params["From"], "2026-12-05")
+        self.assertEqual(params["To"], "2026-12-08")
+        self.assertEqual(params["TimeZone"], 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["HomeTeam"], "Home FC")
+        self.assertEqual(rows[0]["Date"][:10], "2026-12-05")
+        joined_logs = "\n".join(logs)
+        self.assertIn("From=2026-12-05", joined_logs)
+        self.assertIn("2026-12-05=1", joined_logs)
+        self.assertTrue(cache_put.called)
+
     def test_sstats_timezone_uses_streamlit_secret_when_environment_is_empty(self):
         with (
             patch.dict(os.environ, {"APP_TIMEZONE": ""}),

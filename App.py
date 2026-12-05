@@ -968,6 +968,8 @@ if _pending_terminal_navigation in TERMINAL_SECTIONS:
     st.session_state["terminal_navigation_v16"] = _pending_terminal_navigation
 
 # ==================== SIDEBAR NAVIGATION & SETTINGS ====================
+# Keep encrypted SQLite backup health current in every workspace, not only Dashboard.
+_automatic_sqlite_backup_widget()
 with st.sidebar:
     st.markdown(
         "<div class='neo-side-brand'><div class='neo-side-mark'>⚽</div>"
@@ -978,16 +980,24 @@ with st.sidebar:
         "Рабочая область", list(TERMINAL_SECTIONS.keys()),
         label_visibility="collapsed", key="terminal_navigation_v16",
     )
-    _backup_ok = bool(
-        (st.session_state.get("_sqlite_backup_status") or {}).get("ok")
-        or (st.session_state.get("_sqlite_remote_status_check") or {}).get("ok")
+    _backup_state = (
+        st.session_state.get("_sqlite_backup_status")
+        or st.session_state.get("_sqlite_remote_status_check")
+        or {}
     )
+    if _backup_state.get("ok"):
+        _backup_label = "Резервная копия · проверена"
+    elif _backup_state.get("state") == "not_configured":
+        _backup_label = "Резервная копия · GITHUB_TOKEN не задан"
+    elif _backup_state:
+        _backup_label = "Резервная копия · ошибка / нет подтверждения"
+    else:
+        _backup_label = "Резервная копия · проверка ещё не выполнена"
     _model_health_label = {
         "OK": "Портфель · контроль в норме",
         "ATTENTION": "Портфель · требуется внимание",
         "MONITORING": "Портфель · мало завершённых ставок",
     }.get(str(model_health.get("status") or ""), "Модель · статус неизвестен")
-    _backup_label = "Резервная копия · подтверждена" if _backup_ok else "Резервная копия · нет свежего подтверждения"
     st.markdown(
         "<div class='neo-side-status'><div class='neo-side-status-head'>"
         "<i class='neo-side-status-dot'></i> Система активна</div>"
@@ -1297,7 +1307,6 @@ with st.sidebar:
             st.rerun()
 
         _automatic_result_sync_widget()
-        _automatic_sqlite_backup_widget()
 
         _sync_status = st.session_state.get("_forecast_ledger_sync_status") or {}
         if _sync_status.get("error"):
