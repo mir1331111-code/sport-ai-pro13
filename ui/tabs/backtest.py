@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import streamlit as st
 
-from config import DIV_NAMES
+from config import DIV_NAMES, STRONG_FORECAST_MIN_PROB
 from data.sources import load_seasonal, parse_date
 from model.engine import Engine
-from betting.kelly import edge, expected_value, kelly
+from betting.kelly import expected_value
+from betting.market_math import proportional_devig, blend_probability
+from betting.risk import size_bet, MIN_BET_ODDS
+from datetime import datetime, time
+import math
 
 
 def _f(value):
@@ -73,26 +77,12 @@ def _pick_historical_odds(row):
         }
     """
 
-    p1 = (
-        _f(row.get("PSH"))
-        or _f(row.get("B365H"))
-    )
+    for columns in (("PSH", "PSD", "PSA"), ("B365H", "B365D", "B365A")):
+        values = [_f(row.get(column)) for column in columns]
+        if all(v is not None and math.isfinite(v) and 1.01 < v <= 100 for v in values):
+            return dict(zip(("П1", "X", "П2"), values))
+    return {}
 
-    draw = (
-        _f(row.get("PSD"))
-        or _f(row.get("B365D"))
-    )
-
-    p2 = (
-        _f(row.get("PSA"))
-        or _f(row.get("B365A"))
-    )
-
-    return {
-        "П1": p1,
-        "X": draw,
-        "П2": p2,
-    }
 
 
 def _best_signal(P, odds, min_edge, min_ev):
@@ -107,6 +97,10 @@ def _best_signal(P, odds, min_edge, min_ev):
     """
 
     candidates = []
+    picks = ("П1", "X", "П2")
+    fair = proportional_devig(odds, picks, bookmaker_by_pick=dict.fromkeys(picks, "historical_single_book"))
+    if fair is None:
+        return None
 
     markets = (
         ("П1", P.get("p1")),
@@ -129,11 +123,15 @@ def _best_signal(P, odds, min_edge, min_ev):
         if not (0.0 < prob < 1.0):
             continue
 
-        if odd <= 1.01:
+        if odd < MIN_BET_ODDS:
             continue
 
-        market_edge = edge(prob, odd)
+        prob = blend_probability(prob, fair[pick])
+        market_edge = prob - fair[pick]
         ev = expected_value(prob, odd)
+
+        if prob < STRONG_FORECAST_MIN_PROB:
+            continue
 
         if market_edge < min_edge:
             continue
@@ -208,33 +206,11 @@ def render(matrix_n):
         0.01,
     )
 
-    b5, b6, b7 = st.columns(3)
-
-    bt_mode = b5.selectbox(
-        "Стейк",
-        [
-            "Flat",
-            "Kelly",
-        ],
-    )
-
-    flat_pct = b6.slider(
-        "Flat % банка",
-        0.25,
-        3.00,
-        1.00,
-        0.25,
-        disabled=bt_mode != "Flat",
-    )
-
-    kelly_frac = b7.slider(
-        "Kelly fraction",
-        0.05,
-        1.00,
-        0.25,
-        0.05,
-        disabled=bt_mode != "Kelly",
-    )
+    st.info("Диагностический бэктест 1X2: четверть Kelly, лимиты risk.py, "
+            "полная линия одного букмекера. Исторические подтверждения составов, "
+            "судьи и независимого допуска рынка отсутствуют; это не ROI боевого сканера.")
+    bt_edge = max(bt_edge, 0.05)
+    bt_ev = max(bt_ev, 0.05)
 
     if not st.button(
         "Прогнать",
@@ -292,7 +268,10 @@ def render(matrix_n):
         bank
     ]
 
-    peak_bank = bank
+    exposure = []
+    pending_learning = []
+    active_day = None
+    day_pnl = 0.0
 
     progress = st.progress(
         0.0
@@ -348,6 +327,16 @@ def render(matrix_n):
         # Значит результат текущего матча не попадает в модель.
         # ------------------------------------------------------------
 
+        if active_day != (md.date() if isinstance(md, datetime) else md):
+            if pending_learning:
+                engine.learn_batch(pending_learning)
+            pending_learning.clear()
+            bank += day_pnl
+            day_pnl = 0.0
+            equity_curve.append(bank)
+            exposure.clear()
+            active_day = md.date() if isinstance(md, datetime) else md
+
         if j >= MIN_TRAIN_MATCHES:
             try:
                 P = engine.predict(
@@ -388,39 +377,12 @@ def render(matrix_n):
                     # Размер ставки
                     # ------------------------------------------------
 
-                    if bt_mode == "Kelly":
-                        stake = kelly(
-                            prob=prob,
-                            odds=odd,
-                            bank=bank,
-                            frac=kelly_frac,
-                            cap=0.05,
-                        )
-
-                    else:
-                        stake = round(
-                            bank
-                            * (
-                                flat_pct
-                                / 100.0
-                            ),
-                            2,
-                        )
-
-                    # Без отрицательных/нулевых ставок.
-                    stake = max(
-                        0.0,
-                        float(stake),
-                    )
-
-                    # Абсолютный safety cap:
-                    # максимум 5% банка.
-                    stake = round(
-                        min(
-                            stake,
-                            bank * 0.05,
-                        ),
-                        2,
+                    stamp = datetime.combine(active_day, time.min)
+                    stake, _ = size_bet(
+                        probability=prob, odds=odd, bank=bank,
+                        bets=exposure, fixture_id="", match=f"{h} - {a}",
+                        date_iso=active_day.isoformat(), market="1X2",
+                        pick=pick, division=bt_div, now=stamp,
                     )
 
                     if stake > 0:
@@ -439,16 +401,11 @@ def render(matrix_n):
                         else:
                             pnl = -stake
 
-                        bank += pnl
+                        bank -= stake
+                        day_pnl += stake + pnl
+                        exposure.append({"stake": stake, "status": "pending", "placed_at": stamp.isoformat(), "match": f"{h} - {a}", "date_iso": active_day.isoformat(), "div": bt_div, "market": "1X2", "pick": pick})
+                        equity = bank + day_pnl
 
-                        equity_curve.append(
-                            bank
-                        )
-
-                        peak_bank = max(
-                            peak_bank,
-                            bank,
-                        )
 
                         log.append(
                             {
@@ -484,7 +441,7 @@ def render(matrix_n):
                                     2,
                                 ),
                                 "bank": round(
-                                    bank,
+                                    equity,
                                     2,
                                 ),
                             }
@@ -494,21 +451,8 @@ def render(matrix_n):
         # После прогноза текущий матч добавляется в модель.
         # ------------------------------------------------------------
 
-        try:
-            engine.learn_step(
-                h,
-                a,
-                hg,
-                ag,
-                r,
-                lg=bt_div,
-                match_num=j,
-                total=total,
-                match_date=md,
-            )
-
-        except Exception:
-            pass
+        pending_learning.append(dict(home=h, away=a, home_goals=hg, away_goals=ag,
+            row=r, league=bt_div, match_num=j, total=total, match_date=md))
 
         if j % 25 == 0:
             progress.progress(
@@ -521,6 +465,8 @@ def render(matrix_n):
                 )
             )
 
+    bank += day_pnl
+    equity_curve.append(bank)
     progress.progress(1.0)
 
     # ================================================================
@@ -530,7 +476,7 @@ def render(matrix_n):
     if not log:
         st.warning(
             "Сигналов нет. "
-            "Попробуй уменьшить min edge / min EV."
+            "Проверь покрытие исторических линий и условия отбора."
         )
         return
 
