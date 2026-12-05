@@ -5416,8 +5416,11 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         except Exception:
             pass
         st.error(message)
-        st.info("Проверь раздел «Диагностика» и последние строки журнала.")
-        return
+        st.info(
+            "Уже сохранённые карточки загружены из SQLite. "
+            "Экран обновится на частичный результат; полный запуск отмечен как прерванный."
+        )
+        st.rerun()
     finally:
         st.session_state["_scan_in_progress"] = False
         st.session_state.pop("_active_scan_run_id", None)
