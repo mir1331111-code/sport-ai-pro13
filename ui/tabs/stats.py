@@ -284,7 +284,7 @@ def _render_forecast_journal(D):
                             if main_rows else None
                         )
                     ) if main_rows else {},
-                    "main_vs_llm_paired_comparison": compare_forecast_rows(rows),
+                    "main_vs_llm_paired_comparison": compare_forecast_rows(rows, verified_timing_only=True),
                     "market_ledger_metrics": market_report,
                     "forecasts": rows,
                     "market_forecasts": market_rows,
@@ -548,6 +548,11 @@ def _render_independent_ai():
     c3.metric("Сверено основной модели", report["main_settled"])
     c4.metric("Сверено ИИ", report["ai_settled"])
 
+    if report.get("settled_unverified_timing"):
+        st.caption(
+            "В парное сравнение входят записи с подтверждённым временем готовности. "
+            f"Старых сверенных записей без такой отметки: {report['settled_unverified_timing']}."
+        )
     best = report.get("best_paired")
     if not best or not best.get("n"):
         st.info(

@@ -169,7 +169,6 @@ except ImportError as exc:
         raise
     settlement_ready = _settlement_ready_compat
     _SETTLEMENT_READY_FALLBACK = True
-from model.forecast_ledger import MarketForecastLedger  # noqa: E402
 from model.independent_forecasts import settle_due_forecasts  # noqa: E402
 from ui import theme  # noqa: E402
 from ui.tabs import scanner, portfolio, stats, calculator, backtest, analytics, dashboard  # noqa: E402
@@ -369,7 +368,8 @@ if "data" not in st.session_state:
         "mode": "paper",
     }
 
-D = st.session_state.data
+D = usage.latest_portfolio(st.session_state.data)
+st.session_state.data = D
 D.setdefault("meta", {})
 # Credentials live outside portfolio data and backup/sync files.
 _saved_ui_secrets = load_local_secrets()
@@ -605,32 +605,6 @@ def _auto_settle(D, force: bool = False):
             continue
         bets[idx] = b2
 
-        if db.SQLITE_BOOT_OK:
-            try:
-                if b2.get("id") is not None:
-                    db.update_bet(
-                        int(b2["id"]), status=b2.get("status"),
-                        score=b2.get("score"), settled_at=b2.get("settled_at"),
-                    )
-                else:
-                    db.update_bet_by_identity(
-                        b2.get("match"), b2.get("market"), b2.get("pick"),
-                        b2.get("date_iso"), status=b2.get("status"),
-                        score=b2.get("score"), settled_at=b2.get("settled_at"),
-                    )
-            except Exception as exc:
-                log.warning("SQLite settle persist error: %s", type(exc).__name__)
-
-        audit_key = b2.get("market_forecast_key")
-        if audit_key:
-            try:
-                MarketForecastLedger(DB_FILE).settle(
-                    str(audit_key), outcome, result_score=result_label,
-                    actual_value=actual_stat_value,
-                    settlement_source=str(source or "auto"),
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                log.warning("Market forecast audit settle error: %s", type(exc).__name__)
         closed += 1
 
     for idx, b in enumerate(bets):
@@ -662,55 +636,26 @@ def _void_stale(D):
             except (KeyError, TypeError, ValueError):
                 pass
             bets[idx] = b2
-            if db.SQLITE_BOOT_OK:
-                try:
-                    if b2.get("id") is not None:
-                        db.update_bet(
-                            int(b2["id"]),
-                            status="void",
-                            score=b2.get("score"),
-                            settled_at=b2.get("settled_at"),
-                        )
-                    else:
-                        db.update_bet_by_identity(
-                            b2.get("match"),
-                            b2.get("market"),
-                            b2.get("pick"),
-                            b2.get("date_iso"),
-                            status="void",
-                            score=b2.get("score"),
-                            settled_at=b2.get("settled_at"),
-                        )
-                except Exception as e:
-                    log.warning("SQLite stale-void persist error: %s", e)
-            audit_key = b2.get("market_forecast_key")
-            if audit_key:
-                try:
-                    MarketForecastLedger(DB_FILE).settle(
-                        str(audit_key),
-                        "void",
-                        result_score=str(b2.get("score") or "void (manual, no result)"),
-                        settlement_source="manual_stale_void",
-                        settled_at=b2.get("settled_at"),
-                    )
-                except (KeyError, TypeError, ValueError) as audit_exc:
-                    log.warning(
-                        "Market forecast stale-void audit error: %s",
-                        type(audit_exc).__name__,
-                    )
             n += 1
     D2["bets"] = bets
     D2["stats"] = _recompute_stats(bets, D2.get("stats"))
     return D2, n
 
 
-def _apply_settle_result(D2, closed, tried, event):
-    st.session_state.data = D2
-    if closed > 0 or tried > 0:
-        usage.set_local_data(D2)
-    if closed > 0:
-        db.log_bank(D2.get("bank", DEFAULT_BANK), event=event)
-        db.invalidate_caches()
+def _apply_settle_result(previous, updated, closed, event):
+    if previous.get("bets") == updated.get("bets"):
+        return closed
+    try:
+        st.session_state.data = usage.save_portfolio_change(
+            previous, updated, event=event if closed else None,
+        )
+        return closed
+    except db.PortfolioConflict:
+        st.session_state.data = usage.latest_portfolio(previous)
+        st.warning("Портфель изменился в другой вкладке. Показано актуальное состояние.")
+    except Exception as exc:
+        st.warning(f"Не удалось сохранить расчёт портфеля: {type(exc).__name__}.")
+    return 0
 
 
 def _sync_forecast_results(force: bool = False):
@@ -791,9 +736,9 @@ def _automatic_result_sync_widget():
     if now_ts - last_portfolio_check >= AUTO_SETTLE_EVERY_SEC:
         st.session_state["_last_auto_settle_ts"] = now_ts
         try:
-            current_data = st.session_state.get("data") or {}
+            current_data = usage.latest_portfolio(st.session_state.get("data") or {})
             updated_data, closed, tried = _auto_settle(current_data)
-            _apply_settle_result(updated_data, closed, tried, "auto_settle")
+            closed = _apply_settle_result(current_data, updated_data, closed, "auto_settle")
             st.session_state["_portfolio_auto_settlement_status"] = {
                 "closed": closed, "tried": tried,
                 "checked_at": datetime.now(timezone.utc).isoformat(),
@@ -826,8 +771,8 @@ if _now_ts - st.session_state.get("_last_auto_settle_ts", 0) > AUTO_SETTLE_EVERY
     st.session_state["_last_auto_settle_ts"] = _now_ts
     with st.spinner("Проверяю результаты матчей…"):
         D2, n, tried = _auto_settle(D)
-    _apply_settle_result(D2, n, tried, "auto_settle")
-    D = D2
+    n = _apply_settle_result(D, D2, n, "auto_settle")
+    D = st.session_state.data
     if n > 0:
         st.toast(f"🔄 Авто-закрыто {n} ставок", icon="✅")
 
@@ -1295,7 +1240,7 @@ with st.sidebar:
             with st.spinner("Проверяю портфель и все журналы прогнозов…"):
                 D2, n, tried = _auto_settle(D, force=True)
                 forecast_sync = _sync_forecast_results(force=True)
-            _apply_settle_result(D2, n, tried, "manual_check")
+            n = _apply_settle_result(D, D2, n, "manual_check")
             forecast_sync = forecast_sync or {}
             st.success(
                 f"Закрыто ставок: {n} · подтверждено прогнозов модели/ИИ: "
@@ -1334,8 +1279,7 @@ with st.sidebar:
                                      width="stretch",
                                      help="Помечает ставки как void и возвращает стейк в банк"):
             D2, n = _void_stale(D)
-            _apply_settle_result(D2, n, 0, "void_stale")
-            usage.set_local_data(D2)
+            n = _apply_settle_result(D, D2, n, "void_stale")
             st.toast(f"Возвращены стейки: {n}")
             st.rerun()
 
@@ -1523,9 +1467,9 @@ with st.sidebar:
                     for _sk in SECRET_KEYS:
                         if D["meta"].get(_sk):
                             _r["meta"][_sk] = D["meta"][_sk]
-                    st.session_state.data = _r
-                    usage.set_local_data(_r)
-                    db.invalidate_caches()
+                    st.session_state.data = usage.save_portfolio_change(
+                        D, _r, event="restore_portfolio", replace_state=True,
+                    )
                     st.success("✅ Восстановлено!")
                     st.rerun()
                 except Exception as e:
@@ -1542,15 +1486,20 @@ with st.sidebar:
             st.warning("Удалить ВСЕ ставки?")
             cc1, cc2 = st.columns(2)
             if cc1.button("Да", key="confirm_yes"):
-                D["bets"] = []
-                D["cards"] = []
-                D["bank"] = DEFAULT_BANK
-                D["stats"] = {"won": 0, "lost": 0, "profit": 0, "push": 0, "void": 0}
-                D["meta"]["initial_bank"] = DEFAULT_BANK
-                usage.set_local_data(D)
-                db.invalidate_caches()
-                st.session_state.confirm_clear = False
-                st.rerun()
+                cleared = {
+                    **D, "bets": [], "cards": [], "bank": DEFAULT_BANK,
+                    "stats": {"won": 0, "lost": 0, "profit": 0, "push": 0, "void": 0},
+                    "meta": {**D["meta"], "initial_bank": DEFAULT_BANK},
+                }
+                try:
+                    st.session_state.data = usage.save_portfolio_change(
+                        D, cleared, event="reset_portfolio", replace_state=True,
+                    )
+                except (db.PortfolioConflict, RuntimeError) as exc:
+                    st.warning(f"Не удалось очистить портфель: {type(exc).__name__}.")
+                else:
+                    st.session_state.confirm_clear = False
+                    st.rerun()
             if cc2.button("Нет", key="confirm_no"):
                 st.session_state.confirm_clear = False
                 st.rerun()
@@ -1571,7 +1520,7 @@ if active_section != "🏠 Дашборд":
     """, unsafe_allow_html=True)
 
 if active_section == "🏠 Дашборд":
-    dashboard.render()
+    dashboard.render(matrix_n)
 elif active_section == "🏟 Сканер матчей":
     scanner.render(min_prob, kelly_frac, matrix_n, min_edge)
 elif active_section == "📊 Прогнозы":
@@ -1585,7 +1534,7 @@ elif active_section == "🧠 Обучение":
 elif active_section == "🛡️ Риск":
     analytics.render_portfolio_risk()
 elif active_section == "🧪 Model Lab":
-    analytics.render_model_lab()
+    analytics.render_model_lab(matrix_n)
 elif active_section == "⚙️ API Center":
     analytics.render_api_center()
 else:

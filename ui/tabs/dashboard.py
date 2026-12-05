@@ -27,6 +27,7 @@ from config import (
 from betting.risk import MIN_BET_ODDS
 from ui.cards import _LEAGUE_FLAGS
 from model.forecast_ledger import ForecastLedger
+from model.holdout import load_fixed_holdout_gate_status
 from model.independent_forecasts import compare_forecast_rows
 
 
@@ -711,7 +712,7 @@ def _ledger_snapshot():
         reliability = ledger.reliability_bins(
             bins=10, model_version=active_version
         )
-        ai_comparison = compare_forecast_rows(all_rows)
+        ai_comparison = compare_forecast_rows(all_rows, verified_timing_only=True)
         return {
             "ok": True,
             "rows": active_rows,
@@ -1901,7 +1902,7 @@ def dashboard_model_coverage_diagnostics(cards):
     return result
 
 
-def render():
+def render(matrix_n=12):
     data = st.session_state.get("data") or {}
     cards = [
         card for card in (data.get("cards") or [])
@@ -1920,6 +1921,22 @@ def render():
         "</div>",
         unsafe_allow_html=True,
     )
+
+    scan_failure = data.get("scan_failure")
+    if isinstance(scan_failure, dict):
+        last_scan = data.get("scan_meta") or {}
+        last_completed = last_scan.get("scan_completed_at")
+        message = str(scan_failure.get("message") or "Последний скан прерван.")
+        if cards and not scan_failure.get("recovered_cards"):
+            if last_completed:
+                try:
+                    last_completed = datetime.fromisoformat(last_completed).astimezone(now.tzinfo)
+                    message += f" Показан последний набор от {last_completed:%d.%m.%Y %H:%M}."
+                except (TypeError, ValueError):
+                    message += " Показан последний сохранённый набор."
+            else:
+                message += " Показан последний сохранённый набор."
+        st.warning(message)
 
     leagues = sorted({
         str(card.get("league") or card.get("div") or "").strip()
@@ -1970,6 +1987,14 @@ def render():
         cards, now=now, period_end=period_end, selected_league=selected_league,
         approved_only=True,
     )["approved"]
+    if any(item["family"] == "goals" for item in approved):
+        gate = load_fixed_holdout_gate_status(matrix_n=matrix_n)
+        approved = [
+            item for item in approved
+            if item["family"] != "goals" or (
+                gate["passed"] and gate["experiment_id"] == item["card"].get("fixed_holdout_experiment_id")
+            )
+        ]
     if approved:
         st.caption(
             f"Допущено: {len(approved)} сигналов по "

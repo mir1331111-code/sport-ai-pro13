@@ -5,9 +5,11 @@ The app entry point is `App.py`. It is a Streamlit application and the repositor
 ## Streamlit Community Cloud
 ## Match and odds source priority
 
-When the SStats key is configured and `Games/list` returns fixtures, SStats is the only source for the scanner's match list and bookmaker odds. ESPN, TheSportsDB and football-data.org are not queried for that scan; they are used only as schedule fallbacks when SStats is not configured or returns no fixtures. A fallback provider can never supply prices: all price-like fields are removed unless the row carries an SStats game ID. Automatic CSV/JSON odds imports and Highlightly are not used. SStats fixture IDs are retained for `Odds/{gameId}` and other SStats match endpoints.
+SStats is the primary match feed and the only automatic source of bookmaker quotes. ESPN, TheSportsDB and configured football-data.org can add fixtures missing from SStats and supplement visual metadata. Supplemental fixtures carry no bookmaker prices. SStats fixture IDs are retained for `Odds/{gameId}` and context endpoints.
 
 SStats also supplies optional match context through its own Games/injuries, Ls/GameInfo and Ls/GameLineups endpoints. Ls/List only resolves the SStats/Flashscore event ID for a fixture already selected by Games/list; it never adds or replaces scanner fixtures.
+
+A routine scan reuses the fitted model and refreshes the current fixture feeds. An expired SStats history cache or a new competition leaves matches with limited training coverage in the forecast view. Use the scanner's **Обновить историю команд текущих лиг** button to request a history update, or **Полное обновление архивов + market benchmark** to rerun the market checks. A fresh container without a fitted cache builds the base model from seasonal CSVs and the saved SQLite archive.
 
 1. Open [share.streamlit.io](https://share.streamlit.io/) and switch to the GitHub workspace for mir1331111-code.
 2. Manage the app connected to `mir1331111-code/sport-ai-pro13`, branch `main`, entry point `App.py`.
@@ -23,7 +25,6 @@ SStats also supplies optional match context through its own Games/injuries, Ls/G
    FDORG_TOKEN = "..."
    FOOTBALLAPI_KEY = "..."
    XAI_API_KEY = "..."
-   HIGHLIGHTLY_API_KEY = "..."
    ```
 
    Replace `APP_TIMEZONE` with your own IANA timezone (for example `Europe/Helsinki` or `Asia/Yekaterinburg`). `GITHUB_TOKEN` is a fine-grained GitHub token with **Gists: Read and write** only; it is used for the encrypted SQLite Secret Gist backup. Do not paste secrets into repository files or send them in chat.
@@ -88,7 +89,6 @@ Existing app integrations can be configured in Streamlit Secrets as needed:
 FOOTBALLAPI_KEY = "..."
 FDORG_TOKEN = "..."
 SSTATS_API_KEY = "..."
-HIGHLIGHTLY_API_KEY = "..."
 ```
 
 These are optional for launching the application; the specific features they supply will remain unavailable until configured.

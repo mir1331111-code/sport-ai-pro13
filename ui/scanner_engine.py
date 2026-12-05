@@ -452,7 +452,7 @@ def _refresh_engine_market_validation(
     from model.walk_forward import walk_forward_compare, totals_market_is_validated
     validation_key = validation_cache_key(
         walk_forward_rows, matrix_n=matrix_n,
-        model_version=f"{APP_VERSION}-warmup-holdout-v1",
+        model_version=f"{APP_VERSION}-warmup-holdout-v2",
     )
     cached_validation = cache_get(validation_key, 30 * 86400)
 
@@ -695,8 +695,7 @@ def _refresh_engine_market_validation(
             )
         blend_report = totals_backtest.get("market_blends") or {}
         blend_arms = (blend_report.get("weights_model_market") or {})
-        for weight in ("0.25", "0.50", "0.75"):
-            arm = blend_arms.get(weight) or {}
+        for weight, arm in sorted(blend_arms.items()):
             blend_metrics = arm.get("metrics") or {}
             model_delta = (arm.get("vs_model") or {}).get("differences") or {}
             market_delta = (arm.get("vs_market") or {}).get("differences") or {}
@@ -997,7 +996,6 @@ def _load_engine(
 ):
     """Use the fitted engine for normal scans; read/replay history only on explicit refresh or cold start."""
     import pickle, gzip, os, json
-    from config import DISK_CACHE_DIR
     from model.cache_locks import get_keyed_lock
 
     from model.incremental import (
@@ -1009,78 +1007,37 @@ def _load_engine(
         footballapi_key=footballapi_key,
         custom_historical_rows=custom_historical_rows,
     )
-    legacy_key = _legacy_live_slate_engine_key(
-        matrix_n,
-        footballapi_key=footballapi_key,
-        custom_historical_rows=custom_historical_rows,
-        extra_divisions=extra_divisions,
-    )
     stable_session_key = f"_trained_engine_{stable_key}"
+    stable_path = os.path.join(DISK_CACHE_DIR, f"{stable_key}.pkl.gz")
     shared_stable = _shared_engine_cache()
     stable_guard = shared_stable.setdefault("lock", threading.RLock())
-    stable_candidate = None
     with stable_guard:
         stable_candidate = shared_stable.setdefault("engines", {}).get(stable_key)
-    if stable_candidate is None:
-        try:
-            stable_candidate = st.session_state.get(stable_session_key)
-        except Exception:
+    if not _valid_fitted_engine(stable_candidate):
+        # The lookup restores a canonical disk/session entry or promotes an
+        # actual legacy hit. A warm canonical entry never needs repacking.
+        if has_cached_engine(
+            matrix_n, footballapi_key=footballapi_key,
+            custom_historical_rows=custom_historical_rows,
+            extra_divisions=extra_divisions,
+        ):
+            with stable_guard:
+                stable_candidate = shared_stable["engines"][stable_key]
+        else:
             stable_candidate = None
-    stable_path = os.path.join(DISK_CACHE_DIR, f"{stable_key}.pkl.gz")
-    lookup_keys = [stable_key]
-    if legacy_key != stable_key:
-        lookup_keys.append(legacy_key)
-    if stable_candidate is None:
-        for lookup_key in lookup_keys:
-            lookup_path = os.path.join(DISK_CACHE_DIR, f"{lookup_key}.pkl.gz")
-            if not os.path.exists(lookup_path):
-                continue
-            try:
-                if os.path.getsize(lookup_path) > 350 * 1024 * 1024:
-                    raise ValueError("cache file exceeds 350 MB safety limit")
-                with open(lookup_path, "rb") as file_obj:
-                    cached_data = pickle.loads(gzip.decompress(file_obj.read()))
-                disk_engine = cached_data.get("engine") if isinstance(cached_data, dict) else None
-                if (
-                    isinstance(cached_data, dict)
-                    and cached_data.get("fp") == APP_VERSION
-                    and cached_data.get("cache_key") == lookup_key
-                    and _valid_fitted_engine(disk_engine)
-                ):
-                    stable_candidate = disk_engine
-                    logs.append(
-                        "💾 Найден стабильный дисковый кэш обученной модели."
-                        if lookup_key == stable_key else
-                        "♻️ Найден прежний кэш модели; переношу на ключ обучения без текущих лиг."
-                    )
-                    break
-            except Exception as exc:
-                logs.append(f"ℹ️ Дисковый кэш {lookup_key[:18]} не использован ({type(exc).__name__}).")
 
-    # Fast path: the normal live scanner only reads the fitted model. It does
-    # not download/reparse the 5-season archive, rebuild validation samples,
-    # recalculate the historical walk-forward benchmark, or replay training.
-    if (
-        stable_candidate is not None
-        and hasattr(stable_candidate, "match_stats")
-        and getattr(stable_candidate, "trained_n", 0) > 0
-        and getattr(stable_candidate, "_incremental_manifest", None)
-        and not refresh_history
-    ):
-        if legacy_key != stable_key:
-            _promote_stable_engine_cache(stable_candidate, stable_key, logs)
-        with stable_guard:
-            shared_stable.setdefault("engines", {})[stable_key] = stable_candidate
-        try:
-            st.session_state[stable_session_key] = stable_candidate
-        except Exception:
-            pass
+    if stable_candidate is not None and not refresh_history:
         logs.append(
             f"⚡ Исторический архив не перечитывался: готовая модель из кэша "
             f"({stable_candidate.trained_n} обучающих матчей). "
             "Для обновления истории используй отдельную кнопку в блоке архивов."
         )
         return stable_candidate
+
+    if stable_candidate is None and not refresh_history:
+        logs.append(
+            "🧠 Готовой модели в кэше нет. Загружаю сезонную историю для базового обучения."
+        )
 
     # Only a cold start or an explicit history refresh enters this block.
     seasonal_snapshot = _load_seasonal_history(

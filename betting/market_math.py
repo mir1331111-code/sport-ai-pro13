@@ -8,6 +8,8 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 
+PRODUCTION_MODEL_WEIGHT = 0.40
+
 
 def proportional_devig(
     odds: Mapping[str, float],
@@ -48,13 +50,13 @@ def proportional_devig(
     return probabilities
 
 
-def blend_probability(model_probability: float, market_probability: float, model_weight: float = 0.40) -> float:
+def blend_probability(model_probability: float, market_probability: float, model_weight: float = PRODUCTION_MODEL_WEIGHT) -> float:
     """Conservatively shrink a model probability toward a no-vig market benchmark."""
     model_probability = float(model_probability)
     market_probability = float(market_probability)
     model_weight = float(model_weight)
-    if not (0.0 < model_probability < 1.0):
-        raise ValueError("model_probability must be between 0 and 1")
+    if not (0.0 <= model_probability <= 1.0):
+        raise ValueError("model_probability must be in [0, 1]")
     if not (0.0 < market_probability < 1.0):
         raise ValueError("market_probability must be between 0 and 1")
     if not (0.0 <= model_weight <= 1.0):

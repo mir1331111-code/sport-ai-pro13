@@ -13,6 +13,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from typing import Iterable, Optional
 
@@ -27,6 +28,8 @@ except Exception:
         return deco
 
 from config import DB_FILE
+
+PORTFOLIO_FIELDS = ("bets", "bank", "stats")
 
 log = logging.getLogger("sqlite_store")
 _LOCK = threading.RLock()
@@ -151,41 +154,49 @@ def invalidate_caches() -> None:
             pass
 
 
+_INSERT_BET = """
+    INSERT INTO bets (match, match_ru, div, league, market, pick, odds, closing_odds,
+                      stake, prob, status, score, strat, odds_source, mode, fixture_id,
+                      scan_run_id, forecast_key, market_forecast_key, date, date_iso,
+                      date_time, ev, clv, settled_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+"""
+
+
+def _bet_row(b):
+    return (
+        b.get("match"), b.get("match_ru"), b.get("div"), b.get("league"),
+        b.get("market"), b.get("pick"), float(b.get("odds") or 0),
+        b.get("closing_odds"), float(b.get("stake") or 0),
+        b.get("prob"), b.get("status", "pending"), b.get("score"),
+        b.get("strat"), b.get("odds_source"), b.get("mode"),
+        str(b.get("fixture_id")) if b.get("fixture_id") else None,
+        str(b.get("scan_run_id")) if b.get("scan_run_id") else None,
+        str(b.get("forecast_key")) if b.get("forecast_key") else None,
+        str(b.get("market_forecast_key")) if b.get("market_forecast_key") else None,
+        b.get("date"), b.get("date_iso"), b.get("date_time"),
+        b.get("ev"), b.get("clv"), b.get("settled_at"),
+    )
+
+
+@contextmanager
+def _write_transaction():
+    with _db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+
 def insert_bets_batch(bets: Iterable) -> int:
-    rows = []
-    for b in bets:
-        if not isinstance(b, dict):
-            continue
-        rows.append((
-            b.get("match"), b.get("match_ru"), b.get("div"), b.get("league"),
-            b.get("market"), b.get("pick"), float(b.get("odds") or 0),
-            b.get("closing_odds"), float(b.get("stake") or 0),
-            b.get("prob"), b.get("status", "pending"), b.get("score"),
-            b.get("strat"), b.get("odds_source"), b.get("mode"),
-            str(b.get("fixture_id")) if b.get("fixture_id") else None,
-            str(b.get("scan_run_id")) if b.get("scan_run_id") else None,
-            str(b.get("forecast_key")) if b.get("forecast_key") else None,
-            str(b.get("market_forecast_key")) if b.get("market_forecast_key") else None,
-            b.get("date"), b.get("date_iso"), b.get("date_time"),
-            b.get("ev"), b.get("clv"), b.get("settled_at"),
-        ))
+    rows = [_bet_row(bet) for bet in bets if isinstance(bet, dict)]
     if not rows:
         return 0
-    with _db() as c:
-        try:
-            c.execute("BEGIN")
-            c.executemany("""
-                INSERT INTO bets (match, match_ru, div, league, market, pick,
-                                  odds, closing_odds, stake, prob, status, score,
-                                  strat, odds_source, mode, fixture_id, scan_run_id,
-                                  forecast_key, market_forecast_key,
-                                  date, date_iso, date_time, ev, clv, settled_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """, rows)
-            c.execute("COMMIT")
-        except Exception:
-            c.execute("ROLLBACK")
-            raise
+    with _write_transaction() as conn:
+        conn.executemany(_INSERT_BET, rows)
     invalidate_caches()
     return len(rows)
 
@@ -378,45 +389,24 @@ def get_meta(key: str, default: Optional[str] = None) -> Optional[str]:
                       (str(key),)).fetchone()
         return r[0] if r else default
 
-def save_app_state(data: dict, updated_at_ns: int) -> None:
-    """Persist the non-secret Streamlit portfolio/dashboard state in SQLite.
-
-    This table is included in the encrypted remote DB snapshot, so Cloud
-    container replacement does not drop the state that used to live only in
-    neuro_local.json.
-    """
-    if not isinstance(data, dict):
-        raise ValueError("app state must be an object")
-    stamp = int(updated_at_ns)
-    if stamp <= 0:
-        raise ValueError("app state timestamp must be positive")
+def _write_app_state(conn, data, stamp):
+    if not isinstance(data, dict) or int(stamp) <= 0:
+        raise ValueError("app state requires an object and positive timestamp")
     payload = json.dumps(
-        data, ensure_ascii=False, separators=(",", ":"),
-        default=str, allow_nan=False,
+        data, ensure_ascii=False, separators=(",", ":"), default=str, allow_nan=False,
     )
-    with _db() as c:
-        c.execute("BEGIN IMMEDIATE")
-        try:
-            c.executemany(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
-                [
-                    ("app_state_json", payload),
-                    ("app_state_updated_at_ns", str(stamp)),
-                ],
-            )
-            c.execute("COMMIT")
-        except Exception:
-            c.execute("ROLLBACK")
-            raise
+    conn.executemany(
+        "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+        [("app_state_json", payload), ("app_state_updated_at_ns", str(stamp))],
+    )
+    return {"data": data, "updated_at_ns": int(stamp)}
 
 
-def load_app_state() -> dict | None:
-    """Read the durable non-secret app state; malformed snapshots fail closed."""
-    with _db() as c:
-        rows = c.execute(
-            "SELECT key,value FROM meta WHERE key IN "
-            "('app_state_json','app_state_updated_at_ns')"
-        ).fetchall()
+def _load_app_state(conn):
+    rows = conn.execute(
+        "SELECT key,value FROM meta WHERE key IN "
+        "('app_state_json','app_state_updated_at_ns')"
+    ).fetchall()
     values = {str(row[0]): str(row[1]) for row in rows}
     raw = values.get("app_state_json")
     if not raw:
@@ -429,6 +419,140 @@ def load_app_state() -> dict | None:
     if not isinstance(data, dict) or stamp <= 0:
         raise ValueError("stored SQLite app state metadata is invalid")
     return {"data": data, "updated_at_ns": stamp}
+
+
+def load_app_state() -> dict | None:
+    """Read the durable non-secret app state."""
+    with _db() as conn:
+        return _load_app_state(conn)
+
+
+def save_app_state(data: dict, updated_at_ns: int, *, preserve_portfolio=False) -> dict:
+    """Persist non-secret app state and preserve concurrent portfolio changes."""
+    with _write_transaction() as conn:
+        current = _load_app_state(conn)
+        if preserve_portfolio and current:
+            data = dict(data)
+            for key in PORTFOLIO_FIELDS:
+                if key in current["data"]:
+                    data[key] = current["data"][key]
+            current_meta = current["data"].get("meta") or {}
+            if "initial_bank" in current_meta:
+                data["meta"] = {**(data.get("meta") or {}), "initial_bank": current_meta["initial_bank"]}
+            updated_at_ns = max(updated_at_ns, current["updated_at_ns"] + 1)
+        elif current and updated_at_ns <= current["updated_at_ns"]:
+            return current
+        return _write_app_state(conn, data, updated_at_ns)
+
+
+class PortfolioConflict(RuntimeError):
+    """A settlement was based on a portfolio that changed meanwhile."""
+
+
+def add_portfolio_bets(fallback, candidates, *, event):
+    """Check kickoff, duplicates, balance and risk against the locked current state."""
+    from datetime import datetime
+
+    from betting.risk import _same_fixture, size_bet
+    from data.fixture_time import app_timezone, fixture_kickoff_local
+
+    with _write_transaction() as conn:
+        snapshot = _load_app_state(conn)
+        state = dict(snapshot["data"] if snapshot else fallback)
+        bets = list(state.get("bets") or [])
+        bank = float(state.get("bank") or 0)
+        placed = []
+        for candidate in candidates:
+            now = datetime.now(app_timezone())
+            kickoff = fixture_kickoff_local(candidate)
+            try:
+                received_at = datetime.fromisoformat(str(candidate.get("odds_received_at")))
+            except (TypeError, ValueError):
+                continue
+            if (
+                kickoff is None or kickoff <= now
+                or received_at.utcoffset() is None or received_at > now
+            ):
+                continue
+            if any(
+                bet.get("status") == "pending"
+                and bet.get("market") == candidate.get("market")
+                and bet.get("pick") == candidate.get("pick")
+                and _same_fixture(bet, candidate)
+                for bet in bets if isinstance(bet, dict)
+            ):
+                continue
+            stake, details = size_bet(
+                probability=candidate.get("prob"), odds=candidate.get("odds"),
+                bank=bank, bets=bets, fixture_id=candidate.get("fixture_id"),
+                match=candidate.get("match"), date_iso=candidate.get("date_iso"),
+                market=candidate.get("market"), pick=candidate.get("pick"),
+                division=candidate.get("div"), now=now,
+            )
+            if stake <= 0:
+                continue
+            bet = {
+                **candidate, "stake": stake, "status": "pending",
+                "date_time": now.isoformat(),
+                "risk_policy": {
+                    **(candidate.get("risk_policy") or {}),
+                    "stake_reason": details["reason"],
+                },
+            }
+            bet["id"] = conn.execute(_INSERT_BET, _bet_row(bet)).lastrowid
+            bets.append(bet)
+            placed.append(bet)
+            bank = max(0.0, bank - stake)
+            conn.execute(
+                "INSERT INTO bank_history(bank,event,bet_id,pnl) VALUES(?,?,?,?)",
+                (bank, event, bet["id"], -stake),
+            )
+        if placed:
+            state.update(bank=bank, bets=bets)
+            stamp = max(time.time_ns(), (snapshot or {}).get("updated_at_ns", 0) + 1)
+            snapshot = _write_app_state(conn, state, stamp)
+    if placed:
+        invalidate_caches()
+    return snapshot, placed
+
+
+def save_portfolio_change(previous, updated, *, event, replace_state=False):
+    """Commit results or an explicit restore/reset from a current portfolio snapshot."""
+    with _write_transaction() as conn:
+        snapshot = _load_app_state(conn)
+        current = snapshot["data"] if snapshot else previous
+        if any(
+            current.get(key, previous.get(key)) != previous.get(key)
+            for key in PORTFOLIO_FIELDS
+        ):
+            raise PortfolioConflict()
+        state = dict(updated if replace_state else current)
+        state.update({key: updated[key] for key in PORTFOLIO_FIELDS if key in updated})
+        earlier = previous.get("bets") or []
+        for index, bet in enumerate(state.get("bets") or []):
+            if not isinstance(bet, dict) or (index < len(earlier) and earlier[index] == bet):
+                continue
+            identity = (bet.get("match"), bet.get("market"), bet.get("pick"), bet.get("date_iso"))
+            row = conn.execute(
+                """SELECT id FROM bets WHERE match IS ? AND market IS ? AND pick IS ?
+                   AND date_iso IS ? AND (id=? OR status='pending')
+                   ORDER BY (id=?) DESC, id DESC LIMIT 1""",
+                (*identity, bet.get("id"), bet.get("id")),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE bets SET status=?, score=?, settled_at=? WHERE id=?",
+                    (bet.get("status", "pending"), bet.get("score"), bet.get("settled_at"), row[0]),
+                )
+        if event:
+            conn.execute(
+                "INSERT INTO bank_history(bank,event) VALUES(?,?)", (float(state["bank"]), event),
+            )
+        stamp = max(time.time_ns(), (snapshot or {}).get("updated_at_ns", 0) + 1)
+        result = _write_app_state(conn, state, stamp)
+    invalidate_caches()
+    return result
+
 
 def save_completed_results(payload: dict) -> str:
     """Persist one deduplicated daily results archive in SQLite."""

@@ -19,9 +19,11 @@ import subprocess
 import tempfile
 from collections import defaultdict
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from betting.market_math import PRODUCTION_MODEL_WEIGHT, blend_probability
 from model.engine import Engine, _row_xg_pair
 from model.walk_forward import (
     _ClusteredRecords,
@@ -219,6 +221,36 @@ def _git_revision() -> str:
         return os.environ.get("GITHUB_SHA", "unknown")
 
 
+@lru_cache(maxsize=1)
+def _holdout_code_hash() -> str:
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in (
+        root / "engine.py", root / "temporal.py", root / "calibration.py",
+        root / "walk_forward.py", root / "holdout.py",
+        root.parent / "betting" / "market_math.py",
+    ):
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _model_signature(engine: Engine) -> dict:
+    return {
+        "code_sha256": _holdout_code_hash(),
+        "matrix_n": engine.matrix_n,
+        "half_life_days": engine.half_life_days,
+        "temporal_weighting": engine.temporal_weighting,
+        "league_rho_fitting": engine.league_rho_fitting,
+        "form_adjustment_weight": engine.form_adjustment_weight,
+        "rest_days_adjustment": engine.rest_days_adjustment,
+    }
+
+
+def _manifest_hash(manifest: Mapping[str, Any]) -> str:
+    data = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
 def _append(records: _ClusteredRecords, cluster: str, probabilities: dict, outcome: str) -> None:
     records.set_cluster(cluster)
     records.append((probabilities, outcome))
@@ -359,6 +391,7 @@ def evaluate_fixed_holdout(
     records = {name: _ClusteredRecords() for name in arm_names}
     market_records = _ClusteredRecords()
     candidate_on_market_records = _ClusteredRecords()
+    value_blend_records = _ClusteredRecords()
     league_records: dict[str, dict] = {}
     season_records: dict[str, dict] = {}
     league_season_records: dict[str, dict] = {}
@@ -466,10 +499,15 @@ def evaluate_fixed_holdout(
                 else:
                     market_sources[market_source] += 1
                     _append(market_records, cluster_id, market_probabilities, outcome)
-                    _append(candidate_on_market_records, cluster_id, {
+                    model_probabilities = {
                         "H": full_prediction["p1"],
                         "D": full_prediction["x"],
                         "A": full_prediction["p2"],
+                    }
+                    _append(candidate_on_market_records, cluster_id, model_probabilities, outcome)
+                    _append(value_blend_records, cluster_id, {
+                        key: blend_probability(value, market_probabilities[key])
+                        for key, value in model_probabilities.items()
                     }, outcome)
 
                 for mapping, key in (
@@ -596,6 +634,7 @@ def evaluate_fixed_holdout(
         "matrix_n": int(matrix_n),
         "half_life_days": float(half_life_days),
         "model_version": model_version or _git_revision(),
+        "model_signature": _model_signature(models["full"]),
         "dataset_sha256": dataset_sha256,
         "dataset_source": dataset_source.strip(),
         "leagues": {code: leagues[code] for code in league_codes},
@@ -605,9 +644,7 @@ def evaluate_fixed_holdout(
         "odds_timestamp_field": odds_timestamp_field,
         "kickoff_timestamp_field": kickoff_timestamp_field,
     }
-    experiment_id = hashlib.sha256(
-        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    experiment_id = _manifest_hash(manifest)
 
     return {
         "schema": "sport-ai-model-lab-v1",
@@ -634,6 +671,18 @@ def evaluate_fixed_holdout(
             "metrics": market_metrics,
             "candidate_on_same_fixtures": candidate_market_metrics,
             "candidate_minus_market": candidate_minus_market,
+            "production_value_blend": {
+                "model_weight": PRODUCTION_MODEL_WEIGHT,
+                "metrics": _metrics(value_blend_records, bootstrap_samples=bootstrap_samples, seed=17104),
+                "vs_model": _paired_differences(
+                    value_blend_records, candidate_on_market_records,
+                    bootstrap_samples=bootstrap_samples, seed=17105,
+                ),
+                "vs_market": _paired_differences(
+                    value_blend_records, market_records,
+                    bootstrap_samples=bootstrap_samples, seed=17106,
+                ),
+            },
             "source_counts": market_sources,
             "timestamp_audit": {
                 **timestamp_audit,
@@ -725,6 +774,10 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     data = report.get("data_quality") or {}
     xg = report.get("xg_usage") or {}
     candidate_ci = candidate.get("confidence_intervals_95") or {}
+    blend = market.get("production_value_blend") or {}
+    blend_metrics = blend.get("metrics") or {}
+    blend_model = (blend.get("vs_model") or {}).get("differences") or {}
+    blend_market = (blend.get("vs_market") or {}).get("differences") or {}
 
     def _ci_text(metric):
         item = candidate_ci.get(metric) or {}
@@ -768,10 +821,18 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         "",
         (market.get("timestamp_audit") or {}).get("note", ""),
         "",
-        "## Fixed top-five league results",
+        "## Production Value blend",
         "",
-        "| League | Matches | Brier | Log Loss | Accuracy |",
-        "|---|---:|---:|---:|---:|",
+        f"Model weight: {_number(blend.get('model_weight'), 2)}. Same fixed-bookmaker fixtures: {blend_metrics.get('n', 0)}.",
+        "",
+        "| Metric | Blend | Blend − model | Blend − market |",
+        "|---|---:|---:|---:|",
+        *[
+            f"| {label} | {_number(blend_metrics.get(key))} | "
+            f"{_number(blend_model.get(key))} | {_number(blend_market.get(key))} |"
+            for key, label in (("brier", "Brier"), ("log_loss", "Log Loss"))
+        ],
+        "",
     ]
     reliability = candidate.get("reliability") or {}
     reliability_classes = reliability.get("classes") or {}
@@ -796,6 +857,12 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"{label}={_number((reliability_classes.get(code) or {}).get('ece'))}"
         for code, label in (("H", "P1"), ("D", "X"), ("A", "P2"))
     ) + ".", ""]
+    lines += [
+        "## Fixed top-five league results",
+        "",
+        "| League | Matches | Brier | Log Loss | Accuracy |",
+        "|---|---:|---:|---:|---:|",
+    ]
     league_names = manifest.get("leagues") or {}
     by_league = (report.get("stratified") or {}).get("by_league") or {}
     for code, label in league_names.items():
@@ -947,45 +1014,67 @@ def _atomic_write(path: Path, content: str) -> None:
     temporary.replace(path)
 
 
-def load_fixed_holdout_gate_status(path: str | Path | None = None) -> dict:
-    """Load the explicit Model Lab v1 promotion gate used by scanner automation.
-
-    Missing, malformed, stale-schema or non-PASS files fail closed. The default
-    path is reports/model_lab/model-lab-v1-gate.json; deployments can override
-    it with MODEL_LAB_GATE_PATH.
-    """
+def load_fixed_holdout_gate_status(
+    path: str | Path | None = None, *, engine: Engine | None = None,
+    matrix_n: int = 12,
+) -> dict:
+    """Read the promotion decision and verify its evidence and runtime settings."""
     configured_path = path or os.environ.get(
         "MODEL_LAB_GATE_PATH", "reports/model_lab/model-lab-v1-gate.json"
     )
-    gate_path = Path(configured_path)
+    gate_path = Path(configured_path).expanduser()
     try:
         payload = json.loads(gate_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         payload = {}
-    passed = bool(
-        isinstance(payload, dict)
-        and payload.get("schema") == "sport-ai-model-lab-gate-v1"
+    if not isinstance(payload, dict):
+        payload = {}
+    manifest = payload.get("manifest")
+    if not isinstance(manifest, dict):
+        manifest = {}
+    dataset_hash = manifest.get("dataset_sha256")
+    pinned_hash = os.environ.get("MODEL_LAB_DATASET_SHA256", "").strip().lower()
+    reason = "missing_or_invalid"
+    if (
+        payload.get("schema") == "sport-ai-model-lab-gate-v2"
         and payload.get("status") == "PASS"
         and payload.get("strict_holdout_gate_passed") is True
-        and isinstance(payload.get("experiment_id"), str)
-        and len(payload.get("experiment_id", "")) == 64
-        and isinstance(payload.get("dataset_sha256"), str)
-        and len(payload.get("dataset_sha256", "")) == 64
-        and bool(payload.get("holdout_start"))
-        and bool(payload.get("holdout_end"))
-        and bool(payload.get("generated_at_utc"))
-    )
+        and payload.get("experiment_id") == _manifest_hash(manifest)
+        and isinstance(dataset_hash, str)
+        and len(dataset_hash) == 64
+        and all(char in "0123456789abcdef" for char in dataset_hash)
+        and _aware_datetime(payload.get("generated_at_utc")) is not None
+    ):
+        if pinned_hash and dataset_hash != pinned_hash:
+            reason = "dataset_mismatch"
+        elif manifest.get("model_signature") != _model_signature(
+            engine if engine is not None else Engine(matrix_n=matrix_n)
+        ):
+            reason = "model_mismatch"
+        elif (
+            manifest.get("leagues") != TOP_FIVE_LEAGUES
+            or manifest.get("thresholds") != DEFAULT_THRESHOLDS
+            or not manifest.get("odds_timestamp_field")
+            or not manifest.get("kickoff_timestamp_field")
+        ):
+            reason = "policy_mismatch"
+        else:
+            reason = "passed"
+    passed = reason == "passed"
     return {
         "passed": passed,
         "status": "PASS" if passed else "NOT_READY",
-        "experiment_id": payload.get("experiment_id") if isinstance(payload, dict) else None,
-        "holdout_start": payload.get("holdout_start") if isinstance(payload, dict) else None,
-        "holdout_end": payload.get("holdout_end") if isinstance(payload, dict) else None,
+        "reason": reason,
+        "experiment_id": payload.get("experiment_id"),
+        "holdout_start": manifest.get("holdout_start"),
+        "holdout_end": manifest.get("holdout_end"),
         "gate_file": str(gate_path),
     }
 
 
-def write_model_lab_artifacts(report: Mapping[str, Any], output_dir: str | Path) -> dict[str, str]:
+def write_model_lab_artifacts(
+    report: Mapping[str, Any], output_dir: str | Path, *, gate_path: str | Path | None = None,
+) -> dict[str, str]:
     output = Path(output_dir)
     manifest = report.get("manifest") or {}
     start = str(manifest.get("holdout_start") or "unknown")
@@ -994,17 +1083,15 @@ def write_model_lab_artifacts(report: Mapping[str, Any], output_dir: str | Path)
     json_path = output / f"{stem}.json"
     markdown_path = output / f"{stem}.md"
     svg_path = output / f"{stem}-reliability.svg"
-    gate_path = output / "model-lab-v1-gate.json"
+    gate_path = Path(gate_path) if gate_path else output / "model-lab-v1-gate.json"
     readiness = report.get("readiness") or {}
     gate_passed = bool(readiness.get("strict_holdout_gate_passed"))
     gate_payload = {
-        "schema": "sport-ai-model-lab-gate-v1",
+        "schema": "sport-ai-model-lab-gate-v2",
         "status": "PASS" if gate_passed else "NOT_READY",
         "strict_holdout_gate_passed": gate_passed,
         "experiment_id": report.get("experiment_id"),
-        "holdout_start": manifest.get("holdout_start"),
-        "holdout_end": manifest.get("holdout_end"),
-        "dataset_sha256": manifest.get("dataset_sha256"),
+        "manifest": manifest,
         "generated_at_utc": report.get("generated_at_utc"),
     }
     _atomic_write(json_path, json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n")

@@ -97,8 +97,12 @@ class ScanUIRecoveryTests(unittest.TestCase):
                 now + timedelta(days=7),
             ])
         ]
-        for days, expected in ((1, ["Home 0"]), (7, ["Home 0", "Home 1"])):
-            with self.subTest(days=days):
+        for days, expected, refresh in (
+            (1, ["Home 0"], False),
+            (7, ["Home 0", "Home 1"], False),
+            (7, ["Home 0", "Home 1"], True),
+        ):
+            with self.subTest(days=days, refresh=refresh):
                 app = AppTest.from_string("from ui.tabs.scanner import render\nrender(.65, .25, 9)")
                 app.session_state["data"] = {"cards": [{"fixture_id": "previous"}]}
                 engine = Mock(trained_n=0)
@@ -112,26 +116,34 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     patch.object(scanner, "sstats_context_enrich", return_value=({}, [])) as enrich,
                     patch.object(scanner, "tsdb_matches", return_value=[]),
                     patch.object(scanner, "espn_matches", return_value=[]),
-                    patch.object(scanner, "sstats_history_coverage_for_fixtures", return_value={}),
-                    patch.object(scanner, "has_cached_engine", return_value=True),
-                    patch.object(scanner, "_load_engine", return_value=engine),
+                    patch.object(scanner, "sstats_historical_matches_for_fixtures", return_value=[]) as history,
+                    patch.object(scanner, "_load_engine", return_value=engine) as load_engine,
                     patch.object(scanner, "ForecastLedger"),
                     patch.object(scanner, "ContextStore"),
-                    patch.object(scanner.db, "SQLITE_BOOT_OK", False),
                     patch("storage.remote_backup.backup_database_to_gist", return_value={"ok": True}),
                     patch.object(scanner.usage, "set_local_data", return_value=True),
                 ):
                     clock.now.return_value = now
                     ledger.return_value.runs.return_value = []
+                    ledger.return_value.record_run.return_value = {"fixtures": 0, "forecasts": 0, "decisions": 0}
                     ledger.return_value.get_run.return_value = None
                     ledger.return_value.cards_for_run.return_value = []
                     app.run()
                     slider = app.slider(key="scanner_horizon_days_v6")
                     self.assertEqual((slider.min, slider.max), (1, 7))
                     slider.set_value(days)
+                    if refresh:
+                        app.button(key="scanner_team_history_refresh").click().run()
                     next(b for b in app.button if b.label == "⚡ Запустить сканирование").click().run()
                     self.assertFalse(app.exception)
                     self.assertEqual(schedule.call_args.args[0], days)
+                    self.assertEqual(load_engine.call_args.kwargs["refresh_history"], refresh)
+                    self.assertFalse(load_engine.call_args.kwargs["run_market_validation"])
+                    if refresh:
+                        history.assert_called_once()
+                        self.assertTrue(history.call_args.kwargs["force_refresh"])
+                    else:
+                        history.assert_not_called()
                     self.assertEqual(ledger.return_value.start_run.call_args.kwargs["horizon_days"], days)
                     self.assertEqual([row["HomeTeam"] for row in enrich.call_args.args[0]], expected)
                     self.assertEqual([call.args[0] for call in engine.predict.call_args_list], expected)
@@ -139,6 +151,34 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     start = datetime.fromisoformat(enrich.call_args.kwargs["date_from"]).date()
                     end = datetime.fromisoformat(enrich.call_args.kwargs["date_to"]).date()
                     self.assertEqual((end - start).days + 1, days)
+
+    def test_total_schedule_outage_retains_last_successful_cards(self):
+        from ui.tabs import scanner
+
+        previous = [{"fixture_id": "previous"}]
+        app = AppTest.from_string("from ui.tabs.scanner import render\nrender(.65, .25, 9)")
+        app.session_state["data"] = {
+            "cards": previous, "scan_meta": {"status": "completed", "scan_run_id": "previous"},
+        }
+        app.session_state["_scanner_autostart_next"] = True
+        with (
+            patch.object(scanner, "ScanLedger") as ledger,
+            patch.object(scanner, "_runtime_secret", return_value=""),
+            patch.object(scanner, "tsdb_matches", side_effect=TimeoutError()),
+            patch.object(scanner, "espn_matches", side_effect=TimeoutError()),
+            patch.object(scanner, "_load_engine") as engine,
+            patch.object(scanner.usage, "set_local_data", return_value=True),
+        ):
+            ledger.return_value.cards_for_run.return_value = []
+            ledger.return_value.runs.return_value = []
+            app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual([card["fixture_id"] for card in app.session_state["data"]["cards"]], ["previous"])
+        self.assertEqual(app.session_state["data"]["scan_meta"]["scan_run_id"], "previous")
+        self.assertTrue(any("Источники расписания недоступны" in error.value for error in app.error))
+        ledger.return_value.mark_run_failed.assert_called_once()
+        ledger.return_value.record_run.assert_not_called()
+        engine.assert_not_called()
 
     def test_failed_scan_is_visible_after_rerun_and_does_not_claim_recovery(self):
         previous = [{"fixture_id": "old", "kickoff_utc": "2020-01-01T15:00:00Z"}]

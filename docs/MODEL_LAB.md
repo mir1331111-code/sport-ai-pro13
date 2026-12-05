@@ -112,8 +112,22 @@ metrics and a diagnostic-only market comparison, but the strict gate remains NOT
 
 The UI runner uses the fixed evaluator configuration and writes the JSON, Markdown, reliability SVG and
 promotion-gate JSON under `reports/model_lab` (or the directory containing `MODEL_LAB_GATE_PATH`).
-If the gate file path is overridden, the generated marker is also copied to that exact configured path.
-A PASS marker is consumed by the live scanner; absence or malformed content fails closed.
+If the gate file path is overridden, the marker is atomically written at that exact path. The scanner verifies the marker against the evaluator's manifest, the active model code and parameters, and the fixed evaluation policy. Set `MODEL_LAB_DATASET_SHA256` to pin the approved historical dataset. After a model or settings change, rerun the fixed holdout. Older marker formats require regeneration.
+
+The report includes the production 40% model / 60% de-vigged market blend, with paired Brier and Log Loss differences against the model and the bookmaker. The same fixtures and odds timestamp policy apply to all three comparisons.
 
 
 The runner also offers the existing durable `custom_historical_match_rows` archive from SQLite. This is the same raw imported match-history dataset protected by the app's encrypted SQLite backup. Its canonical JSON content is SHA-256 hashed in the report manifest. Only E0, D1, I1, SP1 and F1 are scored; other saved divisions remain visible in data-quality exclusions, not silently relabelled.
+
+
+## Diagnostic reference run
+
+The July 2024–June 2026 holdout used 3,504 paired 1X2 fixtures across the fixed five leagues. Training included the three preceding seasons from [Football-Data](https://www.football-data.co.uk/data.php). The benchmark used Bet365 columns B365H, B365D and B365A.
+
+| Predictor | Brier | Log Loss |
+|---|---:|---:|
+| Goals model | 0.6048 | 1.0118 |
+| Production Value blend | 0.5834 | 0.9800 |
+| Bet365, margin removed | 0.5781 | 0.9719 |
+
+The blend improved on the standalone model. The Bet365 benchmark scored best on both metrics. The archive did not include odds-capture timestamps, so the run stayed NOT_READY. The run used the source's goals, teams and odds columns without xG. It is a diagnostic for 1X2 forecast quality.

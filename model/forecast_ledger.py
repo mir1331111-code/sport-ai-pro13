@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS forecasts (
  scan_run_id TEXT,
  kickoff_at TEXT,
  forecast_at TEXT NOT NULL,
+ timing_verified INTEGER,
+ odds_received_at TEXT,
  model_version TEXT NOT NULL,
  home_team TEXT NOT NULL,
  away_team TEXT NOT NULL,
@@ -107,6 +109,10 @@ class ForecastLedger:
                 )
             if "scan_run_id" not in columns:
                 conn.execute("ALTER TABLE forecasts ADD COLUMN scan_run_id TEXT")
+            if "timing_verified" not in columns:
+                conn.execute("ALTER TABLE forecasts ADD COLUMN timing_verified INTEGER")
+            if "odds_received_at" not in columns:
+                conn.execute("ALTER TABLE forecasts ADD COLUMN odds_received_at TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15)
@@ -119,7 +125,8 @@ class ForecastLedger:
         forecast_at: datetime | str, kickoff_at: datetime | str | None = None,
         league: str | None = None, entry_odds: Mapping[str, Any] | None = None,
         odds_source: str | None = None, xg_used: bool | None = None,
-        scan_run_id: str | None = None,
+        scan_run_id: str | None = None, timing_verified: bool | None = None,
+        odds_received_at: datetime | str | None = None,
     ) -> int:
         """Insert one immutable forecast. Repeated keys return the original id."""
         return self.record_predictions_batch([{
@@ -136,6 +143,8 @@ class ForecastLedger:
             "odds_source": odds_source,
             "xg_used": xg_used,
             "scan_run_id": scan_run_id,
+            "timing_verified": timing_verified,
+            "odds_received_at": odds_received_at,
         }])[0]
 
     def record_predictions_batch(
@@ -169,6 +178,11 @@ class ForecastLedger:
             stamp = _timestamp(item.get("forecast_at"))
             kickoff_value = item.get("kickoff_at")
             kickoff = _timestamp(kickoff_value) if kickoff_value is not None else None
+            verified = item.get("timing_verified")
+            quote_at = item.get("odds_received_at")
+            quote_stamp = _timestamp(quote_at) if quote_at is not None else None
+            if verified and (kickoff is None or datetime.fromisoformat(stamp) >= datetime.fromisoformat(kickoff)):
+                raise ValueError("a verified forecast must be ready before kickoff")
             prices_json = json.dumps(prices, sort_keys=True) if prices is not None else None
             values = (
                 required["forecast_key"], required["fixture_id"],
@@ -176,7 +190,7 @@ class ForecastLedger:
                 kickoff, stamp, required["model_version"], required["home_team"],
                 required["away_team"], item.get("league"),
                 json.dumps(probs, sort_keys=True), prices_json,
-                item.get("odds_source"), stored_xg, _timestamp(None),
+                item.get("odds_source"), stored_xg, verified, quote_stamp, _timestamp(None),
             )
             expected = (
                 required["fixture_id"], stamp, required["model_version"],
@@ -191,8 +205,8 @@ class ForecastLedger:
         insert_sql = """INSERT OR IGNORE INTO forecasts
             (forecast_key,fixture_id,scan_run_id,kickoff_at,forecast_at,model_version,
              home_team,away_team,league,probabilities_json,entry_odds_json,
-             odds_source,xg_used,created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+             odds_source,xg_used,timing_verified,odds_received_at,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
         select_sql = """SELECT forecast_key,id,fixture_id,forecast_at,model_version,
             home_team,away_team,league,probabilities_json,entry_odds_json,odds_source,xg_used
             FROM forecasts WHERE forecast_key IN ({})"""
@@ -413,6 +427,7 @@ CREATE TABLE IF NOT EXISTS market_forecasts (
  model_version TEXT NOT NULL, home_team TEXT NOT NULL, away_team TEXT NOT NULL,
  league TEXT, market TEXT NOT NULL, selection TEXT NOT NULL,
  probability REAL NOT NULL, entry_odds REAL NOT NULL, odds_source TEXT,
+ odds_received_at TEXT,
  unit_stake REAL NOT NULL DEFAULT 1.0,
  result_status TEXT CHECK(result_status IS NULL OR result_status IN ('won','lost','push','void')),
  result_score TEXT, actual_value REAL, closing_odds REAL, settlement_source TEXT,
@@ -440,6 +455,8 @@ class MarketForecastLedger:
             }
             if "scan_run_id" not in columns:
                 conn.execute("ALTER TABLE market_forecasts ADD COLUMN scan_run_id TEXT")
+            if "odds_received_at" not in columns:
+                conn.execute("ALTER TABLE market_forecasts ADD COLUMN odds_received_at TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15)
@@ -453,6 +470,7 @@ class MarketForecastLedger:
         kickoff_at: datetime | str | None = None, league: str | None = None,
         odds_source: str | None = None, unit_stake: float = 1.0,
         scan_run_id: str | None = None,
+        odds_received_at: datetime | str | None = None,
     ) -> int:
         """Insert one immutable best-market recommendation."""
         return self.record_recommendations_batch([{
@@ -471,6 +489,7 @@ class MarketForecastLedger:
             "odds_source": odds_source,
             "unit_stake": unit_stake,
             "scan_run_id": scan_run_id,
+            "odds_received_at": odds_received_at,
         }])[0]
 
     def record_recommendations_batch(
@@ -512,13 +531,20 @@ class MarketForecastLedger:
             stamp = _timestamp(item.get("forecast_at"))
             kickoff_value = item.get("kickoff_at")
             kickoff = _timestamp(kickoff_value) if kickoff_value is not None else None
+            quote_at = item.get("odds_received_at")
+            quote_stamp = _timestamp(quote_at) if quote_at is not None else None
+            if quote_stamp and (
+                kickoff is None or
+                not datetime.fromisoformat(quote_stamp) <= datetime.fromisoformat(stamp) < datetime.fromisoformat(kickoff)
+            ):
+                raise ValueError("market forecast and quote must precede kickoff")
             values = (
                 str(required[0]), str(required[1]),
                 str(item.get("scan_run_id") or "").strip() or None,
                 kickoff, stamp, str(required[4]), str(required[2]), str(required[3]),
                 item.get("league"), market, str(required[5]),
                 probability, entry_odds, item.get("odds_source"), unit_stake,
-                _timestamp(None),
+                quote_stamp, _timestamp(None),
             )
             expected = (
                 str(required[1]), kickoff, stamp, str(required[4]),
@@ -534,7 +560,7 @@ class MarketForecastLedger:
         insert_sql = """INSERT OR IGNORE INTO market_forecasts
             (forecast_key,fixture_id,scan_run_id,kickoff_at,forecast_at,model_version,home_team,
              away_team,league,market,selection,probability,entry_odds,odds_source,
-             unit_stake,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+             unit_stake,odds_received_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
         select_sql = """SELECT forecast_key,id,fixture_id,kickoff_at,forecast_at,
             model_version,home_team,away_team,league,market,selection,probability,
             entry_odds,odds_source,unit_stake

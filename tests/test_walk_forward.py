@@ -248,7 +248,7 @@ class WalkForwardTests(unittest.TestCase):
         self.assertIsNotNone(paired["confidence_intervals_95"]["log_loss"]["high"])
         self.assertEqual(result["candidate"]["confidence_intervals_95"]["brier"]["low"], None)
         self.assertEqual(result["market_bootstrap_samples"], 30)
-        for weight in ("0.25", "0.50", "0.75"):
+        for weight in ("0.25", "0.40", "0.50", "0.75"):
             arm = result["market_blends"]["weights_model_market"][weight]
             self.assertEqual(arm["metrics"]["n"], 40)
             self.assertEqual(arm["vs_model"]["n"], 40)

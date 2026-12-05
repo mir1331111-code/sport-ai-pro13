@@ -23,13 +23,13 @@ FORECAST_FIELDS = (
     "id", "forecast_key", "fixture_id", "kickoff_at", "forecast_at",
     "model_version", "home_team", "away_team", "league",
     "probabilities_json", "entry_odds_json", "odds_source",
-    "xg_used", "result", "home_score", "away_score",
+    "xg_used", "timing_verified", "odds_received_at", "result", "home_score", "away_score",
     "closing_odds_json", "closing_odds_source", "settled_at", "created_at",
 )
 MARKET_FIELDS = (
     "id", "forecast_key", "fixture_id", "kickoff_at", "forecast_at",
     "model_version", "home_team", "away_team", "league", "market",
-    "selection", "probability", "entry_odds", "odds_source", "unit_stake",
+    "selection", "probability", "entry_odds", "odds_source", "odds_received_at", "unit_stake",
     "result_status", "result_score", "actual_value", "closing_odds",
     "settlement_source", "settled_at", "created_at",
 )
@@ -124,9 +124,9 @@ def _insert_rows(
             value = row.get(field)
             if field in json_fields:
                 value = _json_value(value)
-            if field == "xg_used" and value is not None:
+            if field in {"xg_used", "timing_verified"} and value is not None:
                 if value not in (0, 1, False, True):
-                    raise ValueError("forecast xg_used contains an invalid value")
+                    raise ValueError(f"forecast {field} contains an invalid value")
                 value = int(bool(value))
             values.append(value)
         conn.execute(sql, values)
