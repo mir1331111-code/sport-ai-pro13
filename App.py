@@ -31,7 +31,7 @@ if os.environ.get("NEURO_KEEP_PROXY") != "1":
 
 st.set_page_config(page_title="NEURO BET PRO",
                    page_icon="🏟", layout="wide",
-                   initial_sidebar_state="expanded")
+                   initial_sidebar_state="auto")
 
 from config import (APP_VERSION, APP_BUILD_ID, LLM_PROVIDERS, DATA_VERSION,  # noqa: E402
                     AUTO_SETTLE_THROTTLE_SEC, DB_FILE, normalize_llm_provider)

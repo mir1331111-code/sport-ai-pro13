@@ -4,7 +4,9 @@ from __future__ import annotations
 import html
 import math
 from datetime import datetime, timedelta
+from pathlib import Path
 import re
+import sqlite3
 
 import streamlit as st
 
@@ -19,16 +21,18 @@ from betting.gate_report import (
     render_near_misses_html, render_status_legend,
 )
 from betting.market_ranking import market_forecast_summary, rank_market_forecasts
+from betting.market_math import PRODUCTION_MODEL_WEIGHT, blend_probability, proportional_devig
+from data.fixture_merge import is_sstats_market_source
 from data.fixture_time import app_timezone, fixture_kickoff_local
 from config import (
-    APP_VERSION, APP_BUILD_ID, DB_FILE, LLM_PROVIDERS, MIN_FAVORITE_HISTORY,
+    APP_VERSION, DB_FILE, LLM_PROVIDERS, MIN_FAVORITE_HISTORY,
     STRONG_FORECAST_MIN_PROB,
 )
 from betting.risk import MIN_BET_ODDS
 from ui.cards import _LEAGUE_FLAGS
 from model.forecast_ledger import ForecastLedger
-from model.holdout import load_fixed_holdout_gate_status
 from model.independent_forecasts import compare_forecast_rows
+from model.historical_match_stats import poisson_over_probability
 
 
 OUTCOMES = ("H", "D", "A")
@@ -1711,28 +1715,6 @@ def recommendation_group_html(status, items):
     )
 
 
-def _approved_shortlist_html(items):
-    """Render the exact eligible selections, without displaying alternate outcomes."""
-    rows = []
-    for item in items:
-        book = esc(item.get("bookmaker") or item.get("odds_source") or "—")
-        rows.append(
-            "<tr>"
-            f"<td class='neo-time'>{esc(item['kickoff'].strftime('%d.%m %H:%M'))}</td>"
-            f"<td>{_dashboard_fixture_html(item['card'])}</td>"
-            f"<td>{esc(item['family_label'])}<br><b>{esc(item['pick'])}</b></td>"
-            f"<td>{item['probability']:.1%}</td>"
-            f"<td><b>{item['odds']:.2f}</b> <small>{book}</small></td>"
-            "</tr>"
-        )
-    return (
-        "<div class='neo-table-scroll'><table class='neo-match-table neo-recommendation-table'>"
-        "<thead><tr><th>Начало</th><th>Матч / турнир</th><th>Рынок / исход</th>"
-        "<th>Вероятность модели</th><th>Проверенный коэффициент</th></tr></thead>"
-        "<tbody>" + "".join(rows) + "</tbody></table></div>"
-    )
-
-
 def _dashboard_latest_ai_status(report):
     """Return the latest explicit TOP MATCHES status from the last scanner run."""
     if not isinstance(report, list):
@@ -1822,12 +1804,6 @@ def dashboard_needs_fresh_schedule(schedule):
     return total > 0 and in_period == 0 and already_started == total
 
 
-def _start_dashboard_live_scan():
-    """Navigate to Scanner and auto-start one explicit fresh schedule scan."""
-    st.session_state["terminal_navigation_v16"] = "🏟 Сканер матчей"
-    st.session_state["_scanner_autostart_next"] = True
-
-
 def dashboard_primary_statuses_to_render(groups):
     """Return only non-empty recommendation categories for the main dashboard.
 
@@ -1914,135 +1890,282 @@ def dashboard_model_coverage_diagnostics(cards):
     return result
 
 
+def _focus_fixtures(cards, now):
+    """Prepare upcoming 1X2 forecasts independently of match context and Value."""
+    picks = tuple(OUTCOME_LABELS.values())
+    fixtures = {}
+    for card in cards:
+        kickoff = fixture_kickoff_local(card, timezone_name=getattr(now.tzinfo, "key", None))
+        if kickoff is None or kickoff <= now:
+            continue
+        model = None
+        if model_favorite(card):
+            values = [float(card[key]) for key in ("p1", "px", "p2")]
+            model = {pick: value / sum(values) for pick, value in zip(picks, values)}
+        quotes = {
+            quote["pick"]: quote for quote in _dashboard_real_1x2_quotes(card)
+            if is_sstats_market_source(quote["source"])
+        }
+        market = proportional_devig(
+            {pick: quote["odds"] for pick, quote in quotes.items()}, picks,
+            bookmaker_by_pick={pick: quote["bookmaker"] for pick, quote in quotes.items()},
+        )
+        if model is None and market is None:
+            continue
+        use_market = market is not None and (model is None or card.get("model_support_status") == "prior_only")
+        fixture = {
+            "card": card, "kickoff": kickoff, "model": model, "quotes": quotes, "market": market,
+            "forecast": market if use_market else model, "market_only": use_market,
+        }
+        fixtures.setdefault(_dashboard_fixture_identity(card), fixture)
+
+    return dict(sorted(fixtures.items(), key=lambda item: (
+        item[1]["market"] is None,
+        item[1]["card"].get("model_support_status") != "team_supported",
+        item[1]["kickoff"],
+    )))
+
+
+def _overview_metrics(rows):
+    metrics = _forecast_metrics(rows)
+    brier = metrics["brier"]
+    loss = metrics["log_loss"]
+    accuracy = metrics["accuracy"]
+    delta = metrics["market_delta_brier"]
+    items = (
+        ("▤", "Прогнозов в журнале", f"{len(rows):,}".replace(",", " "), ""),
+        ("✓", "С результатом FT", f'{metrics["n"]:,}'.replace(",", " "), ""),
+        ("▥", "Brier", f"{brier:.3f}" if brier is not None else "—", ""),
+        ("◫", "Log Loss", f"{loss:.3f}" if loss is not None else "—", ""),
+        ("◎", "Точность 1X2", f"{accuracy:.1%}" if accuracy is not None else "—", ""),
+        ("⇄", "Δ Brier к рынку", f"{delta:+.3f}" if delta is not None else "—",
+         "mc-positive" if delta is not None and delta < 0 else ""),
+    )
+    return "<div class='mc-metrics'>" + "".join(
+        f"<article><span aria-hidden='true'>{icon}</span><div><small>{label}</small>"
+        f"<strong class='{tone}'>{value}</strong></div></article>"
+        for icon, label, value, tone in items
+    ) + "</div>"
+
+
+def _overview_panel(area, title, body):
+    return f"<section class='mc-panel mc-{area}'><h2>{title}</h2>{body}</section>"
+
+
+def _overview_goals(card, home, away):
+    home_mean, away_mean = num(card.get("lam_h")), num(card.get("lam_a"))
+    if home_mean is None or away_mean is None or min(home_mean, away_mean) < 0:
+        empty = "<p class='mc-muted'>Оценок голов пока нет.</p>"
+        return _overview_panel("goals", "Ожидаемые голы", empty), _overview_panel("distribution", "Распределение голов", empty)
+    max_mean = max(home_mean, away_mean, 1)
+    bars = "".join(
+        f"<div class='mc-goal-row'><span>{esc(team)}</span><b>{mean:.2f}</b></div>"
+        f"<div class='mc-track'><i style='width:{mean / max_mean * 100:.2f}%'></i></div>"
+        for team, mean in ((home, home_mean), (away, away_mean))
+    )
+    diff = home_mean - away_mean
+    goals = _overview_panel(
+        "goals", "Ожидаемые голы",
+        bars + f"<div class='mc-goal-delta'><span>Разница</span><strong>{diff:+.2f}</strong></div>",
+    )
+    mean = home_mean + away_mean
+    probabilities = [math.exp(-mean)]
+    for goals_count in range(1, 5):
+        probabilities.append(probabilities[-1] * mean / goals_count)
+    tail = poisson_over_probability(mean, 4.5) if mean else 0
+    probabilities.append(tail)
+    distribution = "".join(
+        f"<div title='{probability:.1%}'><span>{probability:.0%}</span>"
+        f"<i style='--height:{probability / max(probabilities) * 55:.2f}px'></i>"
+        f"<b>{label}</b></div>"
+        for label, probability in zip(("0", "1", "2", "3", "4", "5+"), probabilities)
+    )
+    return goals, _overview_panel(
+        "distribution", "Распределение голов",
+        f"<div class='mc-bars' aria-label='Вероятность числа голов'>{distribution}</div>"
+        f"<small class='mc-muted'>Пуассон · λ = {mean:.2f}</small>",
+    )
+
+
+def _overview_context(card):
+    api = card.get("api_context")
+    api = api if isinstance(api, dict) else {}
+    summary = context_summary(card)
+    referee = api.get("referee")
+    referee = referee if isinstance(referee, dict) else {}
+    injuries = api.get("injuries")
+    injuries = injuries if isinstance(injuries, list) and api.get("injuries_is_confirmed") else []
+    absent = "".join(
+        f"<li><span>{esc(item['player_name'])}</span><small>{esc(item.get('reason') or item.get('team_name') or '')}</small></li>"
+        for item in injuries[:3] if isinstance(item, dict) and item.get("player_name")
+    )
+    return _overview_panel(
+        "context", "Составы и судья",
+        "<dl class='mc-list'>"
+        f"<div><dt>Стартовые составы</dt><dd>{'Подтверждены' if summary['xi'] else 'Нет подтверждения'}</dd></div>"
+        f"<div><dt>Судья</dt><dd>{esc(referee.get('name') or 'Нет подтверждения') if summary['referee'] else 'Нет подтверждения'}</dd></div>"
+        "</dl>"
+        + (f"<ul class='mc-absent'>{absent}</ul>" if absent else ""),
+    )
+
+
+def _overview_market(fixture):
+    market, model, quotes = (fixture[key] for key in ("market", "model", "quotes"))
+    blend = None
+    if market and model and not fixture["market_only"]:
+        blend = {pick: blend_probability(model[pick], market[pick]) for pick in market}
+    bookmaker = quotes["П1"]["bookmaker"] if market else ""
+    comparison_header = "<th>Без маржи</th>" if market else ""
+    if blend:
+        comparison_header += "<th>Смесь</th>"
+    rows = []
+    for pick in OUTCOME_LABELS.values():
+        quote = quotes.get(pick)
+        odds = f"{quote['odds']:.2f}" if quote else "—"
+        if quote and quote["bookmaker"] and not bookmaker:
+            odds += f"<small>{esc(quote['bookmaker'])}</small>"
+        market_cell = f"<td>{market[pick]:.1%}</td>" if market else ""
+        blend_cell = f"<td><strong>{blend[pick]:.1%}</strong></td>" if blend else ""
+        rows.append(f"<tr><th scope='row'>{pick}</th><td>{odds}</td>{market_cell}{blend_cell}</tr>")
+    note = f"<p class='mc-muted'>Линия {esc(bookmaker)} · SStats</p>" if bookmaker else ""
+    if blend:
+        note += f"<p class='mc-muted'>Смесь · модель {PRODUCTION_MODEL_WEIGHT:.0%} / рынок {1 - PRODUCTION_MODEL_WEIGHT:.0%}</p>"
+    body = (
+        "<table class='mc-market-table'><thead><tr><th>Исход</th><th>Коэф.</th>"
+        f"{comparison_header}</tr></thead><tbody>{''.join(rows)}</tbody></table>{note}"
+        if quotes else "<p class='mc-muted'>Котировки на матч ещё не получены.</p>"
+    )
+    return _overview_panel("market", "Рынок 1X2", body)
+
+
+def _overview_history(row_data, fixture):
+    fixture_id = fixture["card"].get("forecast_fixture_id")
+    history = [
+        row for row in row_data if fixture_id and row.get("fixture_id") == fixture_id
+    ][-6:]
+    if len(history) < 2:
+        return _overview_panel("history", "Динамика вероятностей 1X2",
+                               "<p class='mc-muted'>Для графика нужно два сохранённых прогноза по матчу.</p>")
+    width, height = 300, 84
+    paths = []
+    legend = []
+    for outcome, color in zip(OUTCOMES, ("#b1f44e", "#3edce7", "#78a6fe")):
+        values = [num((row.get("probabilities") or {}).get(outcome)) for row in history]
+        if any(value is None or not 0 <= value <= 1 for value in values):
+            continue
+        points = " ".join(
+            f"{7 + index * (width - 14) / (len(values) - 1):.1f},{height - 7 - value * (height - 14):.1f}"
+            for index, value in enumerate(values)
+        )
+        paths.append(f"<polyline points='{points}' stroke='{color}' stroke-width='2' fill='none'/>")
+        legend.append(f"<span style='color:{color}'>{OUTCOME_LABELS[outcome]} · {values[-1]:.1%}</span>")
+    return _overview_panel(
+        "history", "Динамика вероятностей 1X2",
+        f"<svg class='mc-history-chart' viewBox='0 0 {width} {height}' "
+        "role='img' aria-label='Изменение вероятностей по сохранённым прогнозам'>"
+        + "".join(paths) + "</svg><div class='mc-legend'>" + "".join(legend) + "</div>",
+    )
+
+
+def _overview_match(fixture, ledger_rows):
+    card = fixture["card"]
+    names = match_name(card).split(" — ", 1)
+    home = names[0] if len(names) == 2 else str(card.get("home_team") or "Хозяева")
+    away = names[1] if len(names) == 2 else str(card.get("away_team") or "Гости")
+    league = str(card.get("league") or card.get("div") or "Турнир не указан")
+    kickoff = fixture["kickoff"]
+    forecast = fixture["forecast"]
+    leader = max(forecast, key=forecast.get)
+    picks = {"П1": "Победа хозяев", "X": "Ничья", "П2": "Победа гостей"}
+    prices = fixture["quotes"]
+    kind = (
+        "Оценка по рынку" if fixture["market_only"] else
+        "Оценка по общим средним" if card.get("model_support_status") == "prior_only" else
+        "Модельный прогноз"
+    )
+    featured = "".join(
+        f"<article class='{'mc-leader' if pick == leader else ''}'><span>{pick} · {label}</span>"
+        f"<strong>{forecast[pick]:.1%}</strong><small>"
+        + (f"Коэф. {prices[pick]['odds']:.2f}" if pick in prices else "Коэф. —") + "</small></article>"
+        for pick, label in picks.items()
+    )
+    teams = "".join(
+        f"<div class='mc-team'>{_team_badge_html(name, card.get(f'{side}_badge'), 48)}"
+        f"<div><strong>{esc(name)}</strong>"
+        + (f"<small>Форма · {esc(card[form])}</small>" if card.get(form) else "") + "</div></div>"
+        for side, name, form in (("home", home, "fh"), ("away", away, "fa"))
+    )
+    hero = (
+        "<section class='mc-panel mc-hero'><div class='mc-match-meta'>"
+        f"<span>{esc(_LEAGUE_FLAGS.get(card.get('div'), ''))} {esc(league)}</span>"
+        f"<time datetime='{esc(kickoff.isoformat())}'>{kickoff:%d.%m · %H:%M}</time></div>"
+        f"<div class='mc-teams'>{teams}</div>"
+        f"<h2>Прогноз 1X2 <small>{kind}</small></h2><div class='mc-picks'>{featured}</div>"
+        f"<div class='mc-verdict'><span>Наиболее вероятный исход</span><b>{picks[leader]}</b></div></section>"
+    )
+    quality = context_summary(card)
+    support = {
+        "team_supported": "История обеих команд",
+        "league_only": "История лиги",
+        "partial_history": "Частичная история команд",
+        "prior_only": "Средние по футболу",
+    }.get(card.get("model_support_status"), "Поддержка модели не указана")
+    goals, distribution = _overview_goals(card, home, away)
+    details = _overview_panel(
+        "details", "Основа прогноза",
+        "<dl class='mc-list'>"
+        f"<div><dt>История модели</dt><dd>{support}</dd></div>"
+        f"<div><dt>Калибровка</dt><dd>{'Применена' if card.get('probability_calibrated') else 'Нет подтверждения'}</dd></div>"
+        f"<div><dt>Контекст 1X2</dt><dd>{'Составы и судья известны' if quality['xi'] and quality['referee'] else 'Расчёт доступен без составов и судьи'}</dd></div>"
+        "</dl>",
+    )
+    features = card.get("independent_features")
+    features = features if isinstance(features, dict) else {}
+    samples = (
+        ("Хозяева дома", num(card.get("home_venue_history_matches", features.get("home_home_sample")))),
+        ("Гости на выезде", num(card.get("away_venue_history_matches", features.get("away_away_sample")))),
+    )
+    history = _overview_panel(
+        "sample", "История команд",
+        "<dl class='mc-list'>" + "".join(
+            f"<div><dt>{label}</dt><dd>{int(value) if value is not None else '—'}</dd></div>"
+            for label, value in samples
+        ) + "</dl>",
+    )
+    return (
+        "<div class='mc-grid'>" + hero + goals + _overview_context(card)
+        + _overview_market(fixture) + history + _overview_history(ledger_rows, fixture)
+        + distribution + details + "</div>"
+    )
+
+
 def render(matrix_n=12):
     data = st.session_state.get("data") or {}
-    cards = [
-        card for card in (data.get("cards") or [])
-        if isinstance(card, dict)
-    ]
+    cards = [card for card in (data.get("cards") or []) if isinstance(card, dict)]
     now = datetime.now(app_timezone())
+    fixtures = _focus_fixtures(cards, now)
+    try:
+        ledger_rows = ForecastLedger(DB_FILE).rows(model_version=f"main-model-v{APP_VERSION}")
+    except (OSError, ValueError, sqlite3.Error):
+        ledger_rows = []
 
-    st.markdown(
-        "<div class='neo-dashboard-header'>"
-        "<div><div class='neo-dashboard-eyebrow'>SPORT-AI-PRO13</div>"
-        "<h1>Сильные прогнозы с допуском</h1>"
-        "<p>Только выбранные исходы, прошедшие проверки. Вероятность модели не гарантирует результат.</p></div>"
-        "<div class='neo-header-meta'><span class='neo-live-pill'><i></i> ПАНЕЛЬ АКТИВНА</span>"
-        f"<span>v{esc(APP_VERSION)} · build {esc(APP_BUILD_ID)}</span>"
-        f"<span>{esc(now.strftime('%d.%m.%Y %H:%M'))}</span></div>"
-        "</div>",
-        unsafe_allow_html=True,
+    st.html(Path(__file__).with_name("dashboard_overview.css"))
+    st.html(
+        "<header class='mc-heading'><div><h1>Обзор матчей</h1>"
+        f"<p>Предстоящие матчи с прогнозом · {len(fixtures)}</p></div>"
+        f"<span>{now:%d.%m.%Y · %H:%M}</span>"
+        "</header>" + _overview_metrics(ledger_rows)
     )
-
     scan_failure = data.get("scan_failure")
     if isinstance(scan_failure, dict):
-        last_scan = data.get("scan_meta") or {}
-        last_completed = last_scan.get("scan_completed_at")
-        message = str(scan_failure.get("message") or "Последний скан прерван.")
-        if cards and not scan_failure.get("recovered_cards"):
-            if last_completed:
-                try:
-                    last_completed = datetime.fromisoformat(last_completed).astimezone(now.tzinfo)
-                    message += f" Показан последний набор от {last_completed:%d.%m.%Y %H:%M}."
-                except (TypeError, ValueError):
-                    message += " Показан последний сохранённый набор."
-            else:
-                message += " Показан последний сохранённый набор."
-        st.warning(message)
-
-    leagues = sorted({
-        str(card.get("league") or card.get("div") or "").strip()
-        for card in cards
-        if str(card.get("league") or card.get("div") or "").strip()
-    })
-    filter_league, filter_period, filter_refresh = st.columns(
-        [1.3, 1.2, 0.25], gap="small"
-    )
-    with filter_league:
-        selected_league = st.selectbox(
-            "Турнир",
-            ["Все турниры"] + leagues,
-            index=0,
-            label_visibility="collapsed",
-            key="dashboard_recommendation_league_v1",
-        )
-    with filter_period:
-        selected_period = st.selectbox(
-            "Период",
-            DASHBOARD_PERIOD_OPTIONS,
-            index=DASHBOARD_PERIOD_OPTIONS.index(DASHBOARD_DEFAULT_PERIOD)
-            if DASHBOARD_DEFAULT_PERIOD in DASHBOARD_PERIOD_OPTIONS else 2,
-            label_visibility="collapsed",
-            key="dashboard_recommendation_period_v1",
-        )
-    with filter_refresh:
-        if st.button(
-            "↻",
-            key="dashboard_recommendation_refresh_v1",
-            use_container_width=True,
-            help="Перерисовать сохранённый набор; новый календарь загружается через сканирование",
-        ):
-            st.rerun()
-
-    if selected_period == "Сегодня":
-        period_end = datetime.combine(
-            now.date() + timedelta(days=1),
-            datetime.min.time(),
-            tzinfo=now.tzinfo,
-        )
-    elif selected_period == "Ближайшие 24 часа":
-        period_end = now + timedelta(hours=24)
-    else:
-        period_end = None
-
-    approved = dashboard_recommendation_groups(
-        cards, now=now, period_end=period_end, selected_league=selected_league,
-        approved_only=True,
-    )["approved"]
-    if any(item["family"] == "goals" for item in approved):
-        gate = load_fixed_holdout_gate_status(matrix_n=matrix_n)
-        approved = [
-            item for item in approved
-            if item["family"] != "goals" or (
-                gate["passed"] and gate["experiment_id"] == item["card"].get("fixed_holdout_experiment_id")
-            )
-        ]
-    if approved:
-        st.caption(
-            f"Допущено: {len(approved)} сигналов по "
-            f"{dashboard_unique_fixture_count(approved)} матчам."
-        )
-        st.markdown(_approved_shortlist_html(approved), unsafe_allow_html=True)
+        st.warning(str(scan_failure.get("message") or "Последний скан прерван."))
+    if not fixtures:
+        st.info("Предстоящих матчей с прогнозом пока нет. Расписание обновляется в разделе «Сканер матчей».")
         return
 
-    schedule = dashboard_schedule_diagnostics(
-        cards, now=now, period_end=period_end, selected_league=selected_league,
-    )
-    if dashboard_needs_fresh_schedule(schedule):
-        st.warning("Все сохранённые матчи по этому фильтру уже начались.")
-    st.info("В выбранном окне нет прогнозов, прошедших все проверки допуска.")
-    upcoming = schedule["upcoming_1x2"]
-    if upcoming:
-        deferred = schedule["winner_validation_deferred"]
-        confirmed = schedule["context_confirmed"]
-        reasons = [f"В сканере доступны прогнозы 1X2 на {upcoming} предстоящих матчей."]
-        if deferred:
-            reasons.append(f"Рыночная проверка модели отложена для {deferred} из {upcoming} прогнозов 1X2.")
-        if confirmed < upcoming:
-            reasons.append(f"Подтверждённые составы и судья есть у {confirmed} из {upcoming} матчей.")
-        st.caption(" ".join(reasons))
-        st.button(
-            "Открыть прогнозы в сканере",
-            key="dashboard_open_current_forecasts",
-            type="primary",
-            width="stretch",
-            on_click=st.session_state.__setitem__,
-            args=("terminal_navigation_v16", "🏟 Сканер матчей"),
-        )
-    st.button(
-        "⚡ Обновить расписание и запустить сканирование",
-        key="dashboard_start_fresh_schedule_scan_v1",
-        type="secondary" if upcoming else "primary",
-        use_container_width=True,
-        on_click=_start_dashboard_live_scan,
-    )
+    labels = {
+        key: f"{fixture['kickoff']:%d.%m %H:%M} · {match_name(fixture['card'])}"
+        for key, fixture in fixtures.items()
+    }
+    selected = st.selectbox("Матч в фокусе", tuple(fixtures), format_func=labels.__getitem__, key="mc_focus")
+    st.html(_overview_match(fixtures[selected], ledger_rows))
