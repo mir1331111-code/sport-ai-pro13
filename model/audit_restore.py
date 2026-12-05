@@ -163,6 +163,7 @@ def restore_audit_export_bytes(
         raise ValueError("unsupported audit archive schema version")
 
     forecasts = _require_list(payload, "forecasts")
+    market_snapshots = _require_list(payload, "forecast_market_snapshots")
     market_forecasts = _require_list(payload, "market_forecasts")
     paper_bets = _require_list(payload, "paper_bets")
     bank_history = _require_list(payload, "bank_history")
@@ -187,7 +188,7 @@ def restore_audit_export_bytes(
         # Import ledger classes only when a restore is actually requested.
         # This avoids loading model.forecast_ledger during the main Streamlit
         # startup/hot-reload import graph.
-        from model.forecast_ledger import ForecastLedger, MarketForecastLedger
+        from model.forecast_ledger import ForecastLedger, MarketForecastLedger, MARKET_SNAPSHOT_FIELDS
 
         _ensure_sqlite_schema(temporary)
         ForecastLedger(temporary)
@@ -212,6 +213,10 @@ def restore_audit_export_bytes(
                 forecast_count = _insert_rows(
                     conn, "forecasts", FORECAST_FIELDS, forecast_rows,
                     json_fields=("probabilities_json", "entry_odds_json", "closing_odds_json"),
+                )
+                snapshot_count = _insert_rows(
+                    conn, "forecast_market_snapshots", MARKET_SNAPSHOT_FIELDS, market_snapshots,
+                    json_fields=("probabilities_json", "odds_json"),
                 )
                 market_count = _insert_rows(
                     conn, "market_forecasts", MARKET_FIELDS, market_forecasts,
@@ -257,6 +262,7 @@ def restore_audit_export_bytes(
             "restored": True,
             "source_generated_at": payload.get("generated_at_utc"),
             "forecasts": forecast_count,
+            "forecast_market_snapshots": snapshot_count,
             "market_forecasts": market_count,
             "paper_bets": bet_count,
             "bank_history": bank_count,

@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from betting.market_math import proportional_devig
 from config import APP_VERSION, DB_FILE, LLM_PROVIDERS, normalize_llm_provider
+from data.fixture_merge import is_sstats_market_source
 from data.fixture_time import fixture_kickoff_local
 from model.forecast_ledger import ForecastLedger, MarketForecastLedger, OUTCOMES
 from model.error_learner import OnlineErrorLearner
@@ -527,6 +529,32 @@ def _observed_time(value: object) -> datetime | None:
         return None
 
 
+def _market_snapshot_line(card: dict, model_at: datetime, recorded_at: datetime) -> dict | None:
+    diagnostics = card.get("one_x_two_diagnostics")
+    if not (
+        isinstance(diagnostics, dict) and diagnostics.get("status") == "confirmed"
+        and is_sstats_market_source(card.get("odds_source"))
+    ):
+        return None
+    picks = ("П1", "X", "П2")
+    prices = card.get("market_odds") or {}
+    books = card.get("bookmaker_by_pick") or {}
+    if proportional_devig(prices, picks, bookmaker_by_pick=books) is None:
+        return None
+    quote_times = card.get("odds_received_at_by_pick") or {}
+    stamps = {_observed_time(quote_times.get(pick)) for pick in picks}
+    if len(stamps) != 1 or None in stamps:
+        return None
+    quote_at = stamps.pop()
+    if quote_at > recorded_at or abs(model_at - quote_at) > timedelta(minutes=30):
+        return None
+    return {
+        "bookmaker": str(books["П1"]).strip(),
+        "odds": {outcome: float(prices[pick]) for outcome, pick in zip(OUTCOMES, picks)},
+        "odds_received_at": quote_at,
+    }
+
+
 def record_scan_forecasts(
     cards: list[dict], *, provider: str = "", model: str = "",
     db_path: str | Path = DB_FILE, timezone_name: str | None = None,
@@ -535,6 +563,7 @@ def record_scan_forecasts(
     """Save one immutable pre-kickoff forecast per fixture/model; repeated scans are safe."""
     stats = {
         "main_recorded": 0, "ai_recorded": 0, "market_recorded": 0,
+        "market_snapshots_recorded": 0, "market_snapshot_errors": 0,
         "learning_recorded": 0, "learning_promoted": 0, "learning_errors": 0,
         "prior_only_skipped": 0, "unsupported_history_skipped": 0,
         "skipped_no_time": 0, "skipped_started": 0, "skipped_timing": 0, "invalid": 0,
@@ -566,6 +595,7 @@ def record_scan_forecasts(
     pending_main: list[dict[str, Any]] = []
     pending_ai: list[dict[str, Any]] = []
     pending_market: list[dict[str, Any]] = []
+    pending_snapshots: list[dict[str, Any]] = []
     legacy_clock = now is not None
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None or now.utcoffset() is None:
@@ -649,6 +679,14 @@ def record_scan_forecasts(
                     **common,
                 })
                 existing.add(key)
+            if main_at is not None and now < kickoff:
+                line = _market_snapshot_line(card, main_at, now)
+                if line is not None:
+                    pending_snapshots.append({
+                        "forecast_key": key, "scan_run_id": scan_run_id,
+                        "kickoff_at": kickoff, "model_at": main_at,
+                        "probabilities": main_probs, **line,
+                    })
 
         ai_probs = structured_ai_probabilities(card)
         ai_ready = pre_match(ai_at) if ai_probs is not None else None
@@ -790,6 +828,13 @@ def record_scan_forecasts(
         pending_main, ledger.record_predictions_batch,
         ledger.record_prediction, "main_recorded",
     )
+    recorded_at = now if legacy_clock else datetime.now(timezone.utc)
+    snapshots = [dict(record, recorded_at=recorded_at) for record in pending_snapshots
+                 if recorded_at < record["kickoff_at"]]
+    try:
+        stats["market_snapshots_recorded"] = ledger.record_market_snapshots(snapshots)
+    except (sqlite3.Error, ValueError):
+        stats["market_snapshot_errors"] = len(snapshots)
     _flush_batch(
         pending_ai, ledger.record_predictions_batch,
         ledger.record_prediction, "ai_recorded",

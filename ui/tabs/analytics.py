@@ -9,12 +9,14 @@ import os
 from pathlib import Path
 import streamlit as st
 
+from betting.market_math import PRODUCTION_MODEL_WEIGHT
 from config import APP_VERSION, DB_FILE
 from model.analytics_quality import card_quality, merge_bet_records, portfolio_risk
 from model.forecast_ledger import ForecastLedger, MarketForecastLedger
 from model.scan_ledger import ScanLedger
 from model.error_learner import OnlineErrorLearner
 from model.learning_service import ForecastLearningService
+from model.prematch_benchmark import RELIABILITY_MIN_MATCHES, evaluate_prematch_cohort, prematch_cohorts
 from storage import sqlite_store as db
 
 
@@ -777,7 +779,74 @@ def _render_fixed_holdout_runner(matrix_n=12):
         )
 
 
+def _render_prematch_benchmark(ledger, model_version):
+    st.subheader("Предматчевая проверка 1X2")
+    st.caption(
+        "Модель, рынок без маржи и их смеси сравниваются на одних и тех же сыгранных матчах. "
+        "Для каждого матча в выбранном интервале берётся последний снимок полной линии одного букмекера."
+    )
+    cohorts = {label: rows for label, rows in prematch_cohorts(
+        ledger.market_snapshot_rows(model_version=model_version)
+    ).items() if rows}
+    if not cohorts:
+        st.info("Первый подходящий снимок появится после скана будущих матчей с подтверждённой линией П1/X/П2.")
+        return
+
+    lead, league = st.columns(2)
+    window = lead.selectbox("До начала матча", list(cohorts), key="prematch_benchmark_window")
+    cohort = cohorts[window]
+    leagues = sorted({row["league"] for row in cohort if row["league"]})
+    selected_league = league.selectbox(
+        "Турнир", [None, *leagues], format_func=lambda value: value or "Все турниры",
+        key="prematch_benchmark_league",
+    )
+    if selected_league is not None:
+        cohort = [row for row in cohort if row["league"] == selected_league]
+    report = evaluate_prematch_cohort(cohort)
+    played, waiting, days = st.columns(3)
+    played.metric("Матчи с финальным счётом", report["settled"])
+    waiting.metric("Ожидают финального счёта", report["observed"] - report["settled"])
+    days.metric("Игровые дни с результатами", report["matchdays"])
+    if not report["settled"]:
+        st.info("Снимки сохранены. Сравнение появится после получения финальных результатов.")
+        return
+
+    comparison = []
+    for weight, score in report["scores"].items():
+        if weight == 0:
+            name = "Рынок без маржи"
+        elif weight == 1:
+            name = "Модель"
+        else:
+            name = f"Смесь · {weight:.0%} модели"
+            if weight == PRODUCTION_MODEL_WEIGHT:
+                name += " (текущий вес)"
+        interval = score["intervals"].get("log_loss") or {}
+        comparison.append({
+            "Вариант": name, "Brier": round(score["brier"], 4), "Log Loss": round(score["log_loss"], 4),
+            "Δ Log Loss к рынку": round(score["difference"]["log_loss"], 4) if weight else 0.0,
+            "95% интервал Δ": f"{interval['low']:+.4f} … {interval['high']:+.4f}"
+            if interval.get("low") is not None else "—",
+        })
+    st.dataframe(comparison, width="stretch", hide_index=True)
+    st.caption(
+        "Меньшие Brier и Log Loss лучше. Интервал разницы учитывает группировку по игровым дням и "
+        "появляется от 100 матчей и 20 игровых дней. Для смены веса нужна проверка на следующих матчах."
+    )
+    st.markdown(f"**Как часто сбывается наиболее вероятный исход · смесь с {PRODUCTION_MODEL_WEIGHT:.0%} модели**")
+    st.dataframe([{
+        "Диапазон": f"{row['from']:.0%}–{row['to']:.0%}", "Матчи": row["n"],
+        "Средняя вероятность": f"{row['predicted']:.1%}",
+        "Фактическая частота": f"{row['observed']:.1%}" if row["observed"] is not None else "—",
+    } for row in report["reliability"]], width="stretch", hide_index=True)
+    st.caption(f"Фактическая частота отображается от {RELIABILITY_MIN_MATCHES} матчей в диапазоне.")
+
+
 def render_model_lab(matrix_n=12):
+    try:
+        _render_prematch_benchmark(ForecastLedger(DB_FILE), f"main-model-v{APP_VERSION}")
+    except Exception as exc:
+        st.warning(f"Не удалось загрузить предматчевую проверку ({type(exc).__name__}).")
     _render_fixed_holdout_runner(matrix_n)
     try:
         ledger = ForecastLedger(DB_FILE)

@@ -1,0 +1,101 @@
+"""Paired 1X2 evaluation on timestamped observations from the live scanner."""
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from datetime import datetime
+
+from betting.market_math import PRODUCTION_MODEL_WEIGHT, proportional_devig
+from model.forecast_ledger import OUTCOMES, _probabilities
+from model.walk_forward import MARKET_BLEND_WEIGHTS, _metrics, _paired_differences
+
+
+LEAD_WINDOWS = (
+    (2, "До 2 часов"),
+    (6, "От 2 до 6 часов"),
+    (24, "От 6 до 24 часов"),
+    (48, "От 24 до 48 часов"),
+    (float("inf"), "От 48 часов"),
+)
+MODEL_WEIGHTS = tuple(sorted({0.0, *MARKET_BLEND_WEIGHTS, 1.0}))
+RELIABILITY_MIN_MATCHES = 50
+
+
+def prematch_cohorts(rows: list[dict]) -> dict[str, list[dict]]:
+    """Keep the latest pre-match observation per fixture in each lead window."""
+    cohorts = {label: {} for _, label in LEAD_WINDOWS}
+    for row in rows:
+        try:
+            kickoff, model_at, quote_at, recorded_at = (
+                datetime.fromisoformat(row[key]) for key in
+                ("kickoff_at", "model_at", "odds_received_at", "recorded_at")
+            )
+            if any(stamp.utcoffset() is None for stamp in (kickoff, model_at, quote_at, recorded_at)):
+                continue
+            ready_at = max(model_at, quote_at)
+            if not ready_at <= recorded_at < kickoff or abs((model_at - quote_at).total_seconds()) > 1800:
+                continue
+            model = _probabilities(json.loads(row["probabilities_json"]))
+            odds = json.loads(row["odds_json"])
+            market = proportional_devig(
+                odds, OUTCOMES, bookmaker_by_pick=dict.fromkeys(OUTCOMES, row["bookmaker"]),
+            )
+        except (ValueError, KeyError, TypeError):
+            continue
+        if market is None:
+            continue
+        hours = (kickoff - ready_at).total_seconds() / 3600
+        label = next(label for bound, label in LEAD_WINDOWS if hours < bound)
+        fixtures = cohorts[label]
+        fixture_id = row["fixture_id"]
+        rank = (ready_at, model_at, quote_at)
+        if fixture_id not in fixtures or rank > fixtures[fixture_id]["rank"]:
+            fixtures[fixture_id] = {
+                **row, "rank": rank, "model": model, "market": market,
+                "matchday": fixture_id.split(":", 2)[1] if fixture_id.startswith("ind:")
+                else kickoff.date().isoformat(),
+            }
+    return {label: list(fixtures.values()) for label, fixtures in cohorts.items()}
+
+
+def evaluate_prematch_cohort(cohort: list[dict]) -> dict:
+    """Compare a fixed set of model weights on identical final-score pairs."""
+    settled = [row for row in cohort if row["result"] in OUTCOMES
+               and row["home_score"] is not None and row["away_score"] is not None]
+    matchdays = len({row["matchday"] for row in settled})
+    arms = {}
+    for weight in MODEL_WEIGHTS:
+        arms[weight] = [(
+            {key: weight * row["model"][key] + (1 - weight) * row["market"][key] for key in OUTCOMES},
+            row["result"], row["matchday"],
+        ) for row in settled]
+    # Matchdays keep games played together in the same bootstrap sample.
+    bootstrap_samples = 400 if len(settled) >= 100 and matchdays >= 20 else 0
+    scores = {}
+    for weight, records in arms.items():
+        metrics = _metrics(records, bootstrap_samples=0)
+        paired = _paired_differences(records, arms[0.0], bootstrap_samples=bootstrap_samples) if weight else {}
+        scores[weight] = {
+            "brier": metrics["brier"], "log_loss": metrics["log_loss"],
+            "difference": paired.get("differences", {}),
+            "intervals": paired.get("confidence_intervals_95", {}),
+        }
+
+    buckets = defaultdict(list)
+    for probabilities, result, _ in arms[PRODUCTION_MODEL_WEIGHT]:
+        favorite = max(OUTCOMES, key=probabilities.__getitem__)
+        probability = probabilities[favorite]
+        buckets[min(9, int(probability * 10))].append((probability, favorite == result))
+    reliability = []
+    for index, values in sorted(buckets.items()):
+        count = len(values)
+        reliability.append({
+            "from": index / 10, "to": (index + 1) / 10, "n": count,
+            "predicted": sum(p for p, _ in values) / count,
+            "observed": sum(hit for _, hit in values) / count if count >= RELIABILITY_MIN_MATCHES else None,
+        })
+
+    return {
+        "observed": len(cohort), "settled": len(settled), "matchdays": matchdays,
+        "scores": scores, "reliability": reliability,
+    }
