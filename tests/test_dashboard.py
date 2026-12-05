@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 from data.fixture_time import app_timezone
 from betting.ranking import rank_best_fixtures
@@ -109,7 +110,7 @@ class DashboardHelperTests(unittest.TestCase):
         self.assertEqual(report["examples"][0]["home_sample"], 4)
 
 
-    def test_dashboard_shows_only_the_three_requested_statuses(self):
+    def test_dashboard_signals_keep_status_diagnostics_but_render_approved_only(self):
         from data.fixture_time import app_timezone
 
         now = datetime(2026, 11, 23, 10, 0, tzinfo=app_timezone())
@@ -197,6 +198,38 @@ class DashboardHelperTests(unittest.TestCase):
         self.assertEqual(dashboard_unique_fixture_count(
             [item for group in groups.values() for item in group]
         ), 4)
+
+        # An approved flag cannot let a different, weaker outcome through.
+        weaker_pick = card("Weaker Approved FC", .70, approved=True)
+        winner = weaker_pick["best_by_market"]["winner"]
+        winner["best"] = ("1X2", "П1", 1.85, .12, .61, 10.0)
+        winner["verdict"]["prob"] = .61
+        selection = dashboard_recommendation_groups(
+            [approved, strong, near, background, weaker_pick],
+            now=now, approved_only=True,
+        )
+        self.assertEqual(
+            [(item["card"]["home_team"], item["family"]) for item in selection["approved"]],
+            [("Approved FC", "winner")],
+        )
+        self.assertFalse(any(selection[status] for status in selection if status != "approved"))
+
+        from streamlit.testing.v1 import AppTest
+        from unittest.mock import patch
+
+        ui_data = {"cards": [approved, strong, near, background, weaker_pick]}
+        app = AppTest.from_string(
+            "from ui.tabs.dashboard import render\nrender()"
+        )
+        app.session_state["data"] = ui_data
+        with patch("ui.tabs.dashboard.datetime", SimpleNamespace(now=lambda tz: now, combine=datetime.combine)):
+            app.run()
+        self.assertFalse(app.exception)
+        html = "\n".join(block.value for block in app.markdown)
+        self.assertIn("Approved FC", html)
+        self.assertIn("1.85", html)
+        for hidden in ("Strong FC", "Near FC", "Background FC", "Weaker Approved FC", "3.50", "Тотал голов"):
+            self.assertNotIn(hidden, html)
 
     def test_dashboard_displays_real_bookmaker_quotes_for_each_market_family(self):
         card = {

@@ -75,6 +75,31 @@ class SStatsTests(unittest.TestCase):
         self.assertIn("2026-12-05=1", joined_logs)
         self.assertTrue(cache_put.called)
 
+    def test_upcoming_window_uses_local_calendar_days_not_rolling_hours(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        now = datetime(2026, 12, 5, 20, tzinfo=ZoneInfo("Asia/Yekaterinburg"))
+        games = [
+            {"id": i, "date": kickoff, "homeTeam": {"name": f"Home {i}"},
+             "awayTeam": {"name": "Away"}}
+            for i, kickoff in enumerate((
+                "2026-12-05T14:58:00Z",  # already started at 19:58 local
+                "2026-12-05T18:59:00Z",  # day 1, 23:59 local
+                "2026-12-05T19:00:00Z",  # day 2, 00:00 local
+                "2026-12-11T18:59:00Z",  # day 7, 23:59 local
+                "2026-12-11T19:00:00Z",  # day 8, 00:00 local
+            ), start=1)
+        ]
+        with (
+            patch.object(sstats, "_sstats_timezone", return_value=(now, 5)),
+            patch.object(sstats, "_sstats_request", return_value=_Response(200, {"data": games})),
+            patch.object(sstats, "cache_put"),
+        ):
+            for days, expected in ((1, [2]), (7, [2, 3, 4])):
+                rows = sstats.sstats_upcoming_matches(days, "test-key", force_refresh=True)
+                self.assertEqual([row["sstats_game_id"] for row in rows], expected)
+
     def test_sstats_timezone_uses_streamlit_secret_when_environment_is_empty(self):
         with (
             patch.dict(os.environ, {"APP_TIMEZONE": ""}),

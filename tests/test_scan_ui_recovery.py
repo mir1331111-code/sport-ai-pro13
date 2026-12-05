@@ -1,9 +1,11 @@
 import unittest
-from unittest.mock import patch
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from unittest.mock import Mock, patch
 
 from streamlit.testing.v1 import AppTest
 
-from ui.tabs.scanner import _failed_scan_state, _scan_snapshot_metadata
+from ui.tabs.scanner import _failed_scan_state, _scan_fixture_window, _scan_snapshot_metadata
 
 
 class ScanUIRecoveryTests(unittest.TestCase):
@@ -66,6 +68,77 @@ class ScanUIRecoveryTests(unittest.TestCase):
                 actions[0].click().run()
                 self.assertFalse(app.exception)
                 self.assertTrue(app.session_state["_scanner_autostart_next"])
+
+    def test_scanner_calendar_window_includes_day_seven_but_not_day_eight(self):
+        now = datetime(2026, 12, 5, 12, tzinfo=ZoneInfo("Asia/Yekaterinburg"))
+        rows = [
+            {"HomeTeam": f"day-{day}", "AwayTeam": "Away", "kickoff_utc":
+                (now + timedelta(days=day, hours=1)).isoformat()}
+            for day in range(-1, 8)
+        ]
+        for days, expected in ((1, ["day-0"]), (7, [f"day-{day}" for day in range(7)])):
+            window, counts = _scan_fixture_window(rows, now, days)
+            self.assertEqual([item[0]["HomeTeam"] for item in window], expected)
+            self.assertEqual(counts["inside_horizon"], days)
+            self.assertEqual(counts["past_kickoff"], 1)
+            self.assertEqual(counts["outside_horizon"], 8 - days)
+            self.assertEqual(window[-1][0]["date_iso"], (now.date() + timedelta(days=days - 1)).isoformat())
+
+    def test_scanner_slider_horizon_is_used_for_schedule_context_and_prediction(self):
+        from ui.tabs import scanner
+
+        now = datetime(2026, 12, 5, 12, tzinfo=ZoneInfo("Europe/Moscow"))
+        rows = [
+            {"HomeTeam": f"Home {day}", "AwayTeam": f"Away {day}", "League": "Test",
+             "Div": "E0", "kickoff_utc": kickoff.isoformat()}
+            for day, kickoff in enumerate([
+                now.replace(hour=23, minute=59, second=59, microsecond=999999),
+                now + timedelta(days=6),
+                now + timedelta(days=7),
+            ])
+        ]
+        for days, expected in ((1, ["Home 0"]), (7, ["Home 0", "Home 1"])):
+            with self.subTest(days=days):
+                app = AppTest.from_string("from ui.tabs.scanner import render\nrender(.65, .25, 9)")
+                app.session_state["data"] = {"cards": [{"fixture_id": "previous"}]}
+                engine = Mock(trained_n=0)
+                engine.predict.side_effect = ValueError("synthetic fixture has no model data")
+                with (
+                    patch.object(scanner, "datetime", wraps=datetime) as clock,
+                    patch.object(scanner, "app_timezone", return_value=now.tzinfo),
+                    patch.object(scanner, "ScanLedger") as ledger,
+                    patch.object(scanner, "_runtime_secret", side_effect=lambda _, key, *a: "mock" if key == "SSTATS_API_KEY" else ""),
+                    patch.object(scanner, "sstats_upcoming_matches", return_value=rows) as schedule,
+                    patch.object(scanner, "sstats_context_enrich", return_value=({}, [])) as enrich,
+                    patch.object(scanner, "tsdb_matches", return_value=[]),
+                    patch.object(scanner, "espn_matches", return_value=[]),
+                    patch.object(scanner, "sstats_history_coverage_for_fixtures", return_value={}),
+                    patch.object(scanner, "has_cached_engine", return_value=True),
+                    patch.object(scanner, "_load_engine", return_value=engine),
+                    patch.object(scanner, "ForecastLedger"),
+                    patch.object(scanner, "ContextStore"),
+                    patch.object(scanner.db, "SQLITE_BOOT_OK", False),
+                    patch("storage.remote_backup.backup_database_to_gist", return_value={"ok": True}),
+                    patch.object(scanner.usage, "set_local_data", return_value=True),
+                ):
+                    clock.now.return_value = now
+                    ledger.return_value.runs.return_value = []
+                    ledger.return_value.get_run.return_value = None
+                    ledger.return_value.cards_for_run.return_value = []
+                    app.run()
+                    slider = app.slider(key="scanner_horizon_days_v6")
+                    self.assertEqual((slider.min, slider.max), (1, 7))
+                    slider.set_value(days)
+                    next(b for b in app.button if b.label == "⚡ Запустить сканирование").click().run()
+                    self.assertFalse(app.exception)
+                    self.assertEqual(schedule.call_args.args[0], days)
+                    self.assertEqual(ledger.return_value.start_run.call_args.kwargs["horizon_days"], days)
+                    self.assertEqual([row["HomeTeam"] for row in enrich.call_args.args[0]], expected)
+                    self.assertEqual([call.args[0] for call in engine.predict.call_args_list], expected)
+                    self.assertEqual(app.session_state["data"]["scan_meta"]["status"], "completed")
+                    start = datetime.fromisoformat(enrich.call_args.kwargs["date_from"]).date()
+                    end = datetime.fromisoformat(enrich.call_args.kwargs["date_to"]).date()
+                    self.assertEqual((end - start).days + 1, days)
 
     def test_failed_scan_is_visible_after_rerun_and_does_not_claim_recovery(self):
         previous = [{"fixture_id": "old", "kickoff_utc": "2020-01-01T15:00:00Z"}]

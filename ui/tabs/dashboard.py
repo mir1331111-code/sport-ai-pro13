@@ -10,7 +10,7 @@ import streamlit as st
 
 from betting.ranking import model_favorite, rank_best_fixtures
 from betting.event_shortlist import (
-    build_high_probability_market_events, build_market_coverage,
+    build_high_probability_market_events,
     _market_quote as _event_market_quote,
     _source as _event_market_source,
 )
@@ -1390,7 +1390,7 @@ def dashboard_unique_fixture_count(items):
 
 
 def dashboard_recommendation_groups(
-    cards, *, now=None, period_end=None, selected_league=None,
+    cards, *, now=None, period_end=None, selected_league=None, approved_only=False,
 ):
     """Return each fixture's best signal per market family, with independent status gates.
 
@@ -1407,9 +1407,9 @@ def dashboard_recommendation_groups(
         if selected_league and selected_league != "Все турниры" and league != selected_league:
             continue
         kickoff = fixture_kickoff_local(card)
-        if kickoff is None or kickoff < now:
+        if kickoff is None or kickoff <= now:
             continue
-        if period_end is not None and kickoff > period_end:
+        if period_end is not None and kickoff >= period_end:
             continue
 
         for family in _DASHBOARD_FAMILIES:
@@ -1417,7 +1417,7 @@ def dashboard_recommendation_groups(
             if not ranked:
                 continue
             status, gates = classify_card(card, family)
-            if status not in _DASHBOARD_STATUS_PRIORITY:
+            if status not in _DASHBOARD_STATUS_PRIORITY or (approved_only and status != "approved"):
                 continue
 
             summary = ranked[0]
@@ -1465,6 +1465,19 @@ def dashboard_recommendation_groups(
             ).strip()
             if status == "approved" and not odds_source and odds is not None:
                 odds_source = "Подтверждённая линия"
+
+            if approved_only:
+                # The exact approved selection must be strong, not merely another
+                # outcome from the same market's model summary.
+                if (
+                    not best or len(best) < 6
+                    or not (verdict.get("real_odds") and verdict.get("value_passed")
+                            and verdict.get("is_bet"))
+                    or not str(best[1] or "").strip()
+                    or not MIN_BET_ODDS <= (num(best[2]) or 0.0) <= 100.0
+                    or not STRONG_FORECAST_MIN_PROB <= (num(verdict.get("prob")) or 0.0) < 1.0
+                ):
+                    continue
 
             # Dashboard is a priced-fixtures view, not a model-only catalogue.
             # Hide the entire market row when its exact pick has no real quote.
@@ -1516,8 +1529,8 @@ def dashboard_recommendation_groups(
                 "home_sample": int(summary.get("home_team_sample") or 0),
                 "away_sample": int(summary.get("away_team_sample") or 0),
                 "odds": odds,
-                "market_quotes": _dashboard_market_quotes(card, family),
-                "one_x_two_quotes": _dashboard_real_1x2_quotes(card),
+                "market_quotes": [] if approved_only else _dashboard_market_quotes(card, family),
+                "one_x_two_quotes": [] if approved_only else _dashboard_real_1x2_quotes(card),
                 "probabilities_1x2": {
                     "П1": num(card.get("p1")),
                     "X": num(card.get("px")),
@@ -1535,7 +1548,7 @@ def dashboard_recommendation_groups(
             # versions of one prediction; retain both independent signals.
             rank = (
                 _DASHBOARD_STATUS_PRIORITY[status],
-                probability,
+                probability_for_display,
                 float(item.get("ev") or 0.0),
                 item["home_sample"] + item["away_sample"],
             )
@@ -1697,6 +1710,28 @@ def recommendation_group_html(status, items):
     )
 
 
+def _approved_shortlist_html(items):
+    """Render the exact eligible selections, without displaying alternate outcomes."""
+    rows = []
+    for item in items:
+        book = esc(item.get("bookmaker") or item.get("odds_source") or "—")
+        rows.append(
+            "<tr>"
+            f"<td class='neo-time'>{esc(item['kickoff'].strftime('%d.%m %H:%M'))}</td>"
+            f"<td>{_dashboard_fixture_html(item['card'])}</td>"
+            f"<td>{esc(item['family_label'])}<br><b>{esc(item['pick'])}</b></td>"
+            f"<td>{item['probability']:.1%}</td>"
+            f"<td><b>{item['odds']:.2f}</b> <small>{book}</small></td>"
+            "</tr>"
+        )
+    return (
+        "<div class='neo-table-scroll'><table class='neo-match-table neo-recommendation-table'>"
+        "<thead><tr><th>Начало</th><th>Матч / турнир</th><th>Рынок / исход</th>"
+        "<th>Вероятность модели</th><th>Проверенный коэффициент</th></tr></thead>"
+        "<tbody>" + "".join(rows) + "</tbody></table></div>"
+    )
+
+
 def _dashboard_latest_ai_status(report):
     """Return the latest explicit TOP MATCHES status from the last scanner run."""
     if not isinstance(report, list):
@@ -1752,9 +1787,9 @@ def dashboard_schedule_diagnostics(
         kickoff = fixture_kickoff_local(card)
         if kickoff is None:
             result["missing_kickoff"] += 1
-        elif kickoff < now:
+        elif kickoff <= now:
             result["already_started"] += 1
-        elif period_end is not None and kickoff > period_end:
+        elif period_end is not None and kickoff >= period_end:
             result["outside_period"] += 1
         else:
             result["in_period"] += 1
@@ -1877,8 +1912,8 @@ def render():
     st.markdown(
         "<div class='neo-dashboard-header'>"
         "<div><div class='neo-dashboard-eyebrow'>SPORT-AI-PRO13</div>"
-        "<h1>Рекомендации по матчам</h1>"
-        "<p>Проверенные сигналы отдельно; предварительные прогнозы доступны ниже и не считаются рекомендациями.</p></div>"
+        "<h1>Сильные прогнозы с допуском</h1>"
+        "<p>Только выбранные исходы, прошедшие проверки. Вероятность модели не гарантирует результат.</p></div>"
         "<div class='neo-header-meta'><span class='neo-live-pill'><i></i> ПАНЕЛЬ АКТИВНА</span>"
         f"<span>v{esc(APP_VERSION)} · build {esc(APP_BUILD_ID)}</span>"
         f"<span>{esc(now.strftime('%d.%m.%Y %H:%M'))}</span></div>"
@@ -1931,257 +1966,31 @@ def render():
     else:
         period_end = None
 
-    groups = dashboard_recommendation_groups(
-        cards,
-        now=now,
-        period_end=period_end,
-        selected_league=selected_league,
-    )
-    counts = [
-        (
-            "Одобрено к ставке",
-            len(groups["approved"]),
-            dashboard_unique_fixture_count(groups["approved"]),
-            "approved",
-        ),
-        (
-            "Сильный прогноз — не ставка",
-            len(groups["forecast"]),
-            dashboard_unique_fixture_count(groups["forecast"]),
-            "forecast",
-        ),
-        (
-            "Почти сильный прогноз",
-            len(groups["near_strong"]),
-            dashboard_unique_fixture_count(groups["near_strong"]),
-            "near_strong",
-        ),
-    ]
-    st.markdown(
-        "<div class='neo-recommendation-summary'>"
-        + "".join(
-            "<span class='neo-count-pill'>"
-            f"{esc(label)} · {signal_count} сигналов / {match_count} матчей</span>"
-            for label, signal_count, match_count, _status in counts
+    approved = dashboard_recommendation_groups(
+        cards, now=now, period_end=period_end, selected_league=selected_league,
+        approved_only=True,
+    )["approved"]
+    if approved:
+        st.caption(
+            f"Допущено: {len(approved)} сигналов по "
+            f"{dashboard_unique_fixture_count(approved)} матчам."
         )
-        + "</div>",
-        unsafe_allow_html=True,
-    )
-    priced_count = sum(bool(_dashboard_real_1x2_quotes(card)) for card in cards)
-    ai_count = sum(
-        isinstance(card.get("deep_analysis"), dict)
-        and bool(card.get("deep_analysis"))
-        for card in cards
-    )
-    one_x_two_count = sum(
-        dashboard_schedule_diagnostics([card])["valid_1x2"] > 0
-        for card in cards
-    )
-    fallback_count = len(groups["provisional"]) + len(groups["background"])
-    fallback_fixture_count = (
-        dashboard_unique_fixture_count(groups["provisional"])
-        + dashboard_unique_fixture_count(groups["background"])
-    )
-    visible_count = sum(len(value) for value in groups.values())
-    visible_fixture_count = dashboard_unique_fixture_count(
-        [item for group in groups.values() for item in group]
-    )
-    primary_signal_count = sum(
-        len(groups[key]) for key in ("approved", "forecast", "near_strong")
-    )
-    primary_fixture_count = dashboard_unique_fixture_count(
-        [
-            item for key in ("approved", "forecast", "near_strong")
-            for item in groups[key]
-        ]
-    )
-    st.caption(
-        f"Последний набор: {len(cards)} матчей · корректные прогнозы 1X2: {one_x_two_count} · "
-        f"с реальными коэффициентами 1X2: {priced_count} · "
-        f"с сохранённым AI-разбором: {ai_count} · "
-        f"верхние категории: {primary_signal_count} сигналов / {primary_fixture_count} матчей · "
-        f"предварительные/фоновые: {fallback_count} сигналов / {fallback_fixture_count} матчей."
-    )
+        st.markdown(_approved_shortlist_html(approved), unsafe_allow_html=True)
+        return
+
     schedule = dashboard_schedule_diagnostics(
         cards, now=now, period_end=period_end, selected_league=selected_league,
     )
-    coverage_rows = build_market_coverage(cards)
-    if coverage_rows:
-        import pandas as pd
-        with st.expander("💹 Коэффициенты и покрытие рынков", expanded=True):
-            coverage_table = [{
-                "Рынок": item.get("market") or item.get("family") or "—",
-                "Матчи с прогнозом": int(item.get("forecast_matches") or 0),
-                "Матчи хотя бы с одной котировкой": int(item.get("quoted_matches") or 0),
-                "Сильные прогнозы": int(item.get("strong_matches") or 0),
-                "Подтверждённый Value": int(item.get("value_matches") or 0),
-            } for item in coverage_rows]
-            st.dataframe(pd.DataFrame(coverage_table), width="stretch", hide_index=True)
-            st.caption(
-                "Коэффициент нужен не для красоты: 1/кэф даёт исходную рыночную вероятность; "
-                "полная линия позволяет убрать маржу букмекера (de-vig), сравнить её с "
-                "вероятностью модели, рассчитать EV = P(модели) × кэф − 1, Edge и размер "
-                "ставки по Kelly. Без реальной котировки нельзя подтвердить EV, Edge или Kelly; "
-                "такой прогноз остаётся аналитическим, а не ставкой."
-            )
-    else:
-        with st.expander("💹 Зачем нужны коэффициенты?"):
-            st.write(
-                "Коэффициент переводится в исходную рыночную вероятность (1/кэф). "
-                "Полная линия нужна, чтобы убрать маржу букмекера и рассчитать EV, Edge и Kelly. "
-                "Без реальной котировки ставка не допускается."
-            )
-
-    st.caption(
-        f"Окно расписания: {schedule['in_period']} из {schedule['total']} матчей · "
-        f"без времени начала {schedule['missing_kickoff']} · "
-        f"уже начались {schedule['already_started']} · "
-        f"за выбранным периодом {schedule['outside_period']}."
+    if dashboard_needs_fresh_schedule(schedule):
+        st.warning("Все сохранённые матчи по этому фильтру уже начались.")
+    st.info(
+        "В выбранном окне нет сильных прогнозов, прошедших все проверки. "
+        "Матчи без допуска на дашборде не показываются."
     )
-    stale_schedule = dashboard_needs_fresh_schedule(schedule)
-    if stale_schedule:
-        scan_meta = data.get("scan_meta") if isinstance(data.get("scan_meta"), dict) else {}
-        last_scan_at = str(
-            scan_meta.get("scan_completed_at")
-            or scan_meta.get("scan_started_at")
-            or ""
-        ).replace("T", " ")[:19]
-        scan_window = ""
-        if scan_meta.get("date_from"):
-            scan_window = (
-                f" Окно предыдущего запуска: {scan_meta.get('date_from')} — "
-                f"{scan_meta.get('date_to_inclusive') or scan_meta.get('date_from')}."
-            )
-        scan_stamp = (
-            f" Последний запуск: {last_scan_at}."
-            if last_scan_at else ""
-        )
-        st.warning(
-            f"Все {schedule['total']} матчей в сохранённом наборе уже начались. "
-            "Это старые карточки, а не актуальное расписание."
-            + scan_stamp + scan_window
-            + " Нажми кнопку ниже: приложение откроет сканер и запросит свежие матчи."
-        )
-        st.button(
-            "⚡ Обновить расписание и запустить сканирование",
-            key="dashboard_start_fresh_schedule_scan_v1",
-            type="primary",
-            use_container_width=True,
-            on_click=_start_dashboard_live_scan,
-        )
-    if ai_count == 0:
-        ai_status = _dashboard_latest_ai_status(data.get("report") or [])
-        if ai_status:
-            st.caption(f"AI TOP MATCHES: {ai_status}")
-        elif cards:
-            st.caption(
-                "AI TOP MATCHES: в журнале последнего скана нет явного статуса вызова. "
-                "Открой отчёт Сканера для диагностики."
-            )
-    primary_statuses = dashboard_primary_statuses_to_render(groups)
-    if not primary_statuses and fallback_count:
-        st.info(
-            f"Сейчас нет сигналов, прошедших все критерии верхних категорий. "
-            f"Ниже сразу показаны {fallback_count} информационных рыночных прогнозов "
-            f"по {fallback_fixture_count} матчам: "
-            f"предварительных — {len(groups['provisional'])}, "
-            f"фоновых — {len(groups['background'])}. "
-            "Предварительные прогнозы требуют большей истории команд/поддержки модели; "
-            "фоновые не достигают порога почти сильного прогноза (58,5%). "
-            "Ни одна из этих категорий не является рекомендацией к ставке."
-        )
-
-        coverage = dashboard_model_coverage_diagnostics(cards)
-        with st.expander("🔎 Диагностика: почему пока нет сильных прогнозов", expanded=True):
-            metric1, metric2, metric3 = st.columns(3)
-            metric1.metric("История дом/выезд достаточна", coverage["sufficient_team_history"])
-            metric2.metric("Сильный прогноз 1X2 ≥65%", coverage["strong_1x2_forecasts"])
-            metric3.metric("Недостаточно истории", coverage["insufficient_history"])
-            support = coverage["support_counts"]
-            st.caption(
-                "Поддержка модели: "
-                f"команды — {support['team_supported']}, "
-                f"только лига — {support['league_only']}, "
-                f"общий prior — {support['prior_only']}, "
-                f"частичная — {support['partial_history']}, "
-                f"не определена — {support['unknown']}."
-            )
-            if coverage["insufficient_history"] or support["team_supported"] < coverage["total"]:
-                st.caption(
-                    "Как пополнить историю: откройте «Сканер матчей» → "
-                    "«Данные контекста и исторические архивы» → "
-                    "«Обновить историю команд текущих лиг (без долгой проверки рынка)», "
-                    "затем снова запустите сканирование. Эта операция не открывает Value-допуск."
-                )
-            if coverage["below_strong_probability"]:
-                st.caption(
-                    f"Матчей с достаточной историей, но вероятностью ниже "
-                    f"{STRONG_FORECAST_MIN_PROB:.0%}: "
-                    f"{coverage['below_strong_probability']}."
-                )
-            if coverage["examples"]:
-                st.markdown("**Примеры матчей с недостающей историей/поддержкой**")
-                for example in coverage["examples"]:
-                    st.caption(
-                        f"{example['league']} · {example['match']} — "
-                        f"{example['support']}; дом {example['home_sample']}/"
-                        f"{MIN_FAVORITE_HISTORY}, выезд {example['away_sample']}/"
-                        f"{MIN_FAVORITE_HISTORY}."
-                    )
-
-    # Do not render large empty panels: when strong/value lists are empty,
-    # forecast-only matches should be the first useful content on the page.
-    for _label, _signal_count, _match_count, status in counts:
-        if status not in primary_statuses:
-            continue
-        st.markdown(
-            recommendation_group_html(status, groups[status]),
-            unsafe_allow_html=True,
-        )
-
-    def render_forecast_only_groups():
-        for status in ("provisional", "background"):
-            items = groups[status]
-            shown = items[:DASHBOARD_FORECAST_VISIBLE_LIMIT]
-            if shown:
-                st.markdown(
-                    recommendation_group_html(status, shown),
-                    unsafe_allow_html=True,
-                )
-            hidden = max(0, len(items) - len(shown))
-            if hidden:
-                st.caption(
-                    f"В разделе «{_DASHBOARD_STATUS_LABELS[status]}» "
-                    f"ещё {hidden} рыночных сигналов остаются в Сканере."
-                )
-
-    if fallback_count:
-        fallback_title = (
-            f"📋 Предварительные и фоновые прогнозы · {fallback_count} сигналов · не рекомендации"
-        )
-        if primary_statuses:
-            with st.expander(fallback_title, expanded=False):
-                render_forecast_only_groups()
-        else:
-            st.markdown(f"### {esc(fallback_title)}")
-            render_forecast_only_groups()
-    elif not visible_count and not stale_schedule:
-        st.info(
-            "В выбранном периоде нет актуальных прогнозов. "
-            "Откройте «Сканер матчей» и выполните новый скан расписания."
-        )
-        st.button(
-            "⚡ Обновить расписание и запустить сканирование",
-            key="dashboard_start_fresh_schedule_scan_empty_v1",
-            type="primary",
-            use_container_width=True,
-            on_click=_start_dashboard_live_scan,
-        )
-
-    st.caption(
-        f"Показано на Dashboard: {visible_count} рыночных сигналов по "
-        f"{visible_fixture_count} матчам из {schedule['total']} сохранённых. "
-        "Каждый рынок оценивается отдельно: 1X2, тоталы, обе забьют, угловые и карточки "
-        "не конкурируют между собой по сырой вероятности. Один матч может иметь несколько "
-        "независимых строк. Предварительные и фоновые прогнозы не являются рекомендациями к ставке."
+    st.button(
+        "⚡ Обновить расписание и запустить сканирование",
+        key="dashboard_start_fresh_schedule_scan_v1",
+        type="primary",
+        use_container_width=True,
+        on_click=_start_dashboard_live_scan,
     )

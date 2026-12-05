@@ -1355,8 +1355,9 @@ def sstats_upcoming_matches(
         return []
     now, timezone_offset = _sstats_timezone()
     horizon = max(1, min(30, int(days or 3)))
+    end_date = now.date() + timedelta(days=horizon)
     cache_key = (
-        f"sstats_upcoming_v6_{now.date().isoformat()}_{horizon}_"
+        f"sstats_upcoming_v7_{now.date().isoformat()}_{horizon}_"
         f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
     )
     cached = None if force_refresh else cache_get(cache_key, 900)
@@ -1365,13 +1366,13 @@ def sstats_upcoming_matches(
             logs.append(
                 f"⚡ SStats расписание: свежий кэш ({len(cached)} матчей), "
                 f"окно {now.date().isoformat()} — "
-                f"{(now.date() + timedelta(days=horizon)).isoformat()}."
+                f"{end_date.isoformat()}."
             )
         return cached if isinstance(cached, list) else []
 
     params = {
         "From": now.date().isoformat(),
-        "To": (now.date() + timedelta(days=horizon)).isoformat(),
+        "To": end_date.isoformat(),
         "Upcoming": "true",
         "Limit": 1000,
         "Offset": 0,
@@ -1433,11 +1434,10 @@ def sstats_upcoming_matches(
             )
         else:
             kickoff_local = kickoff.replace(tzinfo=None)
-        now_local = now
-        if kickoff_local <= now_local - timedelta(minutes=5):
+        if kickoff_local <= now:
             rejected_started += 1
             continue
-        if kickoff_local >= now_local + timedelta(days=horizon):
+        if not now.date() <= kickoff_local.date() < end_date:
             rejected_outside_window += 1
             continue
         kickoff_utc = (

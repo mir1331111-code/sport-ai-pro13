@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import streamlit as st
 
 from config import (
-    APP_VERSION, APP_BUILD_ID, DEFAULT_SCAN_HORIZON_DAYS,
+    APP_VERSION, APP_BUILD_ID, DEFAULT_SCAN_HORIZON_DAYS, MAX_SCAN_HORIZON_DAYS,
     DIV_NAMES, DIV_TO_ODDS, DIV_TO_TSDB, DB_FILE,
     STRONG_FORECAST_MIN_PROB, MIN_RECOMMENDED_MATCHES,
     MAX_RECOMMENDED_MATCHES, MIN_FAVORITE_HISTORY, llm_provider_key_config,
@@ -407,6 +407,45 @@ def _safe_filter(rows):
             continue
         out.append(r)
     return out
+
+
+def _scan_fixture_window(rows, scan_now, days):
+    """Choose local calendar dates before context fetching and prediction."""
+    today = scan_now.date()
+    end = today + timedelta(days=days)
+    timezone_name = getattr(scan_now.tzinfo, "key", None)
+    counts = dict.fromkeys((
+        "invalid_date", "outside_horizon", "past_kickoff",
+        "unknown_same_day_kickoff", "missing_teams", "inside_horizon",
+    ), 0)
+    selected = []
+    for row in rows:
+        kickoff = fixture_kickoff_local(row, timezone_name=timezone_name)
+        if kickoff is not None:
+            if kickoff <= scan_now:
+                counts["past_kickoff"] += 1
+                continue
+            match_date = kickoff.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+            kickoff_text = kickoff.strftime("%H:%M")
+        else:
+            match_date = parse_date(row.get("Date") or row.get("date"))
+            if match_date is None:
+                counts["invalid_date"] += 1
+                continue
+            if match_date.date() == today:
+                counts["unknown_same_day_kickoff"] += 1
+                continue
+            kickoff_text = str(row.get("Time") or "").strip()
+        if not today <= match_date.date() < end:
+            counts["outside_horizon"] += 1
+            continue
+        if not all(str(row.get(key) or "").strip() for key in ("HomeTeam", "AwayTeam")):
+            counts["missing_teams"] += 1
+            continue
+        row["date_iso"] = match_date.date().isoformat()
+        selected.append((row, match_date, kickoff, kickoff_text))
+    counts["inside_horizon"] = len(selected)
+    return selected, counts
 
 
 def _render_context_comparison(card: dict) -> None:
@@ -1664,9 +1703,10 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 unsafe_allow_html=True)
     c1, c2 = st.columns([1.25, 1], vertical_alignment="bottom")
     days = c1.slider(
-        "Горизонт матчей", 1, 14, DEFAULT_SCAN_HORIZON_DAYS,
-        key="scanner_horizon_days_v5",
-        help="По умолчанию ищет матчи на ближайшие 3 дня; горизонт можно расширить до 14."
+        "Горизонт матчей", 1, MAX_SCAN_HORIZON_DAYS, DEFAULT_SCAN_HORIZON_DAYS,
+        key="scanner_horizon_days_v6",
+        help="Календарные дни в часовом поясе приложения, включая сегодня. "
+             "Выбранный период применяется и к загрузке, и к анализу."
     )
     scan = c2.button("⚡ Запустить сканирование", type="primary",
                      width="stretch",
@@ -3647,6 +3687,9 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             # Keep scanner usable even if cross-provider deduplication fails.
             rows = _safe_filter(fixture_sources)
         rows = enforce_sstats_odds_only(rows)
+        unique_fixture_count = len(rows)
+        scan_fixtures, date_filter_counts = _scan_fixture_window(rows, scan_now, days)
+        rows = [row for row, *_ in scan_fixtures]
 
         # Team-name search is restricted on TheSportsDB's free tier.
         # Use the exact provider team IDs attached to matching event records.
@@ -3692,27 +3735,11 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
 
         logs.append(
             f"🔀 Объединение расписаний: получено {len(fixture_sources)} строк, "
-            f"после дедупликации {len(rows)} уникальных матчей."
+            f"после дедупликации {unique_fixture_count} уникальных матчей."
         )
         logs.append(f"📡 Матчи для анализа из футбольных источников: {len(rows)}")
         if not rows:
             logs.append("⚠️ Матчи не найдены. Проверьте доступность источников расписания.")
-
-        # Normalize fixture dates before the API provider performs exact matching.
-        for fixture_row in rows:
-            # Match the provider's local kickoff date, not a source feed's
-            # original UTC/calendar date (which can differ around midnight).
-            local_kickoff = fixture_kickoff_local(
-                fixture_row,
-                timezone_name=getattr(scan_timezone, "key", "UTC"),
-            )
-            parsed_fixture_date = (
-                local_kickoff
-                if local_kickoff is not None
-                else parse_date(fixture_row.get("Date") or fixture_row.get("date"))
-            )
-            if parsed_fixture_date is not None:
-                fixture_row["date_iso"] = parsed_fixture_date.strftime("%Y-%m-%d")
 
         context_by_fixture = {}
         context_store = None
@@ -3973,54 +4000,15 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             "коэффициенты других провайдеров и импортированные файлы в скане не используются."
         )
 
-        date_filter_counts = {
-            "invalid_date": 0, "outside_horizon": 0, "past_kickoff": 0,
-            "unknown_same_day_kickoff": 0, "missing_teams": 0,
-            "inside_horizon": 0,
-        }
-        for match_idx, r in enumerate(rows, 1):
+        for match_idx, (r, d, kickoff_local, kickoff_time_text) in enumerate(scan_fixtures, 1):
             if match_idx == 1 or match_idx % 5 == 0:
                 update_loader(
-                    f"🧠 Анализ матчей... {match_idx}/{len(rows)}",
-                    min(0.88, 0.80 + 0.08 * match_idx / max(1, len(rows))),
+                    f"🧠 Анализ матчей... {match_idx}/{len(scan_fixtures)}",
+                    min(0.88, 0.80 + 0.08 * match_idx / max(1, len(scan_fixtures))),
                     logs,
                 )
-
-            # A calendar-date check is not enough: after kickoff, the same-day
-            # fixture is no longer a pre-match forecasting opportunity.
-            kickoff_local = fixture_kickoff_local(
-                r, timezone_name=os.environ.get("APP_TIMEZONE")
-            )
-            if kickoff_local is not None:
-                if kickoff_local <= scan_now:
-                    date_filter_counts["past_kickoff"] += 1
-                    continue
-                d = kickoff_local.replace(
-                    hour=0, minute=0, second=0, microsecond=0, tzinfo=None
-                )
-                kickoff_time_text = kickoff_local.strftime("%H:%M")
-            else:
-                d = parse_date(r.get("Date", ""))
-                if not d:
-                    date_filter_counts["invalid_date"] += 1
-                    continue
-                # Do not invent a same-day kickoff time. Without either an
-                # absolute timestamp or a clock time, we cannot know whether
-                # the match has already started.
-                if d.date() == today_date:
-                    date_filter_counts["unknown_same_day_kickoff"] += 1
-                    continue
-                kickoff_time_text = str(r.get("Time") or "").strip()
-
-            if not (today_date <= d.date() < today_date + timedelta(days=days)):
-                date_filter_counts["outside_horizon"] += 1
-                continue
-            h_en = (r.get("HomeTeam") or "").strip()
-            a_en = (r.get("AwayTeam") or "").strip()
-            if not h_en or not a_en:
-                date_filter_counts["missing_teams"] += 1
-                continue
-            date_filter_counts["inside_horizon"] += 1
+            h_en = str(r.get("HomeTeam") or "").strip()
+            a_en = str(r.get("AwayTeam") or "").strip()
             h_ru = translate_team(h_en)
             a_ru = translate_team(a_en)
             lg = r.get("Div") or "G"
@@ -4762,7 +4750,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         )
         logs.append(
             f"🧮 Итог скана: источники {len(fixture_sources)} строк → "
-            f"{len(rows)} уникальных → {date_filter_counts['inside_horizon']} в окне → "
+            f"{unique_fixture_count} уникальных → {date_filter_counts['inside_horizon']} в окне → "
             f"{len(cards)} карточек после модели."
         )
         logs.append(f"📈 xG: использован в {xg_used_count} из {funnel_counts['model']} прогнозов")
@@ -5306,7 +5294,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             "date_from": today_date.isoformat(),
             "date_to_inclusive": (today_date + timedelta(days=days - 1)).isoformat(),
             "source_rows": len(fixture_sources),
-            "unique_fixtures": len(rows),
+            "unique_fixtures": unique_fixture_count,
             "analysed_matches": int(date_filter_counts["inside_horizon"]),
             "forecast_cards": len(cards),
             "model_support_counts": {
@@ -5330,7 +5318,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         D2["bank"] = max(0.0, float(D.get("bank") or 0.0) - total_stake)
         D2["funnel"] = {
             "trained": getattr(engine, "trained_n", 0),
-            "src": len(rows), "found": matches_with_best,
+            "src": unique_fixture_count, "found": matches_with_best,
             "added": len(new_bets), "frozen": total_stake, "llm": llm_done,
         }
         try:
