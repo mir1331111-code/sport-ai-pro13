@@ -1106,6 +1106,35 @@ class SStatsTests(unittest.TestCase):
         self.assertFalse(_sstats_context_injuries_confirmed({"status": "success"}))
         self.assertFalse(_sstats_context_injuries_confirmed(None))
 
+    @patch.object(sstats, "_sstats_context_cache_get")
+    def test_unlinked_fixtures_do_not_consume_lineup_budget(self, context_get):
+        from datetime import datetime, timezone
+
+        context_get.side_effect = [
+            {"data": [{"id": "flash-linked", "date": "2026-11-11T14:00:00Z",
+                       "homeTeam": {"name": "Linked Home"}, "awayTeam": {"name": "Away"}}]},
+            {"data": {}},
+            {"data": {}},
+        ]
+        rows = [
+            {"sstats_game_id": 1, "HomeTeam": "Unlinked Home", "AwayTeam": "Away",
+             "date_iso": "2026-11-11", "kickoff_utc": "2026-11-11T13:00:00Z"},
+            {"sstats_game_id": 2, "HomeTeam": "Linked Home", "AwayTeam": "Away",
+             "date_iso": "2026-11-11", "kickoff_utc": "2026-11-11T14:00:00Z"},
+        ]
+
+        contexts, _ = sstats.sstats_context_enrich(
+            rows, "private-key", date_from="2026-11-11", date_to="2026-11-11",
+            now=datetime(2026, 11, 11, 12, tzinfo=timezone.utc),
+            max_injury_checks=0, max_lineup_checks=1, timezone_offset=0,
+        )
+
+        self.assertEqual(
+            [(call.args[0], call.args[2].get("id")) for call in context_get.call_args_list],
+            [("Ls/List", None), ("Ls/GameInfo", "flash-linked"), ("Ls/GameLineups", "flash-linked")],
+        )
+        self.assertTrue(all(not context["lineup"]["is_confirmed"] for context in contexts.values()))
+
     def test_context_lineup_parser_does_not_confirm_incomplete_or_substitute_lists(self):
         from data.sstats import _sstats_context_side_lineup
         partial = {"homeTeam": {"name": "Home FC", "players": [

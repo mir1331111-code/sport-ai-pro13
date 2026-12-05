@@ -3695,29 +3695,6 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         if not rows:
             logs.append("ℹ️ Подтверждённое расписание: в этом окне предстоящих матчей нет.")
 
-        context_by_fixture = {}
-        context_store = None
-        if sstats_key:
-            try:
-                context_store = ContextStore(DB_FILE)
-            except Exception as exc:
-                logs.append(f"⚠️ Context DB недоступна ({type(exc).__name__}); live-скан продолжается.")
-            try:
-                context_by_fixture, context_logs = sstats_context_enrich(
-                    rows, sstats_key,
-                    date_from=today_date.isoformat(),
-                    date_to=(today_date + timedelta(days=days - 1)).isoformat(),
-                    now=scan_now,
-                    timezone_offset=int(round(scan_now.utcoffset().total_seconds() / 3600)) if scan_now.utcoffset() else 0,
-                )
-                logs.extend(context_logs)
-            except Exception as exc:
-                logs.append(f"⚠️ SStats context: {type(exc).__name__}; Base-прогнозы сохраняются.")
-        else:
-            logs.append(
-                "🔒 SStats не настроен: контекст недоступен; Strong/Value остаются заблокированы."
-            )
-
         scan_divisions = list(dict.fromkeys(
             str(item.get("Div") or "").strip()
             for item in rows
@@ -3812,6 +3789,29 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             extra_divisions=scan_divisions,
             run_market_validation=explicit_history_refresh,
         )
+        context_by_fixture = {}
+        context_store = None
+        if sstats_key:
+            try:
+                context_store = ContextStore(DB_FILE)
+            except Exception as exc:
+                logs.append(f"⚠️ Context DB недоступна ({type(exc).__name__}); live-скан продолжается.")
+            try:
+                context_by_fixture, context_logs = sstats_context_enrich(
+                    rows, sstats_key,
+                    date_from=today_date.isoformat(),
+                    date_to=(today_date + timedelta(days=days - 1)).isoformat(),
+                    now=datetime.now(scan_timezone),
+                    timezone_offset=int(round(scan_now.utcoffset().total_seconds() / 3600)) if scan_now.utcoffset() else 0,
+                )
+                logs.extend(context_logs)
+            except Exception as exc:
+                logs.append(f"⚠️ SStats context: {type(exc).__name__}; Base-прогнозы сохраняются.")
+        else:
+            logs.append(
+                "🔒 SStats не настроен: контекст недоступен; Strong/Value остаются заблокированы."
+            )
+
         from model.holdout import load_fixed_holdout_gate_status
         fixed_holdout_gate = load_fixed_holdout_gate_status(engine=engine)
         if fixed_holdout_gate["passed"]:

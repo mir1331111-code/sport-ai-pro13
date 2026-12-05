@@ -480,6 +480,7 @@ class DashboardHelperTests(unittest.TestCase):
                 "fixture_id": "future",
                 "date_iso": "2026-11-23", "time": "12:00",
                 "p1": .5, "px": .3, "p2": .2,
+                "winner_market_validation_report": {"state": "deferred"},
             },
             {
                 "fixture_id": "missing-time",
@@ -490,6 +491,7 @@ class DashboardHelperTests(unittest.TestCase):
                 "fixture_id": "started",
                 "date_iso": "2026-11-23", "time": "09:00",
                 "p1": .5, "px": .3, "p2": .2,
+                "context_quality": {"strong_value_eligible": True},
             },
             {
                 "fixture_id": "outside",
@@ -506,6 +508,9 @@ class DashboardHelperTests(unittest.TestCase):
         self.assertEqual(result["already_started"], 1)
         self.assertEqual(result["outside_period"], 1)
         self.assertEqual(result["valid_1x2"], 4)
+        self.assertEqual(result["upcoming_1x2"], 1)
+        self.assertEqual(result["winner_validation_deferred"], 1)
+        self.assertEqual(result["context_confirmed"], 0)
 
     def test_dashboard_preserves_low_history_forecasts_as_non_actionable(self):
         now = datetime(2026, 11, 23, 10, 0, tzinfo=app_timezone())
