@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from config import DIV_NAMES
+from config import DIV_NAMES, STRONG_FORECAST_MIN_PROB
 from data.sources import load_seasonal, parse_date
 from model.engine import Engine
 from betting.kelly import expected_value
@@ -129,6 +129,9 @@ def _best_signal(P, odds, min_edge, min_ev):
         prob = blend_probability(prob, fair[pick])
         market_edge = prob - fair[pick]
         ev = expected_value(prob, odd)
+
+        if prob < STRONG_FORECAST_MIN_PROB:
+            continue
 
         if market_edge < min_edge:
             continue
@@ -265,7 +268,6 @@ def render(matrix_n):
         bank
     ]
 
-    peak_bank = bank
     exposure = []
     pending_learning = []
     active_day = None
@@ -326,13 +328,13 @@ def render(matrix_n):
         # ------------------------------------------------------------
 
         if active_day != (md.date() if isinstance(md, datetime) else md):
-            for args, kwargs in pending_learning:
-                engine.learn_step(*args, **kwargs)
+            if pending_learning:
+                engine.learn_batch(pending_learning)
             pending_learning.clear()
             bank += day_pnl
             day_pnl = 0.0
-            for bet in exposure:
-                bet["status"] = "settled"
+            equity_curve.append(bank)
+            exposure.clear()
             active_day = md.date() if isinstance(md, datetime) else md
 
         if j >= MIN_TRAIN_MATCHES:
@@ -404,14 +406,6 @@ def render(matrix_n):
                         exposure.append({"stake": stake, "status": "pending", "placed_at": stamp.isoformat(), "match": f"{h} - {a}", "date_iso": active_day.isoformat(), "div": bt_div, "market": "1X2", "pick": pick})
                         equity = bank + day_pnl
 
-                        equity_curve.append(
-                            equity
-                        )
-
-                        peak_bank = max(
-                            peak_bank,
-                            equity,
-                        )
 
                         log.append(
                             {
@@ -457,9 +451,8 @@ def render(matrix_n):
         # После прогноза текущий матч добавляется в модель.
         # ------------------------------------------------------------
 
-        pending_learning.append(((h, a, hg, ag, r), dict(
-            lg=bt_div, match_num=j, total=total, match_date=md,
-        )))
+        pending_learning.append(dict(home=h, away=a, home_goals=hg, away_goals=ag,
+            row=r, league=bt_div, match_num=j, total=total, match_date=md))
 
         if j % 25 == 0:
             progress.progress(
@@ -473,6 +466,7 @@ def render(matrix_n):
             )
 
     bank += day_pnl
+    equity_curve.append(bank)
     progress.progress(1.0)
 
     # ================================================================
