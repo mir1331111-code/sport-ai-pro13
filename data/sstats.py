@@ -1344,7 +1344,9 @@ def _sstats_division_for_game(
     return mapped
 
 
-def sstats_upcoming_matches(days: int, api_key: str, logs=None) -> list:
+def sstats_upcoming_matches(
+    days: int, api_key: str, logs=None, *, force_refresh: bool = False,
+) -> list:
     """Load upcoming fixtures and compact 1X2 odds; totals require corroborated bookmaker quotes."""
     key = str(api_key or "").strip()
     if not key:
@@ -1357,10 +1359,14 @@ def sstats_upcoming_matches(days: int, api_key: str, logs=None) -> list:
         f"sstats_upcoming_v6_{now.date().isoformat()}_{horizon}_"
         f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
     )
-    cached = cache_get(cache_key, 900)
+    cached = None if force_refresh else cache_get(cache_key, 900)
     if cached is not None:
         if logs is not None:
-            logs.append(f"SStats: использован кэш расписания ({len(cached)} матчей)")
+            logs.append(
+                f"⚡ SStats расписание: свежий кэш ({len(cached)} матчей), "
+                f"окно {now.date().isoformat()} — "
+                f"{(now.date() + timedelta(days=horizon)).isoformat()}."
+            )
         return cached if isinstance(cached, list) else []
 
     params = {
@@ -1384,12 +1390,23 @@ def sstats_upcoming_matches(days: int, api_key: str, logs=None) -> list:
             if logs is not None:
                 logs.append("⚠️ SStats /Games/list: неожиданный формат data")
             return []
+        raw_record_count = len(records)
+        if logs is not None:
+            logs.append(
+                "📅 SStats расписание API: "
+                f"From={params['From']} · To={params['To']} · "
+                f"TimeZone={timezone_offset} · получено записей={raw_record_count}."
+            )
     except Exception as exc:
         if logs is not None:
             logs.append(f"⚠️ SStats /Games/list: {type(exc).__name__}")
         return []
 
     rows = []
+    date_coverage = {}
+    rejected_invalid_date = 0
+    rejected_outside_window = 0
+    rejected_started = 0
     for game in records:
         if not isinstance(game, dict):
             continue
@@ -1402,6 +1419,7 @@ def sstats_upcoming_matches(days: int, api_key: str, logs=None) -> list:
             continue
         kickoff = _parse_provider_date(raw_date)
         if not kickoff:
+            rejected_invalid_date += 1
             continue
         # Games/list may return either a local wall-clock time (because TimeZone
         # was requested) or an ISO timestamp with an explicit offset. Compare
@@ -1416,11 +1434,11 @@ def sstats_upcoming_matches(days: int, api_key: str, logs=None) -> list:
         else:
             kickoff_local = kickoff.replace(tzinfo=None)
         now_local = now
-        if not (
-            now_local - timedelta(minutes=5)
-            <= kickoff_local
-            < now_local + timedelta(days=horizon)
-        ):
+        if kickoff_local <= now_local - timedelta(minutes=5):
+            rejected_started += 1
+            continue
+        if kickoff_local >= now_local + timedelta(days=horizon):
+            rejected_outside_window += 1
             continue
         kickoff_utc = (
             kickoff_local.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -1482,6 +1500,8 @@ def sstats_upcoming_matches(days: int, api_key: str, logs=None) -> list:
             "sstats_status": game.get("status"),
         }
         rows.append(row)
+        date_key = kickoff_local.date().isoformat()
+        date_coverage[date_key] = date_coverage.get(date_key, 0) + 1
 
     # Deduplicate repeated records by kickoff date and ordered teams.
     unique = {}
@@ -1519,9 +1539,17 @@ def sstats_upcoming_matches(days: int, api_key: str, logs=None) -> list:
     if logs is not None:
         quoted = sum(bool(row.get("market_odds")) for row in rows)
         totals = sum(bool(row.get("total_market_odds")) for row in rows)
+        coverage = " · ".join(
+            f"{day}={count}" for day, count in sorted(date_coverage.items())
+        ) or "в окне нет матчей"
         logs.append(
             f"✅ SStats: загружено {len(rows)} предстоящих матчей; "
             f"1X2 у {quoted}, тоталы у {totals}."
+        )
+        logs.append(
+            "🧭 SStats покрытие по датам: " + coverage + "; "
+            f"без даты/команд={rejected_invalid_date}, "
+            f"уже начались={rejected_started}, вне горизонта={rejected_outside_window}."
         )
     return rows
 
