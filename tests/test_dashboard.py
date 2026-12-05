@@ -11,6 +11,7 @@ from ui.tabs.dashboard import (
     _dashboard_real_1x2_quotes, _dashboard_market_quotes, _dashboard_latest_ai_status,
     _quality_panel, _reliability_svg, _sparkline_svg,
     dashboard_recommendation_groups, dashboard_schedule_diagnostics,
+    dashboard_needs_fresh_schedule,
     dashboard_primary_statuses_to_render, dashboard_model_coverage_diagnostics,
     dashboard_unique_fixture_count, recommendation_group_html,
     dashboard_strong_events, strong_events_html,
@@ -21,6 +22,24 @@ from config import MIN_FAVORITE_HISTORY, DEFAULT_SCAN_HORIZON_DAYS
 
 
 class DashboardHelperTests(unittest.TestCase):
+    def test_dashboard_prompts_for_a_fresh_scan_when_every_saved_fixture_has_started(self):
+        self.assertTrue(dashboard_needs_fresh_schedule({
+            "total": 204,
+            "in_period": 0,
+            "already_started": 204,
+        }))
+        self.assertFalse(dashboard_needs_fresh_schedule({
+            "total": 204,
+            "in_period": 2,
+            "already_started": 202,
+        }))
+        self.assertFalse(dashboard_needs_fresh_schedule({
+            "total": 0,
+            "in_period": 0,
+            "already_started": 0,
+        }))
+        self.assertFalse(dashboard_needs_fresh_schedule(None))
+
     def test_dashboard_defaults_to_the_full_scan_horizon(self):
         self.assertEqual(DASHBOARD_DEFAULT_PERIOD, DASHBOARD_PERIOD_OPTIONS[-1])
         self.assertEqual(DASHBOARD_FORECAST_VISIBLE_LIMIT, 50)

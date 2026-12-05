@@ -1761,6 +1761,25 @@ def dashboard_schedule_diagnostics(
     return result
 
 
+def dashboard_needs_fresh_schedule(schedule):
+    """Tell the user when the dashboard only contains already-started fixtures."""
+    if not isinstance(schedule, dict):
+        return False
+    try:
+        total = int(schedule.get("total") or 0)
+        in_period = int(schedule.get("in_period") or 0)
+        already_started = int(schedule.get("already_started") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return total > 0 and in_period == 0 and already_started == total
+
+
+def _start_dashboard_live_scan():
+    """Navigate to Scanner and auto-start one explicit fresh schedule scan."""
+    st.session_state["terminal_navigation_v16"] = "🏟 Сканер матчей"
+    st.session_state["_scanner_autostart_next"] = True
+
+
 def dashboard_primary_statuses_to_render(groups):
     """Return only non-empty recommendation categories for the main dashboard.
 
@@ -1897,7 +1916,7 @@ def render():
             "↻",
             key="dashboard_recommendation_refresh_v1",
             use_container_width=True,
-            help="Обновить рекомендации",
+            help="Перерисовать сохранённый набор; новый календарь загружается через сканирование",
         ):
             st.rerun()
 
@@ -2019,6 +2038,36 @@ def render():
         f"уже начались {schedule['already_started']} · "
         f"за выбранным периодом {schedule['outside_period']}."
     )
+    if dashboard_needs_fresh_schedule(schedule):
+        scan_meta = data.get("scan_meta") if isinstance(data.get("scan_meta"), dict) else {}
+        last_scan_at = str(
+            scan_meta.get("scan_completed_at")
+            or scan_meta.get("scan_started_at")
+            or ""
+        ).replace("T", " ")[:19]
+        scan_window = ""
+        if scan_meta.get("date_from"):
+            scan_window = (
+                f" Окно предыдущего запуска: {scan_meta.get('date_from')} — "
+                f"{scan_meta.get('date_to_inclusive') or scan_meta.get('date_from')}."
+            )
+        scan_stamp = (
+            f" Последний запуск: {last_scan_at}."
+            if last_scan_at else ""
+        )
+        st.warning(
+            f"Все {schedule['total']} матчей в сохранённом наборе уже начались. "
+            "Это старые карточки, а не актуальное расписание."
+            + scan_stamp + scan_window
+            + " Нажми кнопку ниже: приложение откроет сканер и запросит свежие матчи."
+        )
+        st.button(
+            "⚡ Загрузить сегодняшние матчи и запустить сканирование",
+            key="dashboard_start_fresh_schedule_scan_v1",
+            type="primary",
+            use_container_width=True,
+            on_click=_start_dashboard_live_scan,
+        )
     if ai_count == 0:
         ai_status = _dashboard_latest_ai_status(data.get("report") or [])
         if ai_status:
@@ -2119,6 +2168,13 @@ def render():
         st.info(
             "В выбранном периоде нет актуальных прогнозов. "
             "Откройте «Сканер матчей» и выполните новый скан расписания."
+        )
+        st.button(
+            "⚡ Загрузить сегодняшние матчи и запустить сканирование",
+            key="dashboard_start_fresh_schedule_scan_empty_v1",
+            type="primary",
+            use_container_width=True,
+            on_click=_start_dashboard_live_scan,
         )
 
     st.caption(

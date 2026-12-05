@@ -1632,6 +1632,13 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
     scan = c2.button("⚡ Запустить сканирование", type="primary",
                      width="stretch",
                      disabled=st.session_state.get("_scan_in_progress", False))
+    dashboard_auto_start = bool(
+        st.session_state.pop("_scanner_autostart_next", False)
+    )
+    scan = scan or (
+        dashboard_auto_start
+        and not st.session_state.get("_scan_in_progress", False)
+    )
 
     with st.expander("📚 Данные контекста и исторические архивы", expanded=False):
         st.caption(
