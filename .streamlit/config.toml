@@ -9,6 +9,9 @@ font = "sans serif"
 [server]
 headless = true
 maxUploadSize = 100
+# Deploy code in a fresh process. Hot reload can evict modules during an
+# import in a different Streamlit session.
+fileWatcherType = "none"
 
 [browser]
 gatherUsageStats = false
