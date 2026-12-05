@@ -1,5 +1,8 @@
 import unittest
 from pathlib import Path
+from importlib.metadata import version
+
+from packaging.requirements import Requirement
 
 
 class StreamlitWidthApiCompatibilityTests(unittest.TestCase):
@@ -23,7 +26,10 @@ class StreamlitWidthApiCompatibilityTests(unittest.TestCase):
     def test_minimum_streamlit_version_supports_width_parameter(self):
         root = Path(__file__).resolve().parents[1]
         requirements = (root / "requirements.txt").read_text(encoding="utf-8")
-        self.assertIn("streamlit>=1.50,<2", requirements)
+        streamlit = Requirement(next(line for line in requirements.splitlines() if line.startswith("streamlit")))
+        self.assertNotIn("1.49.1", streamlit.specifier)
+        self.assertNotIn("2.0", streamlit.specifier)
+        self.assertIn(version("streamlit"), streamlit.specifier)
 
 
 if __name__ == "__main__":
