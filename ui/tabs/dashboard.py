@@ -1968,12 +1968,12 @@ def _select_board_match(fixtures, value_signals):
         selection_default={"selection": {"rows": [default_row]}},
         alt="Предстоящие матчи и их вероятности 1X2. Выбор строки открывает карточку матча.",
         column_config={
-            "Начало": st.column_config.TextColumn(width=82),
-            "Матч": st.column_config.TextColumn(width="stretch"),
-            **{pick: st.column_config.NumberColumn(format="percent", width=49)
+            "Начало": st.column_config.TextColumn(width=78),
+            "Матч": st.column_config.TextColumn(width=145),
+            **{pick: st.column_config.NumberColumn(format="percent", width=45)
                for pick in OUTCOME_LABELS.values()},
             "Value": st.column_config.NumberColumn(
-                format="percent", width=61, help="Ожидаемая доходность только для подтверждённых исходов 1X2.",
+                format="percent", width=53, help="Ожидаемая доходность только для подтверждённых исходов 1X2.",
             ),
             "Лига": st.column_config.TextColumn(width=114),
         },
@@ -2073,7 +2073,7 @@ def _overview_market(fixture):
     if market and model and not fixture["market_only"]:
         blend = {pick: blend_probability(model[pick], market[pick]) for pick in market}
     bookmaker = quotes["П1"]["bookmaker"] if market else ""
-    comparison_header = "<th>Без маржи</th>" if market else ""
+    comparison_header = "<th title='Вероятность без маржи букмекера'>Рынок</th>" if market else ""
     if blend:
         comparison_header += "<th>Смесь</th>"
     rows = []

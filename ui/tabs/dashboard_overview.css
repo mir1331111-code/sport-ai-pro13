@@ -180,7 +180,7 @@
 .mc-absent li { font-size: .72rem; }
 .mc-absent small { text-align: right; font-size: .7rem; }
 .mc-market-table { width: 100%; border-collapse: collapse; font-size: .73rem; }
-.mc-market-table th, .mc-market-table td { padding: .29rem .25rem; border-bottom: 1px solid #1a3b46; text-align: right; }
+.mc-market-table th, .mc-market-table td { padding: .29rem .16rem; border-bottom: 1px solid #1a3b46; text-align: right; white-space: nowrap; }
 .mc-market-table th:first-child { text-align: left; }
 .mc-market-table thead th { color: var(--mc-muted); font-weight: 500; }
 .mc-market-table td { font-family: 'IBM Plex Mono', monospace; }
@@ -210,7 +210,7 @@
 @media (max-width: 1160px) {
   .mc-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-@media (max-width: 1010px) {
+@media (max-width: 1080px) {
   .st-key-mc_workspace [data-testid="stHorizontalBlock"] { display: grid; grid-template-columns: minmax(0, 1fr); }
   .st-key-mc_workspace [data-testid="stColumn"] { width: 100%; }
 }
