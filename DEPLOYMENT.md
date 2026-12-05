@@ -75,7 +75,7 @@ at least 1%. It does not rewrite Poisson/Elo weights, Value gates or staking rul
 
 5. Run the scanner. It uses the SStats numeric game ID for Games/injuries and resolves the Flashscore string event ID for Ls/GameInfo and Ls/GameLineups. The Ls/List request uses Upcoming/Limit filters, matches by ordered teams and exact source/app-local/UTC date candidates, and never sends numeric SStats IDs to the Flashscore detail endpoints.
 
-Streamlit Community Cloud reads `requirements.txt` and installs the Python dependencies. Once deployed, pushes to the connected GitHub branch are reflected in the app; dependency changes trigger a full redeploy. If the app still shows an older build ID, use **Manage app → Reboot app** and inspect the Cloud logs. The active build ID is displayed in the sidebar and Dashboard.
+Streamlit Community Cloud reads `requirements.txt` and installs the Python dependencies. Dependency changes trigger a full redeploy. The app disables Streamlit's source-file watcher because a hot reload can unload a module while another session is importing it. If the app still shows an older build after a push, restart it from **Manage app → Reboot app** so the new code loads in a fresh process. The active build ID is displayed in the sidebar.
 
 ## SStats context request limits
 
