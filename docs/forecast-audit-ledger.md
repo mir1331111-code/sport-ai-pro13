@@ -48,7 +48,13 @@ print(ledger.metrics())
 
 `metrics()` returns sample size, multiclass Brier score (sum of squared errors across the three outcomes), log loss, top-class accuracy and a mean odds-movement diagnostic where both entry and closing prices are available. The odds diagnostic averages entry/closing-price ratios across matched 1X2 selections; it is **not** bet-level CLV unless the caller separately identifies and evaluates the actual selection placed.
 
-This module does not yet auto-connect to every live prediction or odds polling path. Until that integration is explicitly added and deployed, it records only forecasts passed to it by the caller. Metrics need enough settled, representative matches to be meaningful; they are not a guarantee of profitability.
+## Live pre-match market comparison
+
+Each completed scan can append an observation to `forecast_market_snapshots` when the model and all three SStats prices from one named bookmaker are available before kickoff. The three quotes must share a receipt timestamp within 30 minutes of the model prediction. Both input timestamps and the recording time are stored in UTC. The existing immutable forecast supplies the fixture identity and confirmed final score, so repeated scans require no additional score lookups. Older forecasts without this evidence are excluded.
+
+Model Lab groups observations by time from availability of both inputs to kickoff. Each group uses the latest eligible observation per fixture. It compares multiclass Brier and Log Loss for the stored model, proportional no-margin market probabilities, and the same fixed blend weights as the historical walk-forward report. Differences against the market include a matchday-clustered interval when at least 100 fixtures and 20 matchdays are present. Favorite calibration shows the number of matches in each probability band and the observed frequency from 50 matches per band. These measures are exploratory. Use a later untouched period to validate any weight selected from them.
+
+The audit ZIP includes the observations and their linked forecast rows. The encrypted SQLite backup captures the same table automatically.
 
 ## Learning from past errors
 

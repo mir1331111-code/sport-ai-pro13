@@ -5007,6 +5007,8 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 "📚 Журнал прогнозов: "
                 f"модель +{tracked['main_recorded']}, ИИ +{tracked['ai_recorded']}, "
                 f"рынки +{tracked['market_recorded']}, "
+                f"предматчевые снимки 1X2 +{tracked['market_snapshots_recorded']}, "
+                f"ошибок записи снимков {tracked['market_snapshot_errors']}, "
                 f"калибровка сохранена {tracked['learning_recorded']}, "
                 f"поправка применена {tracked['learning_promoted']}, "
                 f"ошибок обучения {tracked['learning_errors']}, "

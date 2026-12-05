@@ -243,6 +243,11 @@ def _render_forecast_journal(D):
                 market_ledger = MarketForecastLedger(DB_FILE)
                 market_rows = market_ledger.rows()
                 market_report = market_ledger.metrics()
+                exported_keys = {row["forecast_key"] for row in rows}
+                market_snapshots = [
+                    row for row in ForecastLedger(DB_FILE).market_snapshot_rows()
+                    if row["forecast_key"] in exported_keys
+                ]
                 settled_main_rows = [
                     row for row in main_rows
                     if row.get("result") in {"H", "D", "A"}
@@ -287,6 +292,7 @@ def _render_forecast_journal(D):
                     "main_vs_llm_paired_comparison": compare_forecast_rows(rows, verified_timing_only=True),
                     "market_ledger_metrics": market_report,
                     "forecasts": rows,
+                    "forecast_market_snapshots": market_snapshots,
                     "market_forecasts": market_rows,
                     "paper_bets": db.fetch_bets(limit=100000),
                     "bank_history": db.bank_history(limit=100000),

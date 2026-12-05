@@ -85,7 +85,24 @@ CREATE TABLE IF NOT EXISTS forecasts (
 CREATE INDEX IF NOT EXISTS idx_forecasts_fixture ON forecasts(fixture_id);
 CREATE INDEX IF NOT EXISTS idx_forecasts_forecast_at ON forecasts(forecast_at);
 CREATE INDEX IF NOT EXISTS idx_forecasts_result ON forecasts(result);
+CREATE TABLE IF NOT EXISTS forecast_market_snapshots (
+ forecast_key TEXT NOT NULL REFERENCES forecasts(forecast_key) ON DELETE CASCADE,
+ scan_run_id TEXT,
+ kickoff_at TEXT NOT NULL,
+ model_at TEXT NOT NULL,
+ odds_received_at TEXT NOT NULL,
+ recorded_at TEXT NOT NULL,
+ bookmaker TEXT NOT NULL,
+ probabilities_json TEXT NOT NULL,
+ odds_json TEXT NOT NULL,
+ PRIMARY KEY(forecast_key, model_at, odds_received_at)
+);
 """
+
+MARKET_SNAPSHOT_FIELDS = (
+    "forecast_key", "scan_run_id", "kickoff_at", "model_at", "odds_received_at",
+    "recorded_at", "bookmaker", "probabilities_json", "odds_json",
+)
 
 
 class ForecastLedger:
@@ -117,7 +134,55 @@ class ForecastLedger:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    def record_market_snapshots(self, records: Iterable[Mapping[str, Any]]) -> int:
+        """Append immutable full 1X2 observations linked to existing forecasts."""
+        values = []
+        for item in records:
+            timestamp_fields = ("kickoff_at", "model_at", "odds_received_at", "recorded_at")
+            if any(not item.get(field) for field in timestamp_fields):
+                raise ValueError("a market snapshot requires all four timestamps")
+            kickoff, model_at, quote_at, recorded_at = (
+                _timestamp(item[field]) for field in timestamp_fields
+            )
+            if not max(model_at, quote_at) <= recorded_at < kickoff:
+                raise ValueError("a market snapshot must be observed and recorded before kickoff")
+            bookmaker = str(item.get("bookmaker") or "").strip()
+            prices = _odds(item["odds"])
+            if not bookmaker or not prices or set(prices) != set(OUTCOMES):
+                raise ValueError("market snapshots require a bookmaker and all three prices")
+            values.append((
+                item["forecast_key"], item.get("scan_run_id"), kickoff, model_at,
+                quote_at, recorded_at, bookmaker,
+                json.dumps(_probabilities(item["probabilities"]), sort_keys=True, separators=(",", ":")),
+                json.dumps(prices, sort_keys=True, separators=(",", ":")),
+            ))
+        if not values:
+            return 0
+        columns = ",".join(MARKET_SNAPSHOT_FIELDS)
+        with self._connect() as conn:
+            cursor = conn.executemany(
+                f"""INSERT INTO forecast_market_snapshots ({columns})
+                VALUES (?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(forecast_key, model_at, odds_received_at) DO NOTHING""",
+                values,
+            )
+            return cursor.rowcount
+
+    def market_snapshot_rows(self, *, model_version: str | None = None) -> list[dict]:
+        """Read observations alongside the verified score from their fixture forecast."""
+        query = """SELECT s.*, f.fixture_id, f.league, f.model_version, f.result,
+                   f.home_score, f.away_score
+                   FROM forecast_market_snapshots s JOIN forecasts f USING(forecast_key)"""
+        params = ()
+        if model_version is not None:
+            query += " WHERE f.model_version=?"
+            params = (model_version,)
+        query += " ORDER BY s.model_at, s.odds_received_at, s.forecast_key"
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute(query, params)]
 
     def record_prediction(
         self, *, forecast_key: str, fixture_id: str, home_team: str,
