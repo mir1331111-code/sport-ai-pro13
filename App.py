@@ -985,7 +985,6 @@ with st.sidebar:
         or st.session_state.get("_sqlite_remote_status_check")
         or {}
     )
-    _backup_ok = bool(_backup_state.get("ok"))
     if _backup_ok:
         _backup_label = "Резервная копия · проверена"
     elif _backup_state.get("state") == "not_configured":
