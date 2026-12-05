@@ -90,6 +90,36 @@ from ui.scanner_engine import (
     _train_engine, _shared_engine_cache, _load_engine, has_cached_engine,
 )
 
+def _scan_snapshot_metadata(run, card_count, *, fallback_horizon=1):
+    status = str(run.get("status") or "completed")
+    return {
+        "status": status,
+        "partial_run": status != "completed",
+        "scan_run_id": run.get("scan_run_id"),
+        "scan_started_at": run.get("started_at"),
+        "scan_completed_at": run.get("completed_at"),
+        "horizon_days": run.get("horizon_days") or fallback_horizon,
+        "date_from": run.get("date_from"),
+        "date_to_inclusive": run.get("date_to_inclusive"),
+        "analysed_matches": run.get("analysed_matches") or card_count,
+        "forecast_cards": card_count,
+        "source_counts": run.get("source_counts") or {},
+    }
+
+
+def _failed_scan_state(previous, message, *, run, recovered_cards, logs, days):
+    """Record the outcome separately when the displayed cards are not from this run."""
+    result = dict(previous)
+    result["scan_failure"] = {"message": message, "recovered_cards": len(recovered_cards)}
+    if recovered_cards:
+        result["cards"] = recovered_cards
+        result["scan_meta"] = _scan_snapshot_metadata(
+            {**run, "status": "failed"}, len(recovered_cards), fallback_horizon=days,
+        )
+        result["report"] = [*logs, message][-100:]
+    return result
+
+
 def _repeated_probability_vector_diagnostic(cards, *, precision=3):
     """Report a dominant repeated raw 1X2 vector without changing any forecast or gate."""
     buckets = {}
@@ -1594,6 +1624,15 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
     k5.metric("Value-проходы", qualified_count)
     k6.metric("Открытые ставки", pending_count)
 
+    scan_failure = D.get("scan_failure")
+    if isinstance(scan_failure, dict):
+        st.error(str(scan_failure.get("message") or "Сканирование прервано."))
+        if not scan_failure.get("recovered_cards"):
+            if previous_cards:
+                st.info("Новые карточки не восстановлены. Показан предыдущий набор.")
+            else:
+                st.info("Новые карточки не восстановлены; сохранённых результатов пока нет.")
+
     last_scan_meta = D.get("scan_meta") if isinstance(D.get("scan_meta"), dict) else {}
     if last_scan_meta:
         last_horizon = max(1, int(last_scan_meta.get("horizon_days") or 1))
@@ -1601,7 +1640,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         last_to = str(last_scan_meta.get("date_to_inclusive") or last_from)
         last_analysed = int(last_scan_meta.get("analysed_matches") or 0)
         last_status = str(last_scan_meta.get("status") or "completed")
-        if last_status == "failed" and last_scan_meta.get("partial_run"):
+        if last_scan_meta.get("partial_run") or last_status in {"running", "failed"}:
             st.warning(
                 f"Последний запуск прерван: {last_horizon} дн. "
                 f"({last_from} — {last_to}); в SQLite сохранено "
@@ -1650,11 +1689,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             recent_runs = ScanLedger(DB_FILE).runs(limit=10)
             if recent_runs:
                 run_choices = {
-                    (
-                        f"{str(run.get('started_at') or '')[:19]} · "
-                        f"{ {'completed': 'завершён', 'running': 'выполняется', 'failed': 'прерван'} .get(str(run.get('status') or ''), str(run.get('status') or 'unknown'))} · "
-                        f"{int(run.get('saved_card_count') or 0)} матчей"
-                    ): str(run.get("scan_run_id") or "")
+                    str(run["scan_run_id"]): run
                     for run in recent_runs if run.get("scan_run_id")
                 }
                 for run in recent_runs:
@@ -1670,9 +1705,14 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                         f"горизонт {int(run.get('horizon_days') or 0)} дн."
                     )
                 if run_choices:
-                    selected_run_label = st.selectbox(
+                    selected_run_id = st.selectbox(
                         "Выбери сохранённый скан для восстановления",
                         list(run_choices),
+                        format_func=lambda run_id: (
+                            f"{str(run_choices[run_id].get('started_at') or '')[:19]} · "
+                            f"{int(run_choices[run_id].get('saved_card_count') or 0)} матчей · "
+                            f"{run_id[:12]}"
+                        ),
                         key="scanner_saved_run_restore_select",
                     )
                     if st.button(
@@ -1680,29 +1720,17 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                         key="scanner_restore_saved_run",
                         width="stretch",
                     ):
-                        selected_run_id = run_choices[selected_run_label]
                         restored_cards = ScanLedger(DB_FILE).cards_for_run(selected_run_id)
-                        selected_run = next(
-                            (item for item in recent_runs
-                             if str(item.get("scan_run_id") or "") == selected_run_id),
-                            {},
-                        )
+                        selected_run = run_choices[selected_run_id]
                         if restored_cards:
                             restored_data = dict(st.session_state.get("data") or D)
                             restored_data["cards"] = restored_cards
                             restored_data["report"] = list(selected_run.get("report") or [])
                             restored_data["scan_meta"] = {
-                                "scan_run_id": selected_run_id,
-                                "scan_started_at": selected_run.get("started_at"),
-                                "scan_completed_at": selected_run.get("completed_at"),
-                                "horizon_days": selected_run.get("horizon_days"),
-                                "date_from": selected_run.get("date_from"),
-                                "date_to_inclusive": selected_run.get("date_to_inclusive"),
-                                "analysed_matches": selected_run.get("analysed_matches"),
-                                "forecast_cards": len(restored_cards),
-                                "source_counts": selected_run.get("source_counts") or {},
+                                **_scan_snapshot_metadata(selected_run, len(restored_cards)),
                                 "restored_from_scan_ledger": True,
                             }
+                            restored_data.pop("scan_failure", None)
                             st.session_state.data = restored_data
                             usage.set_local_data(restored_data)
                             st.success(
@@ -3429,6 +3457,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
     explicit_team_history_refresh = bool(
         st.session_state.pop("_scanner_team_history_refresh_next", False)
     )
+    logs = []
     try:
         loader_ph = st.empty()
         log_ph = st.empty()
@@ -3436,7 +3465,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         def update_loader(text, pct, logs=None):
             loader_ph.markdown(
                 f"<div class='nbr-loader'><div class='nbr-ring'></div>"
-                f"<div class='nbr-text'><b>{text}</b>"
+                f"<div class='nbr-text'><b>{html.escape(str(text))}</b>"
                 f"<div class='nbr-bar'><div class='nbr-bar-fill' "
                 f"style='width:{pct*100:.0f}%'></div></div></div></div>",
                 unsafe_allow_html=True)
@@ -3445,7 +3474,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     "<div style='color:#8b93a7;font-size:.8rem;"
                     "background:rgba(10,14,24,.6);padding:10px;"
                     "border-radius:10px;max-height:180px;overflow-y:auto'>"
-                    + "<br>".join(logs[-12:]) + "</div>",
+                    + "<br>".join(html.escape(str(line)) for line in logs[-12:]) + "</div>",
                     unsafe_allow_html=True)
 
         scan_timezone = app_timezone()
@@ -5264,6 +5293,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             f"без времени сегодня={date_filter_counts['unknown_same_day_kickoff']}."
         )
         D2 = dict(D)
+        D2.pop("scan_failure", None)
         D2["cards"] = cards
         D2["report"] = logs
         D2["scan_meta"] = {
@@ -5368,65 +5398,32 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         loader_ph.empty()
         log_ph.empty()
     except Exception as exc:
-        message = f"Сканирование прервано: {type(exc).__name__}: {str(exc)[:240]}"
+        # Provider exceptions can include request URLs or credentials.
+        message = f"Сканирование прервано: {type(exc).__name__}."
         _print_log(message)
-        try:
-            D2 = dict(st.session_state.get("data") or D)
-            report = list(D2.get("report") or [])
-            report.append(message)
-            active_run = str(st.session_state.get("_active_scan_run_id") or "")
-            if active_run:
-                try:
-                    failed_ledger = ScanLedger(DB_FILE)
-                    failed_ledger.mark_run_failed(active_run, message)
-                    failed_run = next(
-                        (
-                            item for item in failed_ledger.runs(limit=20)
-                            if str(item.get("scan_run_id") or "") == active_run
-                        ),
-                        {},
-                    )
-                    partial_cards = failed_ledger.cards_for_run(active_run)
-                    if partial_cards:
-                        # The per-fixture cards were already committed to SQLite.
-                        # Load them into the visible app state instead of leaving
-                        # the previous successful scan on screen after a failure.
-                        D2["cards"] = partial_cards
-                        D2["scan_meta"] = {
-                            "status": "failed",
-                            "partial_run": True,
-                            "scan_run_id": active_run,
-                            "scan_started_at": failed_run.get("started_at"),
-                            "scan_completed_at": failed_run.get("completed_at"),
-                            "horizon_days": int(failed_run.get("horizon_days") or days),
-                            "date_from": failed_run.get("date_from"),
-                            "date_to_inclusive": failed_run.get("date_to_inclusive"),
-                            "analysed_matches": len(partial_cards),
-                            "forecast_cards": len(partial_cards),
-                            "source_counts": failed_run.get("source_counts") or {},
-                        }
-                        report.append(
-                            "♻️ Восстановлены частичные карточки прерванного запуска: "
-                            f"{len(partial_cards)}; исходные снимки уже были сохранены в SQLite."
-                        )
-                    if _runtime_secret("github_token_input", "GITHUB_TOKEN"):
-                        from storage.remote_backup import backup_database_to_gist
-                        backup_database_to_gist(DB_FILE)
-                except Exception as partial_exc:
-                    report.append(
-                        "⚠️ Не удалось показать частичный скан из SQLite: "
-                        f"{type(partial_exc).__name__}."
-                    )
-            D2["report"] = report[-100:]
-            st.session_state.data = D2
-            usage.set_local_data(D2)
-        except Exception:
-            pass
-        st.error(message)
-        st.info(
-            "Уже сохранённые карточки загружены из SQLite. "
-            "Экран обновится на частичный результат; полный запуск отмечен как прерванный."
+        active_run = str(st.session_state.get("_active_scan_run_id") or "")
+        failed_run = {"scan_run_id": active_run}
+        partial_cards = []
+        if active_run:
+            try:
+                failed_ledger = ScanLedger(DB_FILE)
+                failed_ledger.mark_run_failed(active_run, message)
+                failed_run = failed_ledger.get_run(active_run) or failed_run
+                partial_cards = failed_ledger.cards_for_run(active_run)
+            except Exception as partial_exc:
+                _print_log(f"⚠️ Не удалось восстановить скан: {type(partial_exc).__name__}.")
+        D2 = _failed_scan_state(
+            st.session_state.get("data") or D, message,
+            run=failed_run, recovered_cards=partial_cards, logs=logs, days=days,
         )
+        st.session_state.data = D2
+        try:
+            saved = usage.set_local_data(D2)
+            if saved and active_run and _runtime_secret("github_token_input", "GITHUB_TOKEN"):
+                from storage.remote_backup import backup_database_to_gist
+                backup_database_to_gist(DB_FILE)
+        except Exception as state_exc:
+            _print_log(f"⚠️ Не удалось сохранить состояние скана: {type(state_exc).__name__}.")
         st.rerun()
     finally:
         st.session_state["_scan_in_progress"] = False

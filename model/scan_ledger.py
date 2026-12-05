@@ -556,6 +556,20 @@ class ScanLedger:
             ).fetchall()
         return [self._decode_run(row) for row in rows]
 
+    def get_run(self, scan_run_id: str) -> dict | None:
+        """Retrieve one run by id regardless of its age or position in the archive."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT r.*,
+                    (SELECT COUNT(*) FROM scan_run_cards c
+                     WHERE c.scan_run_id=r.scan_run_id) AS saved_card_count
+                FROM scan_runs r WHERE r.scan_run_id=?
+                """,
+                (str(scan_run_id or "").strip(),),
+            ).fetchone()
+        return self._decode_run(row) if row else None
+
     def latest_run(self) -> dict | None:
         rows = self.runs(1)
         return rows[0] if rows else None

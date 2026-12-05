@@ -2038,7 +2038,8 @@ def render():
         f"уже начались {schedule['already_started']} · "
         f"за выбранным периодом {schedule['outside_period']}."
     )
-    if dashboard_needs_fresh_schedule(schedule):
+    stale_schedule = dashboard_needs_fresh_schedule(schedule)
+    if stale_schedule:
         scan_meta = data.get("scan_meta") if isinstance(data.get("scan_meta"), dict) else {}
         last_scan_at = str(
             scan_meta.get("scan_completed_at")
@@ -2062,7 +2063,7 @@ def render():
             + " Нажми кнопку ниже: приложение откроет сканер и запросит свежие матчи."
         )
         st.button(
-            "⚡ Загрузить сегодняшние матчи и запустить сканирование",
+            "⚡ Обновить расписание и запустить сканирование",
             key="dashboard_start_fresh_schedule_scan_v1",
             type="primary",
             use_container_width=True,
@@ -2164,13 +2165,13 @@ def render():
         else:
             st.markdown(f"### {esc(fallback_title)}")
             render_forecast_only_groups()
-    elif not visible_count:
+    elif not visible_count and not stale_schedule:
         st.info(
             "В выбранном периоде нет актуальных прогнозов. "
             "Откройте «Сканер матчей» и выполните новый скан расписания."
         )
         st.button(
-            "⚡ Загрузить сегодняшние матчи и запустить сканирование",
+            "⚡ Обновить расписание и запустить сканирование",
             key="dashboard_start_fresh_schedule_scan_empty_v1",
             type="primary",
             use_container_width=True,

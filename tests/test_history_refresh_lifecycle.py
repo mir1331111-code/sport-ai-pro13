@@ -1,3 +1,4 @@
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -103,20 +104,22 @@ class HistoricalRefreshLifecycleTests(unittest.TestCase):
             "lock": threading.RLock(),
         }
 
-        with patch.object(scanner_engine, "_shared_engine_cache", return_value=cache):
-            ready = scanner_engine.has_cached_engine(
-                12, extra_divisions=["ZZ1", "ZZ2"]
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.object(scanner_engine, "DISK_CACHE_DIR", cache_dir),
+            patch.object(scanner_engine, "_shared_engine_cache", return_value=cache),
+        ):
+            self.assertTrue(scanner_engine.has_cached_engine(
+                12, extra_divisions=["ZZ1", "ZZ2"],
+            ))
+            self.assertIs(cache["engines"][canonical], engine)
+            self.assertIs(
+                scanner_engine._load_engine(
+                    12, [], lambda *args, **kwargs: None,
+                    refresh_history=False, extra_divisions=["ZZ3"],
+                ),
+                engine,
             )
-
-        self.assertTrue(ready)
-        self.assertIs(cache["engines"][canonical], engine)
-        self.assertIs(
-            scanner_engine._load_engine(
-                12, [], lambda *args, **kwargs: None,
-                refresh_history=False, extra_divisions=["ZZ3"],
-            ),
-            engine,
-        )
 
     def test_seasonal_csv_cache_is_bypassed_only_on_explicit_refresh(self):
         from data import sources

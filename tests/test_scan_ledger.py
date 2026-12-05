@@ -54,6 +54,22 @@ class ScanLedgerTests(unittest.TestCase):
         self.assertEqual(runs[0]["status"], "failed")
         self.assertEqual(runs[0]["saved_card_count"], 2)
 
+    def test_get_run_does_not_depend_on_recent_archive_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = ScanLedger(directory + "/scan.sqlite")
+            for run_id, date in (("old", "2026-11-26"), ("new", "2026-11-27")):
+                ledger.start_run(
+                    run_id, started_at=date + "T10:00:00Z",
+                    timezone_name="UTC", horizon_days=1,
+                    date_from=date, date_to_inclusive=date,
+                )
+            ledger.save_fixture_snapshot("old", {"fixture_id": "f123"})
+            ledger.mark_run_failed("old", "interrupted")
+            self.assertEqual(ledger.runs(limit=1)[0]["scan_run_id"], "new")
+            self.assertEqual(ledger.get_run("old")["status"], "failed")
+            self.assertEqual(ledger.get_run("old")["saved_card_count"], 1)
+            self.assertIsNone(ledger.get_run("missing"))
+
     def test_completed_scan_prefers_complete_snapshot_over_newer_partial_run(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

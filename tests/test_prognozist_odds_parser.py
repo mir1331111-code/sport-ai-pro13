@@ -350,6 +350,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
         odds = {"П1": 2.1, "X": 3.2, "П2": 3.5}
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": "1"}):
             with (
+                patch.object(sources, "_prognozist_allowed", return_value=True),
                 patch.object(sources, "cache_get", return_value=None),
                 patch.object(sources, "_prognozist_line_index", return_value=[
                     {"text": "23.10.2026 Arsenal Chelsea", "odds": odds}
@@ -368,6 +369,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
         odds_b = {"П1": 2.2, "X": 3.1, "П2": 3.4}
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": "1"}):
             with (
+                patch.object(sources, "_prognozist_allowed", return_value=True),
                 patch.object(sources, "cache_get", return_value=None),
                 patch.object(sources, "_prognozist_line_index", return_value=[
                     {"text": "Arsenal Chelsea", "odds": odds_a},
