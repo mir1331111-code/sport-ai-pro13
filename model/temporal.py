@@ -105,8 +105,12 @@ def estimate_dixon_coles_rho(
     grid avoids adding SciPy and a quadratic solver dependency. The prior keeps
     small leagues from overfitting; estimates are disabled before min_matches.
     """
-    rows = []
     cutoff = _as_date(as_of)
+    today = cutoff or date.today()
+    decay = math.log(2.0) / 365.0
+    low_scores = {(0, 0), (1, 0), (0, 1), (1, 1)}
+    score_weights = {}
+    matches = 0
     for item in score_history or ():
         try:
             stamp, hg, ag = item
@@ -116,10 +120,14 @@ def estimate_dixon_coles_rho(
                 continue
             if cutoff is not None and d is None:
                 continue
-            rows.append((d, hg, ag))
         except (TypeError, ValueError):
             continue
-    if len(rows) < min_matches:
+        matches += 1
+        score = (hg, ag)
+        if score in low_scores:
+            weight = math.exp(-decay * max(0, (today - d).days)) if d else 1.0
+            score_weights[score] = score_weights.get(score, 0.0) + weight
+    if matches < min_matches:
         return float(prior_rho)
 
     lh = min(5.0, max(0.05, float(home_mean)))
@@ -127,29 +135,19 @@ def estimate_dixon_coles_rho(
     # Shrink the likelihood contribution toward prior_rho. Weight newer
     # observations more, using a one-year half-life.
     prior = min(0.25, max(-0.25, float(prior_rho)))
-    candidates = [-0.25 + i * 0.005 for i in range(101)]
+    # Each low score has the same tau term for every match in its category.
+    # Sum its recency weights once before evaluating the candidate grid.
+    tau_slopes = {(0, 0): -lh * la, (1, 0): la, (0, 1): lh, (1, 1): -1.0}
     best_rho, best_score = prior, -math.inf
-    today = cutoff or date.today()
-    decay = math.log(2.0) / 365.0
-    for rho in candidates:
+    for index in range(101):
+        rho = -0.25 + index * 0.005
         score = -prior_strength * (rho - prior) ** 2
-        valid = True
-        for d, hg, ag in rows:
-            if (hg, ag) == (0, 0):
-                tau = 1.0 - lh * la * rho
-            elif (hg, ag) == (1, 0):
-                tau = 1.0 + la * rho
-            elif (hg, ag) == (0, 1):
-                tau = 1.0 + lh * rho
-            elif (hg, ag) == (1, 1):
-                tau = 1.0 - rho
-            else:
-                continue
+        for outcome, weight in score_weights.items():
+            tau = 1.0 + tau_slopes[outcome] * rho
             if tau <= 0:
-                valid = False
                 break
-            weight = math.exp(-decay * max(0, (today - d).days)) if d else 1.0
             score += weight * math.log(tau)
-        if valid and score > best_score:
-            best_rho, best_score = rho, score
+        else:
+            if score > best_score:
+                best_rho, best_score = rho, score
     return float(best_rho)

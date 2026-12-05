@@ -48,6 +48,18 @@ class TemporalModelTests(unittest.TestCase):
         self.assertGreaterEqual(rho, -0.25)
         self.assertLessEqual(rho, 0.25)
 
+    def test_rho_preserves_recency_weights_and_ignores_unverified_dates(self):
+        history = [("2024-01-01", 0, 0)] * 21
+        history += [("2024-12-31", 0, 1)] * 10
+        history += [("2024-12-31", 1, 0)] * 8
+        history += [("2024-12-31", 1, 1)] * 12
+        history += [("2024-12-31", 2, 2)] * 40
+        history += [("2025-02-01", 0, 0)] * 55 + [(None, 0, 0)] * 30
+
+        rho = estimate_dixon_coles_rho(history, 1.45, 1.15, as_of="2025-01-01")
+
+        self.assertAlmostEqual(rho, -0.105)
+
     def test_engine_prediction_is_normalized_and_exposes_rest_and_rho(self):
         engine = Engine()
         for i in range(24):
