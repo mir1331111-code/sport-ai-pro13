@@ -14,6 +14,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from config import APP_VERSION, DB_FILE, LLM_PROVIDERS, normalize_llm_provider
+from data.fixture_time import fixture_kickoff_local
 from model.forecast_ledger import ForecastLedger, MarketForecastLedger, OUTCOMES
 from model.error_learner import OnlineErrorLearner
 from model.learning_service import ForecastLearningService
@@ -487,20 +488,6 @@ def _timezone(name: str | None = None):
         return timezone.utc
 
 
-def _kickoff(card: dict, tz_name: str | None = None) -> datetime | None:
-    date_iso = str(card.get("date_iso") or "")[:10]
-    time_text = str(card.get("time") or "").strip()
-    match = re.search(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)", time_text)
-    if not match:
-        return None
-    try:
-        return datetime.strptime(
-            f"{date_iso} {int(match.group(1)):02d}:{match.group(2)}",
-            "%Y-%m-%d %H:%M",
-        ).replace(tzinfo=_timezone(tz_name))
-    except ValueError:
-        return None
-
 
 def _odds_from_card(card: dict) -> dict[str, float] | None:
     source = card.get("market_odds")
@@ -530,6 +517,16 @@ def _main_probabilities(card: dict) -> dict[str, float] | None:
     return _valid_probabilities(raw)
 
 
+def _observed_time(value: object) -> datetime | None:
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return stamp.astimezone(timezone.utc) if stamp.utcoffset() is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def record_scan_forecasts(
     cards: list[dict], *, provider: str = "", model: str = "",
     db_path: str | Path = DB_FILE, timezone_name: str | None = None,
@@ -540,7 +537,7 @@ def record_scan_forecasts(
         "main_recorded": 0, "ai_recorded": 0, "market_recorded": 0,
         "learning_recorded": 0, "learning_promoted": 0, "learning_errors": 0,
         "prior_only_skipped": 0, "unsupported_history_skipped": 0,
-        "skipped_no_time": 0, "skipped_started": 0, "invalid": 0,
+        "skipped_no_time": 0, "skipped_started": 0, "skipped_timing": 0, "invalid": 0,
     }
     # Canonicalize card identity before touching SQLite. If persistence is
     # temporarily unavailable, the in-memory bet still carries the same fixture
@@ -569,6 +566,7 @@ def record_scan_forecasts(
     pending_main: list[dict[str, Any]] = []
     pending_ai: list[dict[str, Any]] = []
     pending_market: list[dict[str, Any]] = []
+    legacy_clock = now is not None
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
@@ -596,13 +594,31 @@ def record_scan_forecasts(
             stats["invalid"] += 1
             continue
         fixture_id, home, away, date_iso = identity
-        kickoff = _kickoff(card, timezone_name)
+        kickoff = fixture_kickoff_local(card, timezone_name=timezone_name)
         if kickoff is None:
             stats["skipped_no_time"] += 1
             continue
-        if kickoff.astimezone(timezone.utc) <= now:
+        main_at = _observed_time(card.get("model_forecast_at"))
+        ai_at = _observed_time(card.get("ai_forecast_at"))
+        market_at = _observed_time(card.get("market_forecast_at"))
+        legacy_timing = legacy_clock and not any(
+            field in card for field in ("model_forecast_at", "ai_forecast_at", "market_forecast_at")
+        )
+        if legacy_timing and kickoff <= now:
             stats["skipped_started"] += 1
             continue
+
+        def pre_match(observed_at):
+            ready_at = observed_at or (now if legacy_timing else None)
+            if ready_at is None or not ready_at <= now or ready_at >= kickoff:
+                stats["skipped_timing"] += 1
+                return None
+            return ready_at
+
+        quote_times = card.get("odds_received_at_by_pick") or {}
+        winner_quote_at = _observed_time(quote_times.get("П1"))
+        if winner_quote_at is None or winner_quote_at >= kickoff or winner_quote_at > now:
+            winner_quote_at = None
         prices = _odds_from_card(card)
         league = str(card.get("league") or card.get("div") or "")
         if card.get("model_support_status") == "prior_only":
@@ -612,11 +628,11 @@ def record_scan_forecasts(
         main_probs = _main_probabilities(card)
         common = dict(
             fixture_id=fixture_id, home_team=home, away_team=away,
-            forecast_at=now, kickoff_at=kickoff, league=league,
-            entry_odds=prices, odds_source=str(card.get("odds_source") or "") or None,
+            kickoff_at=kickoff, league=league,
             scan_run_id=scan_run_id,
         )
-        if main_probs is not None:
+        main_ready = pre_match(main_at) if main_probs is not None else None
+        if main_ready is not None:
             key = f"{fixture_id}|{main_version}"
             card["main_forecast_key"] = key
             if key not in existing:
@@ -625,12 +641,18 @@ def record_scan_forecasts(
                     "model_version": main_version,
                     "probabilities": main_probs,
                     "xg_used": bool(card.get("xg_used")),
+                    "forecast_at": main_ready,
+                    "timing_verified": main_at is not None,
+                    "entry_odds": prices if winner_quote_at or legacy_timing else None,
+                    "odds_source": str(card.get("odds_source") or "") or None,
+                    "odds_received_at": winner_quote_at,
                     **common,
                 })
                 existing.add(key)
 
         ai_probs = structured_ai_probabilities(card)
-        if ai_probs is not None:
+        ai_ready = pre_match(ai_at) if ai_probs is not None else None
+        if ai_ready is not None:
             key = f"{fixture_id}|{ai_version}"
             card["ai_forecast_key"] = key
             if key not in existing:
@@ -638,6 +660,11 @@ def record_scan_forecasts(
                     "forecast_key": key,
                     "model_version": ai_version,
                     "probabilities": ai_probs,
+                    "forecast_at": ai_ready,
+                    "timing_verified": ai_at is not None,
+                    "entry_odds": prices if winner_quote_at or legacy_timing else None,
+                    "odds_source": str(card.get("odds_source") or "") or None,
+                    "odds_received_at": winner_quote_at,
                     **common,
                 })
                 existing.add(key)
@@ -656,6 +683,10 @@ def record_scan_forecasts(
                 try:
                     market, selection = str(best[0]).upper().strip(), str(best[1]).strip()
                     price, probability = float(best[2]), float(best[4])
+                    ready = pre_match(market_at)
+                    quote_at = _observed_time(quote_times.get(selection))
+                    if ready is None or (not legacy_timing and (quote_at is None or quote_at > ready)):
+                        continue
                     # One immutable recommendation per fixture, model version and market family.
                     # Including scan time here would create duplicate settled rows on every rerun.
                     key = (
@@ -675,7 +706,8 @@ def record_scan_forecasts(
                             "selection": selection,
                             "probability": probability,
                             "entry_odds": price,
-                            "forecast_at": now,
+                            "forecast_at": ready,
+                            "odds_received_at": quote_at,
                             "kickoff_at": kickoff,
                             "odds_source": str(
                                 card.get("market_odds_source_by_pick", {}).get(selection)
@@ -701,6 +733,10 @@ def record_scan_forecasts(
                 try:
                     market, selection = str(best[0]).upper().strip(), str(best[1]).strip()
                     price, probability = float(best[2]), float(best[4])
+                    ready = pre_match(market_at)
+                    quote_at = _observed_time(quote_times.get(selection))
+                    if ready is None or (not legacy_timing and (quote_at is None or quote_at > ready)):
+                        continue
                     # Backward-compatible single-pick path also needs a stable idempotency key.
                     key = f"{fixture_id}|{main_version}|market|legacy_best"
                     card["market_forecast_key"] = key
@@ -716,7 +752,8 @@ def record_scan_forecasts(
                             "selection": selection,
                             "probability": probability,
                             "entry_odds": price,
-                            "forecast_at": now,
+                            "forecast_at": ready,
+                            "odds_received_at": quote_at,
                             "kickoff_at": kickoff,
                             "odds_source": str(
                                 card.get("best_odds_source") or card.get("odds_source") or ""
@@ -1214,12 +1251,16 @@ def _pearson_correlation(left: list[float], right: list[float]) -> float | None:
     return max(-1.0, min(1.0, value))
 
 
-def compare_forecast_rows(rows: list[dict]) -> dict[str, Any]:
+def compare_forecast_rows(rows: list[dict], *, verified_timing_only: bool = False) -> dict[str, Any]:
     """Compare LLM and main model only on identical fixtures settled by a verified score."""
     main = [r for r in rows if str(r.get("model_version") or "").startswith("main-model-")]
     ai = [r for r in rows if str(r.get("model_version") or "").startswith("independent-llm-")]
     settled_main = [r for r in main if r.get("result") in OUTCOMES]
     settled_ai = [r for r in ai if r.get("result") in OUTCOMES]
+    unverified_timing = sum(not row.get("timing_verified") for row in [*settled_main, *settled_ai])
+    if verified_timing_only:
+        settled_main = [r for r in settled_main if r.get("timing_verified")]
+        settled_ai = [r for r in settled_ai if r.get("timing_verified")]
     main_by_fixture: dict[str, list[dict]] = defaultdict(list)
     for row in settled_main:
         main_by_fixture[str(row.get("fixture_id") or "")].append(row)
@@ -1300,6 +1341,7 @@ def compare_forecast_rows(rows: list[dict]) -> dict[str, Any]:
     model_reports.sort(key=lambda x: (x["n"], x["model_version"]), reverse=True)
     return {
         "main_forecasts": len(main), "ai_forecasts": len(ai),
+        "settled_unverified_timing": unverified_timing,
         "main_settled": len(settled_main), "ai_settled": len(settled_ai),
         "models": model_reports,
         "best_paired": model_reports[0] if model_reports else None,
@@ -1334,4 +1376,4 @@ def _timestamp_distance(left: str, right: str) -> float:
 
 def comparison_report(db_path: str | Path = DB_FILE) -> dict[str, Any]:
     ledger = ForecastLedger(db_path)
-    return compare_forecast_rows(ledger.rows())
+    return compare_forecast_rows(ledger.rows(), verified_timing_only=True)

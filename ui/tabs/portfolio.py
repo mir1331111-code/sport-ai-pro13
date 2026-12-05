@@ -8,10 +8,8 @@ import streamlit as st
 from storage import sqlite_store as db
 from storage import usage
 from ui.cards import translate_match, day_label
-from config import DB_FILE
 from data.fixture_time import app_timezone
 from betting.settlement import determine_stat_outcome
-from model.forecast_ledger import MarketForecastLedger
 from betting.risk import risk_snapshot, MAX_MARKET_STAKE_PCT, MAX_MATCH_EXPOSURE_PCT, MAX_DAILY_EXPOSURE_PCT
 
 
@@ -93,6 +91,7 @@ def _apply_settle(D, idx, outcome, score=None):
         b["status"] = "lost"
         stats["lost"] = stats.get("lost", 0) + 1
         stats["profit"] = stats.get("profit", 0) - _safe_float(b.get("stake"))
+    b["settled_at"] = datetime.now().astimezone().isoformat()
     bets[idx] = b
     D2["bets"] = bets
     D2["stats"] = stats
@@ -121,44 +120,16 @@ def _cancel_bet(D, idx):
     return D2
 
 
-def _persist(D):
-    usage.set_local_data(D)
-    if db.SQLITE_BOOT_OK:
-        for bet in D.get("bets", []):
-            if not isinstance(bet, dict):
-                continue
-            bet_id = bet.get("id")
-            if bet_id is None:
-                db.update_bet_by_identity(
-                    bet.get("match"), bet.get("market"),
-                    bet.get("pick"), bet.get("date_iso"),
-                    status=bet.get("status", "pending"),
-                    score=bet.get("score"),
-                    settled_at=bet.get("settled_at"),
-                )
-                continue
-            db.update_bet(int(bet_id),
-                          status=bet.get("status", "pending"),
-                          score=bet.get("score"),
-                          settled_at=bet.get("settled_at"))
-        db.log_bank(_safe_float(D.get("bank"), 10000.0), event="manual_settle")
-        db.invalidate_caches()
+def _persist(previous, updated):
     try:
-        audit = MarketForecastLedger(DB_FILE)
-        for bet in D.get("bets", []):
-            if not isinstance(bet, dict):
-                continue
-            key, status = bet.get("market_forecast_key"), bet.get("status")
-            if key and status in {"won", "lost", "push", "void"}:
-                audit.settle(
-                    str(key), status,
-                    result_score=str(bet.get("score") or "") or None,
-                    actual_value=bet.get("actual_stat_value"),
-                    settlement_source=str(bet.get("settlement_source") or "portfolio_manual"),
-                    settled_at=bet.get("settled_at"),
-                )
-    except (KeyError, TypeError, ValueError):
-        pass
+        st.session_state.data = usage.save_portfolio_change(previous, updated, event="manual_settle")
+    except db.PortfolioConflict:
+        st.session_state.data = usage.latest_portfolio(previous)
+        st.warning("Портфель изменился в другой вкладке. Показано актуальное состояние.")
+    except Exception as exc:
+        st.warning(f"Не удалось сохранить расчёт: {type(exc).__name__}.")
+    else:
+        st.rerun()
 
 
 def _render_bet(b, D, index, context="def"):
@@ -246,14 +217,9 @@ def _render_bet(b, D, index, context="def"):
                         updated = _apply_settle(D, index, outcome, score=f"{kind}: {actual}")
                         updated["bets"][index]["actual_stat_value"] = actual
                         updated["bets"][index]["settlement_source"] = "manual_stat_entry"
-                        st.session_state.data = updated
-                        _persist(updated)
-                        st.rerun()
+                        _persist(D, updated)
             if cc[2].button("🚫", key=f"c_{_ukey}"):
-                st.session_state.data = _cancel_bet(D, index)
-                _persist(st.session_state.data)
-                st.toast("Ставка отменена")
-                st.rerun()
+                _persist(D, _cancel_bet(D, index))
         else:
             cc = st.columns([1, 1, 1, 1])
             sin = cc[0].text_input("Счёт", key=f"sc_{_ukey}",
@@ -261,18 +227,11 @@ def _render_bet(b, D, index, context="def"):
                                     placeholder="2:1")
             sc = sin.strip() if re.match(r"^\d+\s*:\s*\d+$", sin.strip()) else None
             if cc[1].button("✅", key=f"w_{_ukey}"):
-                st.session_state.data = _apply_settle(D, index, "won", score=sc)
-                _persist(st.session_state.data)
-                st.rerun()
+                _persist(D, _apply_settle(D, index, "won", score=sc))
             if cc[2].button("❌", key=f"l_{_ukey}"):
-                st.session_state.data = _apply_settle(D, index, "lost", score=sc)
-                _persist(st.session_state.data)
-                st.rerun()
+                _persist(D, _apply_settle(D, index, "lost", score=sc))
             if cc[3].button("🚫", key=f"c_{_ukey}"):
-                st.session_state.data = _cancel_bet(D, index)
-                _persist(st.session_state.data)
-                st.toast("Ставка отменена")
-                st.rerun()
+                _persist(D, _cancel_bet(D, index))
 
 
 def _latest_value_signals(D: dict) -> list[dict]:

@@ -1,4 +1,7 @@
+import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -59,6 +62,56 @@ class DurableAppStateTests(unittest.TestCase):
 
         recovered = usage.get_local_data()
         self.assertEqual(recovered, expected)
+
+    def _candidate(self, fixture="fixture:A", *, kickoff_offset=60):
+        now = datetime.now(timezone.utc)
+        return {
+            "fixture_id": fixture, "match": f"{fixture} vs B", "market": "1X2", "pick": "П1",
+            "prob": .7, "odds": 2.0, "odds_received_at": now.isoformat(),
+            "kickoff_utc": (now + timedelta(minutes=kickoff_offset)).isoformat(),
+            "date_iso": now.date().isoformat(),
+        }
+
+    def test_concurrent_additions_preserve_both_positions_and_balance(self):
+        initial = {"bank": 1000, "bets": [], "stats": {}}
+        candidates = [self._candidate(), self._candidate("fixture:B")]
+        self.assertTrue(usage.set_local_data(initial))
+
+        def add(candidate):
+            return usage.add_portfolio_bets(initial, [candidate], event="scan")[1]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertTrue(all(pool.map(add, candidates)))
+        updated = sqlite_store.load_app_state()["data"]
+        self.assertEqual({b["fixture_id"] for b in updated["bets"]}, {"fixture:A", "fixture:B"})
+        self.assertEqual(updated["bank"], 1000 - sum(b["stake"] for b in updated["bets"]))
+        self.assertEqual(len(sqlite_store.fetch_bets()), 2)
+        self.assertEqual(len(sqlite_store.bank_history()), 2)
+        self.assertEqual(add(candidates[0]), [])
+        self.assertTrue(usage.set_local_data({**initial, "cards": [{"fixture_id": "ui"}]}))
+        self.assertEqual(sqlite_store.load_app_state()["data"]["bets"], updated["bets"])
+
+    def test_portfolio_rechecks_kickoff_and_rolls_back_a_failed_balance_write(self):
+        initial = {"bank": 1000, "bets": [], "stats": {}}
+        self.assertTrue(usage.set_local_data(initial))
+        self.assertEqual(usage.add_portfolio_bets(initial, [self._candidate(kickoff_offset=-1)], event="scan")[1], [])
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "CREATE TRIGGER reject_bank_write BEFORE INSERT ON bank_history "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END"
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            usage.add_portfolio_bets(initial, [self._candidate()], event="scan")
+        self.assertEqual(sqlite_store.load_app_state()["data"]["bank"], 1000)
+        self.assertEqual(sqlite_store.fetch_bets(), [])
+
+    def test_stale_settlement_cannot_overwrite_a_new_position(self):
+        initial = {"bank": 1000, "bets": [], "stats": {}}
+        self.assertTrue(usage.set_local_data(initial))
+        usage.add_portfolio_bets(initial, [self._candidate()], event="scan")
+        with self.assertRaises(sqlite_store.PortfolioConflict):
+            usage.save_portfolio_change(initial, {**initial, "bank": 1010}, event="settlement")
+        self.assertEqual(len(sqlite_store.load_app_state()["data"]["bets"]), 1)
 
     def test_durable_sqlite_state_excludes_api_credentials(self):
         expected = {

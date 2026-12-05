@@ -696,7 +696,7 @@ def _tsdb_kickoff_utc(value) -> str:
         return ""
 
 
-def tsdb_matches(days: int = 7, logs=None) -> list:
+def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None = None) -> list:
     """Сбор матчей из TheSportsDB на N дней вперёд."""
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     out = []
@@ -706,11 +706,15 @@ def tsdb_matches(days: int = 7, logs=None) -> list:
     for off in range(total_days):
         d = today + timedelta(days=off)
         dstr = d.strftime("%Y-%m-%d")
-        ck = f"tsdb_day_v13_{dstr}"
+        if request_results is not None:
+            request_results.append(False)
+        ck = f"tsdb_day_v14_{dstr}"
         cached = cache_get(ck, 1800)
         if cached is not None:
             if isinstance(cached, list):
                 out += cached
+                if request_results is not None:
+                    request_results[-1] = True
                 if logs:
                     logs.append(f"TSDB {dstr}: {len(cached)} (cached)")
             continue
@@ -722,9 +726,14 @@ def tsdb_matches(days: int = 7, logs=None) -> list:
             if r.status_code != 200:
                 if logs:
                     logs.append(f"TSDB {dstr}: HTTP {r.status_code}")
-                cache_put(ck, [])
                 continue
-            ev = (r.json() or {}).get("events") or []
+            payload = r.json()
+            if not isinstance(payload, dict) or "events" not in payload:
+                raise ValueError("unexpected TheSportsDB schedule response")
+            ev = payload["events"]
+            if ev is not None and not isinstance(ev, list):
+                raise ValueError("unexpected TheSportsDB events")
+            ev = ev or []
             rows = []
             for e in ev:
                 if not isinstance(e, dict):
@@ -786,6 +795,8 @@ def tsdb_matches(days: int = 7, logs=None) -> list:
                     venue_lookup_budget -= 1
             out += rows
             cache_put(ck, rows)
+            if request_results is not None:
+                request_results[-1] = True
             if logs:
                 logos_count = sum(bool(x.get("home_badge")) + bool(x.get("away_badge")) for x in rows)
                 stadium_count = sum(bool(x.get("stadium_image")) for x in rows)
@@ -805,17 +816,21 @@ _ESPN_DIVS = {
     "uefa.europa": "EL", "uefa.europa.conf": "EC",
 }
 
-def espn_matches(days: int, logs=None) -> list:
+def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = None) -> list:
     out = []
     start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     for i in range(max(1, min(int(days), 14))):
         d = start + timedelta(days=i)
         dstr = d.strftime("%Y%m%d")
-        ck = f"espn_soccer_v4_{dstr}"
+        if request_results is not None:
+            request_results.append(False)
+        ck = f"espn_soccer_v5_{dstr}"
         cached = cache_get(ck, 900)
         if cached is not None:
             if isinstance(cached, list):
                 out += cached
+                if request_results is not None:
+                    request_results[-1] = True
                 if logs:
                     logs.append(f"ESPN {dstr}: {len(cached)} (cached)")
             continue
@@ -829,6 +844,8 @@ def espn_matches(days: int, logs=None) -> list:
                     logs.append(f"⚠️ ESPN {dstr}: HTTP {r.status_code}")
                 continue
             payload = r.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+                raise ValueError("unexpected ESPN schedule response")
             rows = []
             for event in payload.get("events") or []:
                 comp = (event.get("competitions") or [{}])[0]
@@ -884,6 +901,8 @@ def espn_matches(days: int, logs=None) -> list:
                 })
             out += rows
             cache_put(ck, rows)
+            if request_results is not None:
+                request_results[-1] = True
             if logs:
                 logs.append(f"ESPN {dstr}: {len(rows)}")
         except Exception as exc:
@@ -1151,7 +1170,7 @@ def _fdorg_get(endpoint: str, params: dict, token: str) -> Optional[dict]:
         return None
 
 
-def fdorg_matches(days: int, token: str, logs=None) -> list:
+def fdorg_matches(days: int, token: str, logs=None, *, request_results: list[bool] | None = None) -> list:
     if not token:
         return []
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1161,15 +1180,21 @@ def fdorg_matches(days: int, token: str, logs=None) -> list:
     out = []
     for comp in list(DIV_TO_FDORG.values()):
         if usage.fdorg_remaining() <= 0:
+            if request_results is not None:
+                request_results.append(False)
             if logs:
                 logs.append("fdorg: soft-лимит исчерпан")
             break
         div_code = FDORG_TO_DIV.get(comp, "G")
-        ck = f"fdorg_v13_{comp}_{d_from}_{d_to}"
+        if request_results is not None:
+            request_results.append(False)
+        ck = f"fdorg_v14_{comp}_{d_from}_{d_to}"
         cached = cache_get(ck, 1800)
         if cached is not None:
             if isinstance(cached, list):
                 out += cached
+                if request_results is not None:
+                    request_results[-1] = True
                 if logs:
                     logs.append(f"fdorg {comp}: {len(cached)} (cached)")
             continue
@@ -1177,7 +1202,7 @@ def fdorg_matches(days: int, token: str, logs=None) -> list:
                           {"dateFrom": d_from, "dateTo": d_to,
                            "competitions": comp},
                           token)
-        if data is None:
+        if not isinstance(data, dict) or not isinstance(data.get("matches"), list):
             if logs:
                 logs.append(f"fdorg {comp}: request failed (not cached)")
             continue
@@ -1185,6 +1210,8 @@ def fdorg_matches(days: int, token: str, logs=None) -> list:
             if logs:
                 logs.append(f"fdorg {comp}: 0")
             cache_put(ck, [])
+            if request_results is not None:
+                request_results[-1] = True
             continue
         rows = []
         for m in data["matches"]:
@@ -1229,6 +1256,8 @@ def fdorg_matches(days: int, token: str, logs=None) -> list:
                 continue
         out += rows
         cache_put(ck, rows)
+        if request_results is not None:
+            request_results[-1] = True
         if logs:
             logs.append(f"fdorg {comp}: {len(rows)}")
     return out

@@ -117,12 +117,12 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     patch.object(scanner, "_load_engine", return_value=engine),
                     patch.object(scanner, "ForecastLedger"),
                     patch.object(scanner, "ContextStore"),
-                    patch.object(scanner.db, "SQLITE_BOOT_OK", False),
                     patch("storage.remote_backup.backup_database_to_gist", return_value={"ok": True}),
                     patch.object(scanner.usage, "set_local_data", return_value=True),
                 ):
                     clock.now.return_value = now
                     ledger.return_value.runs.return_value = []
+                    ledger.return_value.record_run.return_value = {"fixtures": 0, "forecasts": 0, "decisions": 0}
                     ledger.return_value.get_run.return_value = None
                     ledger.return_value.cards_for_run.return_value = []
                     app.run()
@@ -139,6 +139,34 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     start = datetime.fromisoformat(enrich.call_args.kwargs["date_from"]).date()
                     end = datetime.fromisoformat(enrich.call_args.kwargs["date_to"]).date()
                     self.assertEqual((end - start).days + 1, days)
+
+    def test_total_schedule_outage_retains_last_successful_cards(self):
+        from ui.tabs import scanner
+
+        previous = [{"fixture_id": "previous"}]
+        app = AppTest.from_string("from ui.tabs.scanner import render\nrender(.65, .25, 9)")
+        app.session_state["data"] = {
+            "cards": previous, "scan_meta": {"status": "completed", "scan_run_id": "previous"},
+        }
+        app.session_state["_scanner_autostart_next"] = True
+        with (
+            patch.object(scanner, "ScanLedger") as ledger,
+            patch.object(scanner, "_runtime_secret", return_value=""),
+            patch.object(scanner, "tsdb_matches", side_effect=TimeoutError()),
+            patch.object(scanner, "espn_matches", side_effect=TimeoutError()),
+            patch.object(scanner, "_load_engine") as engine,
+            patch.object(scanner.usage, "set_local_data", return_value=True),
+        ):
+            ledger.return_value.cards_for_run.return_value = []
+            ledger.return_value.runs.return_value = []
+            app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual([card["fixture_id"] for card in app.session_state["data"]["cards"]], ["previous"])
+        self.assertEqual(app.session_state["data"]["scan_meta"]["scan_run_id"], "previous")
+        self.assertTrue(any("Источники расписания недоступны" in error.value for error in app.error))
+        ledger.return_value.mark_run_failed.assert_called_once()
+        ledger.return_value.record_run.assert_not_called()
+        engine.assert_not_called()
 
     def test_failed_scan_is_visible_after_rerun_and_does_not_claim_recovery(self):
         previous = [{"fixture_id": "old", "kickoff_utc": "2020-01-01T15:00:00Z"}]

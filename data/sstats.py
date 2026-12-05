@@ -1346,6 +1346,7 @@ def _sstats_division_for_game(
 
 def sstats_upcoming_matches(
     days: int, api_key: str, logs=None, *, force_refresh: bool = False,
+    request_results: list[bool] | None = None,
 ) -> list:
     """Load upcoming fixtures and compact 1X2 odds; totals require corroborated bookmaker quotes."""
     key = str(api_key or "").strip()
@@ -1353,11 +1354,13 @@ def sstats_upcoming_matches(
         if logs is not None:
             logs.append("ℹ️ SStats: API-ключ SSTATS_API_KEY не задан")
         return []
+    if request_results is not None:
+        request_results.append(False)
     now, timezone_offset = _sstats_timezone()
     horizon = max(1, min(30, int(days or 3)))
     end_date = now.date() + timedelta(days=horizon)
     cache_key = (
-        f"sstats_upcoming_v7_{now.date().isoformat()}_{horizon}_"
+        f"sstats_upcoming_v8_{now.date().isoformat()}_{horizon}_"
         f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
     )
     cached = None if force_refresh else cache_get(cache_key, 900)
@@ -1368,6 +1371,8 @@ def sstats_upcoming_matches(
                 f"окно {now.date().isoformat()} — "
                 f"{end_date.isoformat()}."
             )
+        if request_results is not None:
+            request_results[-1] = isinstance(cached, list)
         return cached if isinstance(cached, list) else []
 
     params = {
@@ -1391,6 +1396,7 @@ def sstats_upcoming_matches(
             if logs is not None:
                 logs.append("⚠️ SStats /Games/list: неожиданный формат data")
             return []
+        quotes_received_at = datetime.now(timezone.utc).isoformat()
         raw_record_count = len(records)
         if logs is not None:
             logs.append(
@@ -1479,6 +1485,7 @@ def sstats_upcoming_matches(
             "sstats_game_id": game.get("id"),
             "source": "sstats",
             "odds_source": "sstats" if compact_1x2 else "no_market",
+            "odds_received_at": quotes_received_at,
             "market_odds": compact_1x2,
             "bookmaker_by_pick": normalized.get("bookmaker_by_pick") or {},
             "one_x_two_diagnostics": normalized.get("one_x_two_diagnostics") or {},
@@ -1536,6 +1543,8 @@ def sstats_upcoming_matches(
             current["one_x_two_diagnostics"] = incoming_diag
     rows = list(unique.values())
     cache_put(cache_key, rows)
+    if request_results is not None:
+        request_results[-1] = True
     if logs is not None:
         quoted = sum(bool(row.get("market_odds")) for row in rows)
         totals = sum(bool(row.get("total_market_odds")) for row in rows)
@@ -2998,7 +3007,7 @@ def sstats_odds_fixture(game_id, api_key: str, logs=None) -> Optional[dict]:
     if not key or game_id in (None, ""):
         return None
     cache_key = (
-        f"sstats_full_odds_v6_{game_id}_"
+        f"sstats_full_odds_v7_{game_id}_"
         f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
     )
     cached = cache_get(cache_key, 1800)
@@ -3017,6 +3026,7 @@ def sstats_odds_fixture(game_id, api_key: str, logs=None) -> Optional[dict]:
         if not isinstance(data, list):
             return None
         result = _sstats_parse_markets(data)
+        result["odds_received_at"] = datetime.now(timezone.utc).isoformat()
         result["market_names"] = sorted({
             str(
                 (bet.get("marketName") or bet.get("market") or bet.get("name") or "")

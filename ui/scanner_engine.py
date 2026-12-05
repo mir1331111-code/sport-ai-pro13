@@ -452,7 +452,7 @@ def _refresh_engine_market_validation(
     from model.walk_forward import walk_forward_compare, totals_market_is_validated
     validation_key = validation_cache_key(
         walk_forward_rows, matrix_n=matrix_n,
-        model_version=f"{APP_VERSION}-warmup-holdout-v1",
+        model_version=f"{APP_VERSION}-warmup-holdout-v2",
     )
     cached_validation = cache_get(validation_key, 30 * 86400)
 
@@ -695,8 +695,7 @@ def _refresh_engine_market_validation(
             )
         blend_report = totals_backtest.get("market_blends") or {}
         blend_arms = (blend_report.get("weights_model_market") or {})
-        for weight in ("0.25", "0.50", "0.75"):
-            arm = blend_arms.get(weight) or {}
+        for weight, arm in sorted(blend_arms.items()):
             blend_metrics = arm.get("metrics") or {}
             model_delta = (arm.get("vs_model") or {}).get("differences") or {}
             market_delta = (arm.get("vs_market") or {}).get("differences") or {}

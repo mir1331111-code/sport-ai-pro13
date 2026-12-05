@@ -362,7 +362,7 @@ def render_learning_center():
     )
 
 
-def _render_fixed_holdout_runner():
+def _render_fixed_holdout_runner(matrix_n=12):
     """Run and publish the frozen 1X2 Model Lab v1 on an operator-supplied CSV."""
     from model.holdout import (
         MARKET_SOURCES,
@@ -383,7 +383,7 @@ def _render_fixed_holdout_runner():
     )
 
     try:
-        gate_status = load_fixed_holdout_gate_status()
+        gate_status = load_fixed_holdout_gate_status(matrix_n=matrix_n)
     except Exception as exc:
         gate_status = {"passed": False, "status": "NOT_READY", "gate_file": "неизвестен"}
         st.warning(f"Не удалось прочитать текущий gate: {type(exc).__name__}")
@@ -394,8 +394,12 @@ def _render_fixed_holdout_runner():
         )
     else:
         st.warning(
-            "Текущий promotion gate: NOT_READY. O/U 2.5 и другие вторичные рынки "
-            "не получают автоматический допуск только от этой панели."
+            "Текущий promotion gate: NOT_READY. "
+            + {
+                "dataset_mismatch": "SHA-256 архива отличается от заданного для допуска.",
+                "model_mismatch": "Код или параметры модели изменились. Запустите проверку заново.",
+                "policy_mismatch": "Отчёт создан с другой политикой допуска.",
+            }.get(gate_status.get("reason"), "Нет действующего отчёта с подтверждённым PASS.")
         )
 
     data_source = st.radio(
@@ -552,6 +556,7 @@ def _render_fixed_holdout_runner():
                     holdout_start=holdout_start,
                     holdout_end=holdout_end,
                     market_source=market_source,
+                    matrix_n=matrix_n,
                     dataset_sha256=hashlib.sha256(raw).hexdigest(),
                     dataset_source=dataset_source,
                     odds_timestamp_field=(
@@ -566,14 +571,10 @@ def _render_fixed_holdout_runner():
                     Path(configured_gate).expanduser().parent
                     if configured_gate else Path("reports/model_lab")
                 )
-                artifacts = write_model_lab_artifacts(report, output_dir)
-                if configured_gate:
-                    target_gate = Path(configured_gate).expanduser()
-                    generated_gate = Path(artifacts["promotion_gate"])
-                    if target_gate.resolve() != generated_gate.resolve():
-                        target_gate.parent.mkdir(parents=True, exist_ok=True)
-                        target_gate.write_bytes(generated_gate.read_bytes())
-                    artifacts["promotion_gate"] = str(target_gate)
+                artifacts = write_model_lab_artifacts(
+                    report, output_dir,
+                    gate_path=Path(configured_gate).expanduser() if configured_gate else None,
+                )
                 st.session_state["_model_lab_v1_report"] = report
                 st.session_state["_model_lab_v1_artifacts"] = artifacts
         except Exception as exc:
@@ -643,6 +644,16 @@ def _render_fixed_holdout_runner():
         f"Pre-kickoff snapshot: "
         f"{'подтверждён' if readiness.get('market_snapshot_verified') else 'не подтверждён'}."
     )
+    blend = market.get("production_value_blend") or {}
+    if (blend.get("metrics") or {}).get("n"):
+        st.subheader(f"Рабочая смесь Value · вес модели {blend['model_weight']:.0%}")
+        st.dataframe([{
+            "Метрика": label,
+            "Смесь": blend["metrics"].get(metric),
+            "Смесь − модель": (blend["vs_model"].get("differences") or {}).get(metric),
+            "Смесь − рынок": (blend["vs_market"].get("differences") or {}).get(metric),
+        } for metric, label in (("brier", "Brier"), ("log_loss", "Log Loss"))],
+            width="stretch", hide_index=True)
     timestamp_audit = market.get("timestamp_audit") or {}
     st.info(str(timestamp_audit.get("note") or "Временные метки рынка отсутствуют."))
 
@@ -766,8 +777,8 @@ def _render_fixed_holdout_runner():
         )
 
 
-def render_model_lab():
-    _render_fixed_holdout_runner()
+def render_model_lab(matrix_n=12):
+    _render_fixed_holdout_runner(matrix_n)
     try:
         ledger = ForecastLedger(DB_FILE)
         active_version = f"main-model-v{APP_VERSION}"
@@ -918,7 +929,6 @@ def render_api_center():
     providers = [
         ("API-Football", "api_football_key_input", "API_FOOTBALL_KEY", "Составы, травмы, судьи"),
         ("SStats.net", "sstats_api_key_input", "SSTATS_API_KEY", "Расписание и коэффициенты"),
-        ("Highlightly", "highlightly_api_key_input", "HIGHLIGHTLY_API_KEY", "Коэффициенты при доступном тарифе"),
         ("football-data.org", "fdorg_token_input", "FDORG_TOKEN", "Результаты и архив"),
         ("Football API xG", "footballapi_key_input", "FOOTBALLAPI_KEY", "xG в пределах покрытия провайдера"),
         ("LLM", "llm_api_key_input", "LLM_API_KEY", "Независимый текстовый анализ"),

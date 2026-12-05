@@ -4,7 +4,7 @@ import os
 
 APP_VERSION = "14.4.19"
 # Display-only deployment marker; deliberately excluded from model cache fingerprints.
-APP_BUILD_ID = "2026.12.05-approved-dashboard-seven-day-scan-r6"
+APP_BUILD_ID = "2026.12.05-scanner-reliability"
 DATA_VERSION = 18
 
 # The favorites panel targets seven forecasts when the schedule contains them.

@@ -326,6 +326,31 @@ class IndependentForecastTests(unittest.TestCase):
         self.assertEqual(ai["probabilities"], {"H": .4, "D": .35, "A": .25})
         self.assertIn("groq-gpt-oss-120b", ai["model_version"])
 
+    def test_late_ai_and_market_decision_do_not_get_the_main_forecast_timestamp(self):
+        start = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+        kickoff = start + timedelta(minutes=1)
+        late = kickoff + timedelta(seconds=1)
+        card = {
+            "match": "Home FC vs Away FC", "date_iso": "2026-12-05",
+            "kickoff_utc": kickoff.isoformat(), "p1": .52, "px": .28, "p2": .20,
+            "model_forecast_at": start.isoformat(),
+            "ai_forecast_at": late.isoformat(),
+            "market_forecast_at": late.isoformat(),
+            "odds_received_at_by_pick": {"П1": start.isoformat()},
+            "deep_analysis": {"probabilities": {"П1": 40, "X": 35, "П2": 25}},
+            "best": ("1X2", "П1", 2.1, .1, .55, 10),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = directory + "/audit.sqlite"
+            result = record_scan_forecasts([card], db_path=path, now=late, timezone_name="UTC")
+            self.assertEqual(result["main_recorded"], 1)
+            self.assertEqual(result["ai_recorded"], 0)
+            self.assertEqual(result["market_recorded"], 0)
+            row, = ForecastLedger(path).rows()
+            self.assertEqual(row["forecast_at"], start.isoformat())
+            self.assertEqual(row["timing_verified"], 1)
+            self.assertEqual(row["odds_received_at"], start.isoformat())
+
     def test_scan_records_pre_kickoff_main_and_ai_once(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

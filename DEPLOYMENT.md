@@ -5,7 +5,7 @@ The app entry point is `App.py`. It is a Streamlit application and the repositor
 ## Streamlit Community Cloud
 ## Match and odds source priority
 
-When the SStats key is configured and `Games/list` returns fixtures, SStats is the only source for the scanner's match list and bookmaker odds. ESPN, TheSportsDB and football-data.org are not queried for that scan; they are used only as schedule fallbacks when SStats is not configured or returns no fixtures. A fallback provider can never supply prices: all price-like fields are removed unless the row carries an SStats game ID. Automatic CSV/JSON odds imports and Highlightly are not used. SStats fixture IDs are retained for `Odds/{gameId}` and other SStats match endpoints.
+SStats is the primary match feed and the only automatic source of bookmaker quotes. ESPN, TheSportsDB and configured football-data.org can add fixtures missing from SStats and supplement visual metadata. Supplemental fixtures carry no bookmaker prices. SStats fixture IDs are retained for `Odds/{gameId}` and context endpoints.
 
 SStats also supplies optional match context through its own Games/injuries, Ls/GameInfo and Ls/GameLineups endpoints. Ls/List only resolves the SStats/Flashscore event ID for a fixture already selected by Games/list; it never adds or replaces scanner fixtures.
 
@@ -23,7 +23,6 @@ SStats also supplies optional match context through its own Games/injuries, Ls/G
    FDORG_TOKEN = "..."
    FOOTBALLAPI_KEY = "..."
    XAI_API_KEY = "..."
-   HIGHLIGHTLY_API_KEY = "..."
    ```
 
    Replace `APP_TIMEZONE` with your own IANA timezone (for example `Europe/Helsinki` or `Asia/Yekaterinburg`). `GITHUB_TOKEN` is a fine-grained GitHub token with **Gists: Read and write** only; it is used for the encrypted SQLite Secret Gist backup. Do not paste secrets into repository files or send them in chat.
@@ -88,7 +87,6 @@ Existing app integrations can be configured in Streamlit Secrets as needed:
 FOOTBALLAPI_KEY = "..."
 FDORG_TOKEN = "..."
 SSTATS_API_KEY = "..."
-HIGHLIGHTLY_API_KEY = "..."
 ```
 
 These are optional for launching the application; the specific features they supply will remain unavailable until configured.

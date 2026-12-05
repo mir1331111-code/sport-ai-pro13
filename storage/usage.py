@@ -374,6 +374,12 @@ def _store_sqlite_app_state(data: dict, updated_at_ns: int) -> bool:
 
 def _write_local_app_state(data: dict, updated_at_ns: int) -> bool:
     def _mutate(all_: dict) -> None:
+        try:
+            current_stamp = int(all_.get("data_updated_at_ns") or 0)
+        except (TypeError, ValueError):
+            current_stamp = 0
+        if current_stamp > updated_at_ns:
+            return
         all_["data"] = data
         all_["data_updated_at_ns"] = int(updated_at_ns)
     return _update(_mutate)
@@ -494,18 +500,76 @@ def get_local_data() -> dict:
     return {}
 
 
-def set_local_data(data: dict) -> bool:
-    """Persist app state to SQLite first, then update local/legacy convenience mirrors."""
-    safe = _safe_app_state(data)
-    stamp = time.time_ns()
-    sqlite_saved = _store_sqlite_app_state(safe, stamp)
-    if not sqlite_saved:
-        log.error(
-            "Portfolio/dashboard state was NOT persisted to SQLite. "
-            "Do not treat the encrypted SQLite remote backup as current."
-        )
-    local_saved = _write_local_app_state(safe, stamp)
-    if not local_saved:
+def _mirror_app_state(snapshot: dict) -> dict:
+    data = snapshot["data"]
+    if not _write_local_app_state(data, snapshot["updated_at_ns"]):
         log.error("Portfolio/dashboard local mirror was not saved.")
-    _gist_write(safe)
-    return bool(sqlite_saved)
+    _gist_write(data)
+    return data
+
+
+def set_local_data(data: dict) -> bool:
+    """Save dashboard/settings without overwriting a newer portfolio."""
+    from storage import sqlite_store as db
+
+    try:
+        if not db.SQLITE_BOOT_OK and not db.db_init():
+            return False
+        snapshot = db.save_app_state(_safe_app_state(data), time.time_ns(), preserve_portfolio=True)
+    except Exception as exc:
+        log.error("Portfolio/dashboard state was not persisted (%s).", type(exc).__name__)
+        return False
+    _mirror_app_state(snapshot)
+    return True
+
+
+def latest_portfolio(data: dict) -> dict:
+    from storage import sqlite_store as db
+
+    snapshot = _load_sqlite_app_state()
+    if not snapshot:
+        return data
+    stored = snapshot["data"]
+    return {**data, **{key: stored[key] for key in db.PORTFOLIO_FIELDS if key in stored}}
+
+
+def add_portfolio_bets(data: dict, candidates: list[dict], *, event: str) -> tuple[dict, list[dict]]:
+    from storage import sqlite_store as db
+
+    if not db.SQLITE_BOOT_OK and not db.db_init():
+        raise RuntimeError("SQLite portfolio is unavailable")
+    snapshot, placed = db.add_portfolio_bets(_safe_app_state(data), candidates, event=event)
+    return (_mirror_app_state(snapshot) if placed else latest_portfolio(data)), placed
+
+
+def save_portfolio_change(previous: dict, updated: dict, *, event: str | None,
+                          replace_state: bool = False) -> dict:
+    from storage import sqlite_store as db
+
+    if not db.SQLITE_BOOT_OK and not db.db_init():
+        raise RuntimeError("SQLite portfolio is unavailable")
+    snapshot = db.save_portfolio_change(
+        _safe_app_state(previous), _safe_app_state(updated), event=event,
+        replace_state=replace_state,
+    )
+    data = _mirror_app_state(snapshot)
+    if not replace_state:
+        from model.forecast_ledger import MarketForecastLedger
+
+        earlier = previous.get("bets") or []
+        for before, after in zip(earlier, data.get("bets") or []):
+            if not isinstance(before, dict) or not isinstance(after, dict):
+                continue
+            key, status = after.get("market_forecast_key"), after.get("status")
+            if before.get("status") == status or not key or status not in {"won", "lost", "push", "void"}:
+                continue
+            try:
+                MarketForecastLedger(db.DB_FILE).settle(
+                    str(key), status, result_score=after.get("score"),
+                    actual_value=after.get("actual_stat_value"),
+                    settlement_source=after.get("settlement_source") or after.get("settle_source") or event,
+                    settled_at=after.get("settled_at"),
+                )
+            except Exception as exc:
+                log.warning("Market forecast settlement audit: %s", type(exc).__name__)
+    return data

@@ -9,6 +9,7 @@ from betting.kelly import (
     kelly,
     market_type,
 )
+from betting.market_math import blend_probability
 from betting.risk import MAX_MARKET_STAKE_PCT, MIN_BET_ODDS
 
 
@@ -373,8 +374,7 @@ def refine_with_real_odds(
         fair_prob = market_implied
         fair_prob_source = "single_price_raw_implied"
 
-    prob = max(1e-6, min(1.0 - 1e-6,
-                         fair_prob + 0.40 * (model_prob - fair_prob)))
+    prob = blend_probability(model_prob, fair_prob)
     # Edge is measured against the no-vig benchmark when available; EV is
     # always measured against the actual executable decimal price.
     market_edge = prob - fair_prob

@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from model.holdout import (
     evaluate_fixed_holdout,
@@ -194,22 +195,39 @@ class FixedHoldoutModelLabTests(unittest.TestCase):
             gate_path = Path(directory) / "model-lab-v1-gate.json"
             self.assertFalse(load_fixed_holdout_gate_status(gate_path)["passed"])
 
-            gate_path.write_text(json.dumps({
-                "schema": "sport-ai-model-lab-gate-v1",
-                "status": "PASS",
-                "strict_holdout_gate_passed": True,
-                "experiment_id": "b" * 64,
-                "dataset_sha256": "a" * 64,
-                "holdout_start": "2025-08-01",
-                "holdout_end": "2026-05-31",
-                "generated_at_utc": "2026-11-15T16:00:00+00:00",
-            }), encoding="utf-8")
+            report = evaluate_fixed_holdout(
+                make_rows(days=4), holdout_start="2024-01-02", holdout_end="2024-01-04",
+                bootstrap_samples=0, odds_timestamp_field="OddsCapturedAt",
+                kickoff_timestamp_field="KickoffAt",
+            )
+            # Test the marker contract separately from the statistical gate.
+            report["readiness"]["strict_holdout_gate_passed"] = True
+            write_model_lab_artifacts(report, directory)
             self.assertTrue(load_fixed_holdout_gate_status(gate_path)["passed"])
+            self.assertEqual(load_fixed_holdout_gate_status(gate_path, matrix_n=9)["reason"], "model_mismatch")
+            with patch.dict("os.environ", {"MODEL_LAB_DATASET_SHA256": "1" * 64}):
+                self.assertEqual(load_fixed_holdout_gate_status(gate_path)["reason"], "dataset_mismatch")
 
-            invalid_payload = json.loads(gate_path.read_text(encoding="utf-8"))
-            invalid_payload["dataset_sha256"] = "not-a-hash"
-            gate_path.write_text(json.dumps(invalid_payload), encoding="utf-8")
+            payload = json.loads(gate_path.read_text(encoding="utf-8"))
+            payload["manifest"]["dataset_sha256"] = "a" * 64
+            gate_path.write_text(json.dumps(payload), encoding="utf-8")
             self.assertFalse(load_fixed_holdout_gate_status(gate_path)["passed"])
+            payload["schema"] = "sport-ai-model-lab-gate-v1"
+            gate_path.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertFalse(load_fixed_holdout_gate_status(gate_path)["passed"])
+
+    def test_holdout_blend_uses_the_same_market_rows(self):
+        report = evaluate_fixed_holdout(
+            make_rows(days=6), holdout_start="2024-01-02", holdout_end="2024-01-06",
+            bootstrap_samples=0,
+        )
+        market = report["market"]
+        blend = market["production_value_blend"]
+        self.assertEqual(blend["model_weight"], .40)
+        self.assertGreater(market["n"], 0)
+        self.assertEqual(blend["metrics"]["n"], market["n"])
+        self.assertEqual(blend["vs_model"]["n"], market["n"])
+        self.assertEqual(blend["vs_market"]["n"], market["n"])
 
 
 if __name__ == "__main__":

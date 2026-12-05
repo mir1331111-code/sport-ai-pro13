@@ -6,6 +6,7 @@ import random
 import numpy as np
 from datetime import date, datetime
 
+from betting.market_math import PRODUCTION_MODEL_WEIGHT, blend_probability
 from model.engine import Engine, _row_xg_pair
 
 
@@ -18,6 +19,9 @@ _XG_METADATA_KEYS = {
     "xg_source", "xg_kind", "xg_model_version", "xg_training_sides",
 }
 
+
+MARKET_BLEND_WEIGHTS = (0.25, PRODUCTION_MODEL_WEIGHT, 0.50, 0.75)
+MARKET_BLEND_ARMS = {f"{weight:.2f}": "blend_" + f"{weight:.2f}"[2:] for weight in MARKET_BLEND_WEIGHTS}
 
 def _get(row, *names):
     for name in names:
@@ -675,7 +679,7 @@ def walk_forward_compare(
         "candidate_without_h2h", "candidate_without_rest_days",
         "candidate_without_h2h_or_rest_days",
         "market", "candidate_on_market",
-        "blend_25", "blend_50", "blend_75",
+        *MARKET_BLEND_ARMS.values(),
         "market_power", "candidate_on_market_power",
         "market_shin", "candidate_on_market_shin",
         "goals_over25", "goals_over25_market",
@@ -883,7 +887,7 @@ def walk_forward_compare(
                     league,
                     {
                         name: _ClusteredRecords()
-                        for name in ("model", "market", "blend_25", "blend_50", "blend_75")
+                        for name in ("model", "market", *MARKET_BLEND_ARMS.values())
                     },
                 )
                 for league_record in league_arms.values():
@@ -891,11 +895,10 @@ def walk_forward_compare(
                     league_record.set_enabled(score_this_fixture)
                 league_arms["model"].append((model_probs, outcome))
                 league_arms["market"].append((market_p, outcome))
-                for weight, arm_name in (
-                    (0.25, "blend_25"), (0.50, "blend_50"), (0.75, "blend_75"),
-                ):
+                for weight in MARKET_BLEND_WEIGHTS:
+                    arm_name = MARKET_BLEND_ARMS[f"{weight:.2f}"]
                     blended = {
-                        key: weight * model_probs[key] + (1.0 - weight) * market_p[key]
+                        key: blend_probability(model_probs[key], market_p[key], weight)
                         for key in ("H", "D", "A")
                     }
                     records[arm_name].append((blended, outcome))
@@ -1166,65 +1169,44 @@ def walk_forward_compare(
         "candidate_on_market_rows": metrics["candidate_on_market"],
         "market_blends": {
             "weights_model_market": {
-                "0.25": {
-                    "metrics": metrics["blend_25"],
+                weight: {
+                    "metrics": metrics[arm],
                     "vs_model": _paired_differences(
-                        records["blend_25"], records["candidate_on_market"],
-                        bootstrap_samples=market_bs, seed=57025,
+                        records[arm], records["candidate_on_market"],
+                        bootstrap_samples=market_bs, seed=57000 + int(weight[2:]),
                     ),
                     "vs_market": _paired_differences(
-                        records["blend_25"], records["market"],
-                        bootstrap_samples=market_bs, seed=58025,
+                        records[arm], records["market"],
+                        bootstrap_samples=market_bs, seed=58000 + int(weight[2:]),
                     ),
-                },
-                "0.50": {
-                    "metrics": metrics["blend_50"],
-                    "vs_model": _paired_differences(
-                        records["blend_50"], records["candidate_on_market"],
-                        bootstrap_samples=market_bs, seed=57050,
-                    ),
-                    "vs_market": _paired_differences(
-                        records["blend_50"], records["market"],
-                        bootstrap_samples=market_bs, seed=58050,
-                    ),
-                },
-                "0.75": {
-                    "metrics": metrics["blend_75"],
-                    "vs_model": _paired_differences(
-                        records["blend_75"], records["candidate_on_market"],
-                        bootstrap_samples=market_bs, seed=57075,
-                    ),
-                    "vs_market": _paired_differences(
-                        records["blend_75"], records["market"],
-                        bootstrap_samples=market_bs, seed=58075,
-                    ),
-                },
+                }
+                for weight, arm in MARKET_BLEND_ARMS.items()
             },
             "by_league": {
                 league: {
                     weight: {
                         "metrics": _metrics(
-                            arms["blend_" + weight.split(".")[1]],
+                            arms[arm],
                             bootstrap_samples=min(market_bs, 250),
                             seed=59000 + league_index * 10 + weight_index,
                         ),
                         "vs_model": _paired_differences(
-                            arms["blend_" + weight.split(".")[1]], arms["model"],
+                            arms[arm], arms["model"],
                             bootstrap_samples=min(market_bs, 250),
                             seed=60000 + league_index * 10 + weight_index,
                         ),
                         "vs_market": _paired_differences(
-                            arms["blend_" + weight.split(".")[1]], arms["market"],
+                            arms[arm], arms["market"],
                             bootstrap_samples=min(market_bs, 250),
                             seed=61000 + league_index * 10 + weight_index,
                         ),
                     }
-                    for weight_index, weight in enumerate(("0.25", "0.50", "0.75"))
+                    for weight_index, (weight, arm) in enumerate(MARKET_BLEND_ARMS.items())
                 }
                 for league_index, (league, arms) in enumerate(sorted(market_blend_by_league.items()))
             },
             "note": (
-                "Research-only fixed model/market weights, evaluated on identical "
+                "Fixed model/market weights including the production Value blend, evaluated on identical "
                 "chronological fixtures and broken out by league. Negative Brier/log-loss "
                 "differences favour the blend; no production probability or betting gate is changed."
             ),
