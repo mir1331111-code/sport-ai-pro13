@@ -1934,23 +1934,26 @@ def _board_value_signals(fixtures, now):
     }
 
 
+def _board_ai_pick(card):
+    probabilities = structured_ai_probabilities(card)
+    if not probabilities:
+        return None
+    leader = max(OUTCOMES, key=probabilities.get)
+    return OUTCOME_LABELS[leader], f"{probabilities[leader]:.1%}".replace(".", ",")
+
+
 def _board_rows(fixtures, value_signals):
     rows = []
     for key, fixture in fixtures.items():
         card = fixture["card"]
         league = str(card.get("league") or card.get("div") or "—")
         flag = _LEAGUE_FLAGS.get(card.get("div"), "")
-        ai_probabilities = structured_ai_probabilities(card)
-        ai_forecast = "—"
-        if ai_probabilities:
-            pick = max(OUTCOMES, key=ai_probabilities.get)
-            probability = f"{ai_probabilities[pick]:.1%}".replace(".", ",")
-            ai_forecast = f"{OUTCOME_LABELS[pick]} · {probability}"
+        ai_pick = _board_ai_pick(card)
         rows.append({
             "Начало": fixture["kickoff"].strftime("%d.%m %H:%M"),
             "Матч": match_name(card),
             **fixture["forecast"],
-            "Прогноз ИИ": ai_forecast,
+            "Прогноз ИИ": " · ".join(ai_pick) if ai_pick else "—",
             "Value": value_signals.get(key, {}).get("ev"),
             "Лига": f"{flag} {league}".strip(),
         })
@@ -1968,16 +1971,16 @@ def _select_board_match(fixtures, value_signals):
         _board_rows(fixtures, value_signals),
         key=f"mc_match_rows_{list_id}",
         hide_index=True,
-        height=min(530, (len(keys) + 1) * 34 + 4),
-        row_height=34,
+        height=min(538, (len(keys) + 1) * 37 + 4),
+        row_height=37,
         placeholder="—",
         on_select="rerun",
         selection_mode="single-row-required",
         selection_default={"selection": {"rows": [default_row]}},
         alt="Предстоящие матчи, вероятности 1X2 и независимые прогнозы ИИ. Выбор строки открывает карточку матча.",
         column_config={
-            "Начало": st.column_config.TextColumn(width=78),
-            "Матч": st.column_config.TextColumn(width=145),
+            "Начало": st.column_config.TextColumn(width=98),
+            "Матч": st.column_config.TextColumn(width=176),
             **{pick: st.column_config.NumberColumn(format="percent", width=45)
                for pick in OUTCOME_LABELS.values()},
             "Прогноз ИИ": st.column_config.TextColumn(
@@ -2118,7 +2121,7 @@ def _overview_history(row_data, fixture):
     width, height = 300, 84
     paths = []
     legend = []
-    for outcome, color in zip(OUTCOMES, ("#b1f44e", "#3edce7", "#78a6fe")):
+    for outcome, color in zip(OUTCOMES, ("#ffc168", "#a2dec2", "#83baff")):
         values = [num((row.get("probabilities") or {}).get(outcome)) for row in history]
         if any(value is None or not 0 <= value <= 1 for value in values):
             continue
@@ -2172,6 +2175,22 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
         f"<h2>Прогноз 1X2 <small>{kind}</small></h2><div class='mc-picks'>{featured}</div>"
         f"<div class='mc-verdict'><span>Наиболее вероятный исход</span><b>{picks[leader]}</b></div>"
     )
+    ai_pick = _board_ai_pick(card)
+    if ai_pick:
+        label, probability = ai_pick
+        analysis = card.get("deep_analysis")
+        notes = str(analysis.get("match_assessment") or "").strip() if isinstance(analysis, dict) else ""
+        explanation = f"<p>{esc(notes)}</p>" if notes else ""
+        hero += (
+            "<section class='mc-independent' aria-label='Независимый ИИ'>"
+            f"<div><span>Независимый ИИ</span><b>{label} · {probability}</b></div>"
+            f"<strong>{picks[label]}</strong>{explanation}</section>"
+        )
+    else:
+        hero += (
+            "<div class='mc-verdict mc-ai-empty'><span>Независимый ИИ</span>"
+            "<span>Разбор пока отсутствует</span></div>"
+        )
     if value_signal:
         hero += (
             "<div class='mc-verdict'><span>Подтверждённый Value</span>"
@@ -2228,7 +2247,7 @@ def render(matrix_n=12):
     st.html(
         theme.workspace_heading(
             "Обзор матчей", f"Предстоящие матчи с прогнозом · {len(fixtures)}",
-            timestamp=f"{now:%d.%m.%Y · %H:%M}",
+            timestamp=f"{now:%d.%m.%Y · %H:%M %Z}", stadium=True,
         ) + _overview_metrics(ledger_rows)
     )
     scan_failure = data.get("scan_failure")
@@ -2249,18 +2268,24 @@ def render(matrix_n=12):
         "Value 1X2": {key: fixtures[key] for key in value_signals},
     }
     with st.container(key="mc_workspace"):
-        match_list, details = st.columns([1.13, 1], gap="small")
-        with match_list:
-            category = st.segmented_control(
-                "Группа матчей", tuple(categories), default="Все", required=True,
-                key="mc_match_filter", label_visibility="collapsed",
-                format_func=lambda label: f"{label} ({len(categories[label])})",
-            )
+        match_list, details = st.columns([1.52, 1], gap="small")
+        with match_list, st.container(key="mc_board_list", border=True):
+            with st.container(
+                key="mc_board_toolbar", horizontal=True, horizontal_alignment="distribute",
+                vertical_alignment="center", gap="small",
+            ):
+                st.html("<h2 class='mc-board-title'>Расписание</h2>")
+                category = st.segmented_control(
+                    "Группа матчей", tuple(categories), default="Все", required=True,
+                    key="mc_match_filter", label_visibility="collapsed",
+                    format_func=lambda label: f"{label} ({len(categories[label])})",
+                    width="content",
+                )
             visible = categories[category]
             if not visible:
                 st.info("В этой группе пока нет матчей.")
                 return
-            st.caption("Отметьте матч в первом столбце, чтобы открыть прогноз и коэффициенты.")
+            st.html("<p class='mc-table-scroll-note'>Прокрутите таблицу вправо, чтобы увидеть прогноз ИИ.</p>")
             selected = _select_board_match(visible, value_signals)
         with details:
             st.html(_overview_match(visible[selected], ledger_rows, value_signals.get(selected)))

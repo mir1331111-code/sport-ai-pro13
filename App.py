@@ -920,10 +920,10 @@ if _pending_terminal_navigation in TERMINAL_SECTIONS:
 # Keep encrypted SQLite backup health current in every workspace, not only Dashboard.
 _automatic_sqlite_backup_widget()
 with st.sidebar:
-    st.markdown(
-        "<div class='neo-side-brand'><div class='neo-side-mark'>⚽</div>"
-        "<div><b>Sport-AI-Pro13</b><span>NEURO BET PRO · AI FOOTBALL</span></div></div>",
-        unsafe_allow_html=True,
+    st.html(
+        "<div class='neo-side-brand' aria-label='Sport-AI-Pro13'>"
+        "<div class='neo-side-mark' aria-hidden='true'><i></i></div>"
+        "<div><b>Sport<em>AI</em></b><span>PRO / 13</span></div></div>"
     )
     active_section = st.radio(
         "Рабочая область", list(TERMINAL_SECTIONS.keys()),

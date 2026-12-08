@@ -228,6 +228,7 @@ class DashboardHelperTests(unittest.TestCase):
         with patch("ui.tabs.dashboard.datetime", SimpleNamespace(now=lambda tz: now, combine=datetime.combine)):
             app.run()
             self.assertFalse(app.exception)
+            self.assertTrue(any("mc-stadium-banner" in block.proto.body for block in app.get("html")))
             table = app.dataframe[0]
             self.assertEqual(len(table.value), 5)
             self.assertEqual(table.value["Value"].notna().sum(), 1)
@@ -241,6 +242,9 @@ class DashboardHelperTests(unittest.TestCase):
             app.session_state[table_key] = {"selection": {"rows": [1], "columns": [], "cells": []}}
             app.run()
             self.assertEqual(app.session_state["mc_selected_fixture"], "fixture:Strong FC")
+            selected_html = "\n".join(block.proto.body for block in app.get("html"))
+            self.assertIn("П2 · 62,5%", selected_html)
+            self.assertIn("Независимый ИИ", selected_html)
             app.button_group(key="mc_match_filter").set_value("Топ").run()
             self.assertIn("П2 · 62,5%", app.dataframe[0].value["Прогноз ИИ"].tolist())
             app.button_group(key="mc_match_filter").set_value("Value 1X2").run()
