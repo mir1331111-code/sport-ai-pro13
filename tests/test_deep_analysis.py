@@ -292,6 +292,34 @@ class MatchDossierTests(unittest.TestCase):
 
 
 class BatchGroqAnalysisTests(unittest.TestCase):
+    def test_groq_retries_http_413_in_smaller_groups(self):
+        from llm import deep_analysis
+
+        ids = ["fixture-a", "fixture-b", "fixture-c"]
+        dossiers = [{"fixture_id": item} for item in ids]
+
+        def accepted(group):
+            payload = {"analyses": [{"fixture_id": key, "probabilities": {"П1": 60, "X": 25, "П2": 15}}
+                                    for key in group]}
+            response = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload)}}]}
+            return SimpleNamespace(status_code=200, json=lambda: response)
+
+        with (
+            patch.object(deep_analysis, "cache_get", return_value=None),
+            patch.object(deep_analysis, "cache_put"),
+            patch.object(deep_analysis.usage, "llm_remaining", return_value=15),
+            patch.object(deep_analysis.usage, "llm_increment"),
+            patch.object(deep_analysis._sess, "post", side_effect=[
+                SimpleNamespace(status_code=413), accepted(ids[:1]), accepted(ids[1:]),
+            ]) as post,
+        ):
+            result = analyze_top_matches({"api_key": "key", "provider": "Groq GPT-OSS 20B", "candidates": dossiers})
+        self.assertEqual(list(result), ids)
+        self.assertEqual(post.call_count, 3)
+        self.assertLess(post.call_args_list[1].kwargs["json"]["max_completion_tokens"],
+                        post.call_args_list[0].kwargs["json"]["max_completion_tokens"])
+        self.assertEqual(deep_analysis.last_top_matches_status()["analysis_count"], 3)
+
     def test_one_batch_request_returns_validated_analysis_and_caps_quality(self):
         from llm import deep_analysis
 
