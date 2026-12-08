@@ -10,6 +10,7 @@ from model.independent_forecasts import (
     historical_features,
     historical_xg_features,
     parse_llm_probabilities,
+    record_independent_ai_forecasts,
     structured_ai_probabilities,
     build_ai_crosscheck,
     record_scan_forecasts,
@@ -18,6 +19,30 @@ from model.independent_forecasts import (
 
 
 class IndependentForecastTests(unittest.TestCase):
+    def test_manual_ai_writes_actual_provider_once_and_feeds_statistics(self):
+        now = datetime.now(timezone.utc)
+        kickoff = now + timedelta(hours=2)
+        card = {
+            "match": "Home FC vs Away FC", "div": "E0",
+            "date_iso": kickoff.date().isoformat(), "kickoff_utc": kickoff.isoformat(),
+            "ai_forecast_at": now.isoformat(), "deep_analysis_provider": "Groq GPT-OSS 20B",
+            "deep_analysis_model": "openai/gpt-oss-20b",
+            "deep_analysis": {"probabilities": {"П1": 62, "X": 22, "П2": 16}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = directory + "/forecast.sqlite"
+            self.assertEqual(record_independent_ai_forecasts([card], db_path=path, now=now), 1)
+            self.assertEqual(record_independent_ai_forecasts([card], db_path=path, now=now), 0)
+            self.assertEqual(record_independent_ai_forecasts([card], db_path=path, now=kickoff), 0)
+            ledger = ForecastLedger(path)
+            row, = ledger.rows()
+            self.assertIn("20b", row["model_version"])
+            self.assertTrue(row["timing_verified"])
+            ledger.settle(card["ai_forecast_key"], "H", home_score=2, away_score=1)
+            report = compare_forecast_rows(ledger.rows(), verified_timing_only=True)
+            self.assertEqual(report["ai_metrics_by_version"][0]["accuracy"], 1)
+            self.assertEqual(report["paired_n"], 0)
+
     def test_paired_comparison_reports_error_correlation(self):
         from model.independent_forecasts import compare_forecast_rows
 

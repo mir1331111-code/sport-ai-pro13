@@ -544,6 +544,53 @@ def _market_snapshot_line(card: dict, model_at: datetime, recorded_at: datetime)
     }
 
 
+def _ai_forecast_record(card, *, provider, model, ready_at, probabilities, odds_received_at,
+                        legacy_timing=False, **common):
+    provider = normalize_llm_provider(card.get("deep_analysis_provider") or provider)
+    configured_model = str(LLM_PROVIDERS[provider].get("model") or "")
+    model = str(card.get("deep_analysis_model") or model or "").strip()
+    if model != configured_model:
+        model = configured_model
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{provider}-{model}".casefold()).strip("-")[:80]
+    version = f"independent-llm-{slug or 'configured-model'}"
+    key = f"{common['fixture_id']}|{version}"
+    card["ai_forecast_key"] = key
+    return {
+        "forecast_key": key, "model_version": version, "probabilities": probabilities,
+        "forecast_at": ready_at, "timing_verified": not legacy_timing,
+        "entry_odds": _odds_from_card(card) if odds_received_at or legacy_timing else None,
+        "odds_source": str(card.get("odds_source") or "") or None,
+        "odds_received_at": odds_received_at, **common,
+    }
+
+
+def record_independent_ai_forecasts(cards, *, db_path=DB_FILE, now=None) -> int:
+    """Append manual pre-match AI forecasts without replaying the scanner or learner."""
+    ledger = ForecastLedger(db_path)
+    existing = ledger.keys()
+    now = now or datetime.now(timezone.utc)
+    pending = []
+    for card in cards:
+        identity = _fixture_identity(card)
+        kickoff = fixture_kickoff_local(card)
+        ready_at = _observed_time(card.get("ai_forecast_at"))
+        probs = structured_ai_probabilities(card)
+        if not (identity and kickoff and ready_at and ready_at <= now < kickoff and probs):
+            continue
+        fixture_id, home, away, _ = identity
+        quote_at = _observed_time((card.get("odds_received_at_by_pick") or {}).get("П1"))
+        record = _ai_forecast_record(
+            card, provider="", model="", ready_at=ready_at, probabilities=probs,
+            odds_received_at=quote_at if quote_at and quote_at <= ready_at else None,
+            fixture_id=fixture_id, home_team=home, away_team=away, kickoff_at=kickoff,
+            league=str(card.get("league") or card.get("div") or ""), scan_run_id=card.get("scan_run_id"),
+        )
+        if record["forecast_key"] not in existing:
+            pending.append(record)
+            existing.add(record["forecast_key"])
+    return len(ledger.record_predictions_batch(pending))
+
+
 def record_scan_forecasts(
     cards: list[dict], *, provider: str = "", model: str = "",
     db_path: str | Path = DB_FILE, timezone_name: str | None = None,
@@ -591,19 +638,6 @@ def record_scan_forecasts(
         raise ValueError("now must be timezone-aware")
     now = now.astimezone(timezone.utc)
     main_version = f"main-model-v{APP_VERSION}"
-    # Keep ledger writes compatible with provider labels from older scans.
-    resolved_provider = normalize_llm_provider(
-        provider or "Groq (бесплатно, быстро)"
-    )
-    configured_model = str(LLM_PROVIDERS[resolved_provider].get("model") or "")
-    requested_model = str(model or "").strip()
-    resolved_model = (
-        requested_model if requested_model == configured_model else configured_model
-    )
-    slug = re.sub(
-        r"[^a-z0-9]+", "-", f"{resolved_provider}-{resolved_model}".casefold()
-    ).strip("-")[:80]
-    ai_version = f"independent-llm-{slug or 'configured-model'}"
 
     for card in cards or []:
         if not isinstance(card, dict):
@@ -680,20 +714,13 @@ def record_scan_forecasts(
         ai_probs = structured_ai_probabilities(card)
         ai_ready = pre_match(ai_at) if ai_probs is not None else None
         if ai_ready is not None:
-            key = f"{fixture_id}|{ai_version}"
-            card["ai_forecast_key"] = key
+            record = _ai_forecast_record(
+                card, provider=provider, model=model, ready_at=ai_ready, probabilities=ai_probs,
+                odds_received_at=winner_quote_at, legacy_timing=legacy_timing, **common,
+            )
+            key = record["forecast_key"]
             if key not in existing:
-                pending_ai.append({
-                    "forecast_key": key,
-                    "model_version": ai_version,
-                    "probabilities": ai_probs,
-                    "forecast_at": ai_ready,
-                    "timing_verified": ai_at is not None,
-                    "entry_odds": prices if winner_quote_at or legacy_timing else None,
-                    "odds_source": str(card.get("odds_source") or "") or None,
-                    "odds_received_at": winner_quote_at,
-                    **common,
-                })
+                pending_ai.append(record)
                 existing.add(key)
 
         # Keep one immutable audit row for every independently selected market,
@@ -1402,6 +1429,11 @@ def compare_forecast_rows(rows: list[dict], *, verified_timing_only: bool = Fals
         "settled_unverified_timing": unverified_timing,
         "main_settled": len(settled_main), "ai_settled": len(settled_ai),
         "models": model_reports,
+        "ai_metrics_by_version": [
+            {"model_version": version, "recorded": sum(row["model_version"] == version for row in ai),
+             **_metrics([row for row in settled_ai if row["model_version"] == version])}
+            for version in versions
+        ],
         "best_paired": model_reports[0] if model_reports else None,
         "paired_n": max((report["n"] for report in model_reports), default=0),
         "unsettled_due": sum(
