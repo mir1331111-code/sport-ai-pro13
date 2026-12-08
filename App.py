@@ -20,6 +20,7 @@ import os
 import json
 import time
 import logging
+from threading import Lock
 from datetime import date as dt_date, datetime, time as dt_time, timedelta, timezone
 
 import streamlit as st
@@ -183,7 +184,9 @@ DEFAULT_BANK = 10000.0
 AUTO_SETTLE_EVERY_SEC = AUTO_SETTLE_THROTTLE_SEC
 FORECAST_AUTO_SYNC_EVERY_SEC = 600
 FORECAST_AUTO_SYNC_MAX_FIXTURES = 8
-FORECAST_MANUAL_SYNC_MAX_FIXTURES = 60
+FORECAST_MANUAL_SYNC_MAX_FIXTURES = 12
+FORECAST_AUTO_SYNC_SSTATS_DAYS = 4
+FORECAST_MANUAL_SYNC_SSTATS_DAYS = 7
 SETTLE_MIN_AGE = timedelta(hours=2, minutes=15)
 RETRY_EVERY = timedelta(minutes=60)
 STALE_AFTER = timedelta(hours=48)
@@ -658,6 +661,11 @@ def _apply_settle_result(previous, updated, closed, event):
     return 0
 
 
+@st.cache_resource
+def _forecast_sync_lock():
+    return Lock()
+
+
 def _sync_forecast_results(force: bool = False):
     """Synchronize prediction and market audit ledgers during active app use."""
     # A request from the Learning Center is consumed before the workspace renders.
@@ -667,20 +675,22 @@ def _sync_forecast_results(force: bool = False):
     last_check = float(st.session_state.get("_last_forecast_ledger_sync_ts", 0) or 0)
     if not force and now_ts - last_check < FORECAST_AUTO_SYNC_EVERY_SEC:
         return None
-    # Save the attempt time even on failure so a transient outage does not hammer providers.
-    st.session_state["_last_forecast_ledger_sync_ts"] = now_ts
-    # The API token is kept in a password widget/local secret store, not in
-    # portfolio metadata. Pass it explicitly to the forecast-ledger score lookup;
-    # data.meta.fdorg_token is intentionally stripped from persisted portfolio data.
-    score_token = str(
-        st.session_state.get("fdorg_token_input", "")
-        or _api_key_default("fdorg_token", "FDORG_TOKEN", "fdorg_token")
-    ).strip()
-    sstats_score_key = str(
-        st.session_state.get("sstats_api_key_input", "")
-        or _api_key_default("sstats_api_key", "SSTATS_API_KEY", "sstats_api_key")
-    ).strip()
+    lock = _forecast_sync_lock()
+    if not lock.acquire(blocking=False):
+        if force_requested:
+            st.session_state["_force_forecast_sync_requested"] = True
+        return None
     try:
+        # Save attempts even on failure and use the sidebar's credential resolver.
+        st.session_state["_last_forecast_ledger_sync_ts"] = now_ts
+        score_token = str(
+            st.session_state.get("fdorg_token_input", "")
+            or _api_key_default("fdorg_token", "FDORG_TOKEN", "fdorg_token")
+        ).strip()
+        sstats_score_key = str(
+            st.session_state.get("sstats_api_key_input", "")
+            or _api_key_default("sstats_api_key", "SSTATS_API_KEY", "sstats_api_key")
+        ).strip()
         with st.spinner("Автоматически сверяю прогнозы с завершёнными матчами…"):
             status = settle_due_forecasts(
                 db_path=DB_FILE,
@@ -690,6 +700,7 @@ def _sync_forecast_results(force: bool = False):
                 ),
                 token=score_token or None,
                 sstats_api_key=sstats_score_key or None,
+                max_sstats_days=(FORECAST_MANUAL_SYNC_SSTATS_DAYS if force else FORECAST_AUTO_SYNC_SSTATS_DAYS),
                 force=force,
             )
         status["checked_at"] = datetime.now(timezone.utc).isoformat()
@@ -703,6 +714,8 @@ def _sync_forecast_results(force: bool = False):
             "checked_at": datetime.now(timezone.utc).isoformat(),
             "mode": "manual" if force else "automatic",
         }
+    finally:
+        lock.release()
     st.session_state["_forecast_ledger_sync_status"] = status
     return status
 
@@ -1220,7 +1233,7 @@ with st.sidebar:
             "🔃 Проверить все результаты",
             width="stretch",
             help=(
-                "Проверяет до 60 уникальных завершённых матчей за запуск. "
+                "Сверяет портфель и догружает финальные счета SStats за дни из очереди. "
                 "Один найденный счёт может закрыть несколько записей прогнозов. "
                 "Повторно не опрашивает один и тот же матч чаще чем раз в 10 минут."
             ),

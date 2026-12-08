@@ -109,7 +109,7 @@ def _sstats_timezone():
         from zoneinfo import ZoneInfo
         now = datetime.now(ZoneInfo(zone_name))
         offset = now.utcoffset()
-        offset_hours = int(round(offset.total_seconds() / 3600)) if offset else 3
+        offset_hours = int(round(offset.total_seconds() / 3600)) if offset is not None else 3
         return now, max(-12, min(12, offset_hours))
     except Exception:
         return datetime.now(), 3
@@ -2176,40 +2176,117 @@ def _sstats_completed_games_for_day(
     key = str(api_key or "").strip()
     if not key:
         return None
+    day = datetime.strptime(date_text, "%Y-%m-%d")
+    next_day = (day + timedelta(days=1)).date().isoformat()
+    local_now, timezone_offset = _sstats_timezone()
+    local_zone = local_now.tzinfo if local_now is not None else None
+    if local_zone is not None:
+        offset = day.replace(hour=12, tzinfo=local_zone).utcoffset()
+        timezone_offset = max(-12, min(12, round(offset.total_seconds() / 3600)))
     token_tag = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    cache_key = f"sstats_ft_day_v1_{date_text}_{token_tag}"
+    cache_key = f"sstats_ft_day_v2_{date_text}_{timezone_offset}_{token_tag}"
     cached = cache_get(cache_key, 15 * 60)
     if isinstance(cached, list):
         return cached
 
-    _now, timezone_offset = _sstats_timezone()
-    try:
-        response = _sstats_request(
-            "Games/list", key,
-            params={
-                "Date": date_text,
-                "Ended": "true",
-                "Limit": 1000,
-                "Offset": 0,
-                "TimeZone": timezone_offset,
-            },
-            timeout=(5, 25),
-        )
-        if response.status_code != 200:
+    records = []
+    for offset in range(0, 4000, 1000):
+        try:
+            response = _sstats_request(
+                "Games/list", key,
+                params={"From": date_text, "To": next_day, "Ended": "true",
+                        "Limit": 1000, "Offset": offset, "TimeZone": timezone_offset,
+                        "Order": 1},
+                timeout=(4, 12),
+            )
+            if response.status_code != 200:
+                if logs is not None:
+                    logs.append(f"⚠️ SStats result lookup: HTTP {response.status_code}")
+                return None
+            page = _sstats_unwrap(response.json() or {})
+        except Exception as exc:
             if logs is not None:
-                logs.append(
-                    f"⚠️ SStats result lookup: HTTP {response.status_code}"
-                )
+                logs.append(f"⚠️ SStats result lookup: {type(exc).__name__}")
             return None
-        records = _sstats_unwrap(response.json() or {})
-    except Exception as exc:
-        if logs is not None:
-            logs.append(f"⚠️ SStats result lookup: {type(exc).__name__}")
-        return None
-    if not isinstance(records, list):
-        return None
+        if not isinstance(page, list):
+            return None
+        for game in page:
+            if not isinstance(game, dict):
+                continue
+            kickoff = _parse_provider_date(_sstats_mapping_value(game, ("date", "gameDate", "kickoff")))
+            if kickoff is None:
+                continue
+            if kickoff.tzinfo is not None and local_zone is not None:
+                kickoff = kickoff.astimezone(local_zone)
+            if kickoff.date() == day.date():
+                records.append(game)
+        if len(page) < 1000:
+            break
     cache_put(cache_key, records)
     return records
+
+
+def _sstats_verified_game_result(game: dict) -> Optional[dict]:
+    game_id = str(_sstats_mapping_value(game, ("id",)) or "").strip()
+    if not game_id or str(_sstats_mapping_value(game, ("status",)) or "").strip() != "8":
+        return None
+    goals = []
+    for fields in (("homeResult", "homeGoals", "homeScore"), ("awayResult", "awayGoals", "awayScore")):
+        raw = _sstats_mapping_value(game, fields)
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            value = float(str(raw).strip().replace(",", "."))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value < 0 or not value.is_integer():
+            return None
+        goals.append(int(value))
+    return {"home": goals[0], "away": goals[1], "status": "FT", "regulation_time": True,
+            "source": "sstats", "fixture_id": game_id}
+
+
+def sstats_completed_result_index(date_iso: str, api_key: str, logs=None) -> Optional[dict]:
+    """Index trusted results, keeping conflicting IDs and ambiguous names unmatched."""
+    records = _sstats_completed_games_for_day(date_iso, api_key, logs=logs)
+    if records is None:
+        return None
+    games, teams, conflicts = {}, {}, set()
+    for game in records:
+        game_id = str(_sstats_mapping_value(game, ("id",)) or "").strip()
+        if not game_id:
+            continue
+        result = _sstats_verified_game_result(game)
+        if game_id in games and games[game_id] != result:
+            conflicts.add(game_id)
+        games[game_id] = result
+        home, away = game.get("homeTeam") or {}, game.get("awayTeam") or {}
+        if not isinstance(home, dict) or not isinstance(away, dict):
+            continue
+        names = (_norm_name(str(home.get("name") or game.get("homeTeamName") or "")),
+                 _norm_name(str(away.get("name") or game.get("awayTeamName") or "")))
+        if all(names):
+            teams.setdefault(names, set()).add(game_id)
+    by_id = {game_id: score for game_id, score in games.items() if score and game_id not in conflicts}
+    by_teams = {names: by_id.get(next(iter(ids))) for names, ids in teams.items() if len(ids) == 1}
+    return {"by_id": by_id, "by_teams": by_teams}
+
+
+def sstats_game_result(game_id: str, api_key: str) -> Optional[dict]:
+    """Resolve a known SStats fixture directly when a daily page missed it."""
+    if not str(game_id).isdigit() or not api_key:
+        return None
+    try:
+        response = _sstats_request(f"Games/{game_id}", api_key, timeout=(4, 9))
+        data = _sstats_unwrap(response.json()) if response.status_code == 200 else None
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    game = data.get("game", data)
+    if not isinstance(game, dict) or str(_sstats_mapping_value(game, ("id",))) != str(game_id):
+        return None
+    return _sstats_verified_game_result(game)
 
 
 def sstats_match_result(
@@ -2217,7 +2294,7 @@ def sstats_match_result(
 ) -> Optional[dict]:
     """Return a verified regulation-time result from SStats Games/list.
 
-    The request is constrained to one local calendar date and Ended=true. A
+    The response is filtered to one local calendar date. A
     result is accepted only for one exact ordered home/away name match with
     SStats status 8 (normal full time) and two explicit non-negative integer
     homeResult/awayResult fields. Ambiguous, live, extra-time and incomplete
@@ -2241,78 +2318,15 @@ def sstats_match_result(
     if isinstance(cached, dict):
         return cached
 
-    records = _sstats_completed_games_for_day(date_text, key, logs=logs)
-    if records is None:
+    index = sstats_completed_result_index(date_text, key, logs=logs)
+    result = index["by_teams"].get((home_key, away_key)) if index is not None else None
+    if result is None:
         return None
-
-    matches = []
-    for game in records:
-        if not isinstance(game, dict):
-            continue
-        if str(game.get("date") or "")[:10] != date_text:
-            continue
-        home_obj = game.get("homeTeam") or {}
-        away_obj = game.get("awayTeam") or {}
-        if not isinstance(home_obj, dict) or not isinstance(away_obj, dict):
-            continue
-        candidate_home = _norm_name(
-            str(home_obj.get("name") or game.get("homeTeamName") or "")
-        )
-        candidate_away = _norm_name(
-            str(away_obj.get("name") or game.get("awayTeamName") or "")
-        )
-        if candidate_home != home_key or candidate_away != away_key:
-            continue
-        if game.get("id") in (None, ""):
-            continue
-        matches.append(game)
-
-    unique_by_id = {
-        str(game.get("id")): game
-        for game in matches
-    }
-    # Never guess when the provider has more than one same-team fixture that day.
-    if len(unique_by_id) != 1:
-        return None
-    game = next(iter(unique_by_id.values()))
-    try:
-        status = int(game.get("status"))
-    except (TypeError, ValueError):
-        status = None
-    # The existing SStats statistics integration defines status 8 as normal FT.
-    # Other statuses can include extra time/penalties and must not settle 1X2.
-    if status != 8:
-        return None
-
-    def _score(value):
-        if value is None or isinstance(value, bool):
-            return None
-        try:
-            number = float(str(value).strip().replace(",", "."))
-        except (TypeError, ValueError):
-            return None
-        if not math.isfinite(number) or number < 0 or not number.is_integer():
-            return None
-        return int(number)
-
-    home_score = _score(game.get("homeResult"))
-    away_score = _score(game.get("awayResult"))
-    if home_score is None or away_score is None:
-        return None
-
-    result = {
-        "home": home_score,
-        "away": away_score,
-        "status": "FT",
-        "regulation_time": True,
-        "source": "sstats",
-        "fixture_id": str(game.get("id")),
-    }
     cache_put(cache_key, result)
     if logs is not None:
         logs.append(
             f"SStats FT найден: {date_text} · "
-            f"{home_team} {home_score}:{away_score} {away_team}."
+            f"{home_team} {result['home']}:{result['away']} {away_team}."
         )
     return result
 

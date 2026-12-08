@@ -12,9 +12,7 @@ from storage import sqlite_store as db
 from storage.user_datasets import export_user_datasets
 from betting.event_shortlist import build_market_coverage
 from config import DB_FILE
-from model.independent_forecasts import (
-    comparison_report, settle_due_forecasts, parse_llm_probabilities,
-)
+from model.independent_forecasts import comparison_report, parse_llm_probabilities
 from model.forecast_ledger import ForecastLedger
 from model.forecast_ledger import MarketForecastLedger
 from model.audit_export import build_audit_export
@@ -519,17 +517,8 @@ def _render_independent_ai():
     # The app-level synchronizer handles automatic checks for both portfolio bets
     # and forecast ledgers. Keep this tab's button as a ledger-only manual retry.
     if st.button("🔄 Дополнительно проверить журнал прогнозов", width="content"):
-        try:
-            import time
-            with st.spinner("Запрашиваю подтверждённые результаты…"):
-                settle_status = settle_due_forecasts(db_path=DB_FILE, max_fixtures=30)
-            settle_status["checked_at"] = datetime.now(timezone.utc).isoformat()
-            st.session_state["_forecast_ledger_sync_status"] = settle_status
-            st.session_state["_last_forecast_ledger_sync_ts"] = time.time()
-        except Exception as exc:
-            st.session_state["_forecast_ledger_sync_status"] = {
-                "error": f"{type(exc).__name__}: {str(exc)[:160]}"
-            }
+        st.session_state["_force_forecast_sync_requested"] = True
+        st.rerun()
 
     settle_status = st.session_state.get("_forecast_ledger_sync_status") or {}
     if settle_status.get("error"):

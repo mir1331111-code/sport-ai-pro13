@@ -10,6 +10,7 @@ from model.audit_restore import restore_audit_export_bytes
 from model.forecast_ledger import ForecastLedger
 from model.independent_forecasts import record_scan_forecasts, settle_due_forecasts
 from model.prematch_benchmark import evaluate_prematch_cohort, prematch_cohorts
+from model.scan_ledger import ScanLedger
 
 
 class PrematchBenchmarkTests(unittest.TestCase):
@@ -89,3 +90,51 @@ class PrematchBenchmarkTests(unittest.TestCase):
         result = self.scan(self.kickoff - timedelta(minutes=1))
         self.assertEqual(result["market_snapshots_recorded"], 0)
         self.assertEqual(ForecastLedger(self.path).market_snapshot_rows(), [])
+
+    def test_bulk_scores_recover_backlog_by_scanner_id_without_per_match_calls(self):
+        fixtures = ScanLedger(self.path)
+        ledger = ForecastLedger(self.path)
+        kickoff = self.kickoff
+        stamp = kickoff - timedelta(hours=1)
+        now = kickoff + timedelta(hours=4)
+        day = kickoff.date().isoformat()
+        prices = {"H": 2.0, "D": 3.4, "A": 4.0}
+        probs = {"H": .75, "D": .15, "A": .10}
+        fixtures.start_run("run", started_at=stamp.isoformat(), timezone_name="UTC",
+                           horizon_days=1, date_from=day, date_to_inclusive=day)
+        for game_id in range(1, 14):
+            key = f"ind:{day}:fixture-{game_id}"
+            ledger.record_prediction(
+                forecast_key=key, fixture_id=key, home_team=f"Scan home {game_id}", away_team="Away",
+                model_version="main-model-test", probabilities=probs, forecast_at=stamp, kickoff_at=kickoff,
+            )
+            fixtures.save_fixture_snapshot("run", {"fixture_id": f"sstats:{game_id}",
+                                                   "forecast_fixture_id": key})
+            ledger.record_market_snapshots([{
+                "forecast_key": key, "bookmaker": "Book", "model_at": stamp, "odds_received_at": stamp,
+                "recorded_at": stamp, "kickoff_at": kickoff, "odds": prices, "probabilities": probs,
+            }])
+
+        with patch("data.scores.find_match_score", return_value=None):
+            settle_due_forecasts(db_path=self.path, now=now - timedelta(minutes=5), max_fixtures=20)
+        games = [{"id": game_id, "status": 8, "homeResult": 2, "awayResult": 1,
+                  "homeTeam": {"name": f"Different provider name {game_id}"}, "awayTeam": {"name": "Away"}}
+                 for game_id in range(1, 13)]
+        games.append({"id": 77, "status": 8, "homeResult": 4, "awayResult": 0,
+                      "homeTeam": {"name": "Scan home 13"}, "awayTeam": {"name": "Away"}})
+        with (
+            patch("data.sstats._sstats_completed_games_for_day", return_value=games) as request,
+            patch("data.scores.find_match_score") as public_lookup,
+            patch("data.sstats.sstats_game_result") as individual_sstats,
+        ):
+            status = settle_due_forecasts(
+                db_path=self.path, now=now, max_fixtures=1, sstats_api_key="key", max_sstats_days=1,
+            )
+        request.assert_called_once()
+        public_lookup.assert_not_called()
+        individual_sstats.assert_not_called()
+        self.assertEqual(status["sstats_bulk_matched"], 12)
+        self.assertEqual(status["forecasts_settled"], 12)
+        self.assertEqual(status["eligible_fixtures_remaining"], 1)
+        cohort = prematch_cohorts(ledger.market_snapshot_rows())["До 2 часов"]
+        self.assertEqual(evaluate_prematch_cohort(cohort)["settled"], 12)

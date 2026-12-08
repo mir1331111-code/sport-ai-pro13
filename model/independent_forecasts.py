@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import os
 import re
 import unicodedata
 from collections import defaultdict
@@ -11,12 +10,11 @@ from datetime import date, datetime, timedelta, timezone
 import sqlite3
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from betting.market_math import proportional_devig
 from config import APP_VERSION, DB_FILE, LLM_PROVIDERS, normalize_llm_provider
 from data.fixture_merge import is_sstats_market_source
-from data.fixture_time import fixture_kickoff_local
+from data.fixture_time import app_timezone, fixture_kickoff_local
 from model.forecast_ledger import ForecastLedger, MarketForecastLedger, OUTCOMES
 from model.error_learner import OnlineErrorLearner
 from model.learning_service import ForecastLearningService
@@ -482,15 +480,6 @@ def _fixture_identity(card: dict) -> tuple[str, str, str, str] | None:
     return f"ind:{date_iso}:{digest}", home, away, date_iso
 
 
-def _timezone(name: str | None = None):
-    tz_name = (name or os.environ.get("APP_TIMEZONE") or "Europe/Warsaw").strip()
-    try:
-        return ZoneInfo(tz_name)
-    except Exception:
-        return timezone.utc
-
-
-
 def _odds_from_card(card: dict) -> dict[str, float] | None:
     source = card.get("market_odds")
     if not isinstance(source, dict):
@@ -930,34 +919,49 @@ def _save_result_lookup_state(
         )
 
 
+def _sstats_fixture_ids(db_path: str | Path) -> dict[str, str]:
+    """Recover unambiguous provider IDs from the existing scan registry."""
+    with sqlite3.connect(str(db_path), timeout=15) as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_run_fixtures'"
+        ).fetchone():
+            return {}
+        rows = conn.execute(
+            """SELECT fixture_id, MIN(provider_fixture_id) FROM scan_run_fixtures
+               WHERE provider_fixture_id LIKE 'sstats:%'
+               GROUP BY fixture_id HAVING COUNT(DISTINCT provider_fixture_id)=1"""
+        ).fetchall()
+    return {fixture_id: game_id[7:] for fixture_id, game_id in rows if game_id[7:].isdigit()}
+
+
 def settle_due_forecasts(
     *, db_path: str | Path = DB_FILE, timezone_name: str | None = None,
     now: datetime | None = None, max_fixtures: int = 20,
     max_age_days: int = 365, token: str | None = None,
     sstats_api_key: str | None = None, force: bool = False,
-) -> dict[str, int]:
+    max_sstats_days: int = 0,
+) -> dict[str, Any]:
     """Settle verified FT scores, including a bounded historical backlog.
 
-    Wait 2h15 after kickoff, check oldest fixtures first, pass the caller's
-    football-data.org token explicitly, and persist retry deadlines. A manual
-    force check bypasses retry deadlines but keeps provider-call limits. The
-    default historical window is 365 days rather than silently abandoning
-    forecasts after 14 days.
+    Wait 2h15 after kickoff. Daily SStats indexes cover all eligible fixtures on
+    the selected days. The per-fixture budget only applies to slower lookups.
+    Manual checks can advance retry deadlines subject to a minimum cooldown.
     """
     ledger = ForecastLedger(db_path)
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     now_utc = now.astimezone(timezone.utc)
-    local_today = now_utc.astimezone(_timezone(timezone_name)).date()
+    local_today = now_utc.astimezone(app_timezone(timezone_name)).date()
     token = str(token or "").strip()
     sstats_api_key = str(sstats_api_key or "").strip()
     max_age_days = max(0, int(max_age_days))
+    max_sstats_days = max(0, int(max_sstats_days)) if sstats_api_key else 0
+    max_fixtures = max(0, int(max_fixtures))
     grace = timedelta(hours=2, minutes=15)
     missing_retry = timedelta(hours=6)
     force_retry_cooldown = timedelta(minutes=10)
     non_ft_retry = timedelta(days=1)
-    confirmed_retry = timedelta(days=365)
     lookup_state = _load_result_lookup_state(db_path)
 
     ledger_rows = ledger.rows()
@@ -1006,10 +1010,12 @@ def settle_due_forecasts(
         except (ValueError, TypeError):
             invalid_fixture_ids += 1
 
-    fixtures = sorted(
-        groups.items(),
-        key=lambda pair: min(str(row.get("kickoff_at") or "") for row in pair[1]),
-    )
+    def lookup_order(pair):
+        fixture_id, rows = pair
+        kickoff = min(datetime.fromisoformat(row["kickoff_at"]) for row in rows)
+        return lookup_state.get(fixture_id, {}).get("checked_at", ""), -kickoff.timestamp()
+
+    fixtures = sorted(groups.items(), key=lookup_order)
     market_ledger = MarketForecastLedger(db_path)
     market_rows = market_ledger.rows()
     pending_market_rows = [
@@ -1053,64 +1059,82 @@ def settle_due_forecasts(
     limit_deferred_fixtures = 0
     source_counts: dict[str, int] = defaultdict(int)
     sstats_lookups = 0
+    slow_lookups = bulk_checked = bulk_matched = 0
+    day_indexes = {}
+    sstats_day_errors = 0
     score_cache: dict[str, dict | None] = {}
     if fixtures or market_groups:
         from data.scores import find_match_score
-        from data.sstats import sstats_match_result
+        from data.sstats import sstats_completed_result_index, sstats_game_result, sstats_match_result
+        from data.team_names import normalize_team
+
+        provider_ids = _sstats_fixture_ids(db_path) if max_sstats_days else {}
+
+        def remember_retry(fixture_id, delay, status):
+            deadline = now_utc + delay
+            _save_result_lookup_state(db_path, fixture_id, now_utc, deadline, status)
+            lookup_state[fixture_id] = {"checked_at": now_utc.isoformat(),
+                                        "retry_after": deadline.isoformat(), "last_status": status}
 
         def _score_for_fixture(fixture_id: str, sample: dict, date_iso: str):
             nonlocal looked_up, errors, retry_deferred_fixtures
             nonlocal not_found_fixtures, non_ft_fixtures, limit_deferred_fixtures
-            nonlocal sstats_lookups
+            nonlocal sstats_lookups, slow_lookups, bulk_checked, bulk_matched, sstats_day_errors
             if fixture_id in score_cache:
                 return score_cache[fixture_id]
             retry_info = lookup_state.get(fixture_id) or {}
-            retry_value = retry_info.get("retry_after")
-            if retry_value:
-                try:
-                    retry_at = datetime.fromisoformat(
-                        retry_value.replace("Z", "+00:00")
-                    )
-                except ValueError:
-                    retry_at = now_utc
-                if retry_at.tzinfo is not None and retry_at > now_utc:
-                    force_cooldown_active = False
-                    if force:
-                        checked_value = retry_info.get("checked_at") or ""
-                        try:
-                            checked_at = datetime.fromisoformat(
-                                checked_value.replace("Z", "+00:00")
-                            )
-                        except ValueError:
-                            checked_at = now_utc
-                        force_cooldown_active = (
-                            checked_at.tzinfo is not None
-                            and checked_at + force_retry_cooldown > now_utc
-                        )
-                    if not force or force_cooldown_active:
-                        retry_deferred_fixtures += 1
-                        score_cache[fixture_id] = None
-                        return None
-            if looked_up >= max(0, int(max_fixtures)):
-                limit_deferred_fixtures += 1
-                score_cache[fixture_id] = None
-                return None
-            looked_up += 1
+            retry_at = _observed_time(retry_info.get("retry_after"))
+            checked_at = _observed_time(retry_info.get("checked_at"))
+            retry_status = retry_info.get("last_status")
+            # Old versions wrote a year-long retry before persisting a confirmed score.
+            deferred = bool(retry_at and retry_at > now_utc and retry_status not in {"FT", "AET"}
+                            and (not force or (checked_at and checked_at + force_retry_cooldown > now_utc)))
             home_team = str(sample["home_team"])
             away_team = str(sample["away_team"])
+            provider_id = provider_ids.get(fixture_id)
             score = None
-            # SStats is the scanner's primary fixture source. Resolve its
-            # completed result against the exact local date and ordered teams
-            # before falling back to broad public score feeds.
-            if sstats_api_key:
-                sstats_lookups += 1
-                try:
-                    score = sstats_match_result(
-                        date_iso, home_team, away_team, sstats_api_key,
-                    )
-                except Exception:
-                    errors += 1
-                    score = None
+            # Old misses can be recovered by the new daily query without a per-game request.
+            if (not deferred or retry_status == "NOT_FOUND") and date_iso not in day_indexes:
+                if len(day_indexes) < max_sstats_days and not sstats_day_errors:
+                    day_indexes[date_iso] = sstats_completed_result_index(date_iso, sstats_api_key)
+                    sstats_day_errors += int(day_indexes[date_iso] is None)
+            index = day_indexes.get(date_iso)
+            if index is not None:
+                bulk_checked += 1
+                if provider_id:
+                    score = index["by_id"].get(provider_id)
+                else:
+                    score = index["by_teams"].get((normalize_team(home_team), normalize_team(away_team)))
+                bulk_matched += int(score is not None)
+            if score is None and deferred:
+                retry_deferred_fixtures += 1
+                if index is not None:
+                    looked_up += 1
+                    not_found_fixtures += 1
+                    if retry_status == "NOT_FOUND":
+                        remember_retry(fixture_id, retry_at - now_utc, "BULK_NOT_FOUND")
+                score_cache[fixture_id] = None
+                return None
+            if score is None:
+                if slow_lookups >= max_fixtures:
+                    if index is None:
+                        limit_deferred_fixtures += 1
+                    else:
+                        looked_up += 1
+                        not_found_fixtures += 1
+                        remember_retry(fixture_id, timedelta(minutes=30), "BULK_NOT_FOUND")
+                    score_cache[fixture_id] = None
+                    return None
+                slow_lookups += 1
+                if sstats_api_key and (not max_sstats_days or (provider_id and not sstats_day_errors)):
+                    sstats_lookups += 1
+                    try:
+                        if provider_id:
+                            score = sstats_game_result(provider_id, sstats_api_key)
+                        else:
+                            score = sstats_match_result(date_iso, home_team, away_team, sstats_api_key)
+                    except Exception:
+                        errors += 1
             if score is None:
                 try:
                     score = find_match_score(
@@ -1120,6 +1144,7 @@ def settle_due_forecasts(
                 except Exception:
                     errors += 1
                     score = None
+            looked_up += 1
             status = str((score or {}).get("status") or "").upper()
             if score:
                 source_name = str(score.get("source") or "unknown").strip().casefold()
@@ -1132,26 +1157,9 @@ def settle_due_forecasts(
                 not_found_fixtures += 1
             elif not settleable_score:
                 non_ft_fixtures += 1
-            try:
-                if settleable_score:
-                    int(score["home"])
-                    int(score["away"])
-                    delay = confirmed_retry
-                elif score:
-                    delay = non_ft_retry
-                else:
-                    delay = missing_retry
-            except (KeyError, TypeError, ValueError):
-                delay = missing_retry
-            next_check = now_utc + delay
-            _save_result_lookup_state(
-                db_path, fixture_id, now_utc, next_check, status or "NOT_FOUND",
-            )
-            lookup_state[fixture_id] = {
-                "checked_at": now_utc.isoformat(),
-                "retry_after": next_check.isoformat(),
-                "last_status": status or "NOT_FOUND",
-            }
+            if not settleable_score:
+                remember_retry(fixture_id, non_ft_retry if score else missing_retry,
+                               status or ("BULK_NOT_FOUND" if index is not None else "NOT_FOUND"))
             score_cache[fixture_id] = score
             return score
 
@@ -1182,7 +1190,7 @@ def settle_due_forecasts(
 
         for fixture_id, rows in sorted(
             market_groups.items(),
-            key=lambda pair: min(str(row.get("kickoff_at") or "") for row in pair[1]),
+            key=lookup_order,
         ):
             sample = rows[0]
             market_checked += 1
@@ -1253,6 +1261,11 @@ def settle_due_forecasts(
         "not_found_fixtures": not_found_fixtures,
         "non_ft_fixtures": non_ft_fixtures,
         "sstats_lookups": sstats_lookups,
+        "sstats_days_checked": len(day_indexes),
+        "sstats_day_errors": sstats_day_errors,
+        "sstats_bulk_checked": bulk_checked,
+        "sstats_bulk_matched": bulk_matched,
+        "individual_lookups": slow_lookups,
         "result_sources": dict(source_counts),
         "market_pending_fixtures": len(market_groups),
         "market_age_limited_fixtures": len(market_age_limited_fixtures),
