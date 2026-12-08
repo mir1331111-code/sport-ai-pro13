@@ -2625,6 +2625,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         )
         top_match_candidates = select_top_matches(
             market_pool, limit=MAX_TOP_MATCHES, min_team_history=MIN_FAVORITE_HISTORY,
+            prioritize_dashboard_top=True,
         )
         best_match_diagnostics = {}
         best_match_pool = rank_best_fixtures(
@@ -4602,9 +4603,15 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         top_diagnostics = top_match_shortlist_diagnostics(
             cards, min_team_history=MIN_FAVORITE_HISTORY,
         )
+        ai_now = datetime.now(scan_timezone)
+        upcoming_ai_cards = [
+            card for card in cards
+            if (kickoff := fixture_kickoff_local(card, timezone_name=getattr(scan_timezone, "key", None)))
+            and kickoff > ai_now
+        ]
         top_match_items = select_top_matches(
-            cards, limit=MAX_TOP_MATCHES, min_team_history=MIN_FAVORITE_HISTORY,
-            allow_low_history=True,
+            upcoming_ai_cards, limit=MAX_TOP_MATCHES, min_team_history=MIN_FAVORITE_HISTORY,
+            allow_low_history=True, prioritize_dashboard_top=True,
         )
         strict_top_count = sum(bool(item.get("history_ready")) for item in top_match_items)
         low_history_top_count = len(top_match_items) - strict_top_count

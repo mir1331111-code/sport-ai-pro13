@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -104,6 +105,40 @@ def make_card(
 
 
 class TopMatchSelectionTests(unittest.TestCase):
+    def test_dashboard_ai_refresh_prioritizes_upcoming_top_matches_without_a_forecast(self):
+        from streamlit.testing.v1 import AppTest
+
+        earlier = make_card(match="Earlier vs Away", home_sample=12, away_sample=12)
+        later = make_card(match="Later vs Away", home_sample=20, away_sample=20)
+        already_analyzed = make_card(match="Analyzed vs Away", home_sample=12, away_sample=12)
+        richer = make_card(match="Other vs Away", p1=.50, px=.28, p2=.22,
+                           home_sample=30, away_sample=30)
+        cards = [later, richer, already_analyzed, earlier]
+        for card in cards:
+            card["model_support_status"] = "team_supported"
+        later["time"] = "21:00"
+        already_analyzed["llm_opinion"] = "Оценка ИИ: П1 58.0% · X 27.0% · П2 15.0%."
+
+        automatic = [
+            item["card"]["match"] for item in select_top_matches(cards, prioritize_dashboard_top=True)
+        ]
+        self.assertLess(automatic.index("Earlier vs Away"), automatic.index("Later vs Away"))
+        self.assertEqual(automatic[-1], "Other vs Away")
+
+        app = AppTest.from_string(
+            "import streamlit as st\nfrom ui.tabs.ai_analysis import _render_dossiers\n"
+            "_render_dossiers(st.session_state.data)"
+        )
+        app.session_state["data"] = {"cards": cards}
+        with patch("ui.tabs.ai_analysis.datetime") as clock, patch(
+            "ui.tabs.ai_analysis.scanner.render_ai_refresh"
+        ) as refresh:
+            clock.now.side_effect = lambda tz: datetime(2026, 11, 20, 12, 0, tzinfo=tz)
+            app.run()
+        self.assertFalse(app.exception)
+        candidates = refresh.call_args.args[1]
+        self.assertEqual([item["card"]["match"] for item in candidates], ["Earlier vs Away", "Later vs Away"])
+
     def test_independent_shortlist_does_not_require_model_favourite_or_odds(self):
         low_probability = make_card(
             match="Low FC vs Mid FC", p1=0.45, px=0.30, p2=0.25,

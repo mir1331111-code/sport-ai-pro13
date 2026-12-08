@@ -13,8 +13,10 @@ import requests
 from typing import Any
 
 from betting.ranking import model_favorite, rank_model_favorites
+from betting.market_ranking import is_strong_model_1x2
 from config import CACHE_TTL, LLM_PROVIDERS, normalize_llm_provider
 from betting.risk import MIN_BET_ODDS
+from data.fixture_time import fixture_kickoff_local
 from llm.analyst import (
     LLMRateLimitError,
     _extract_chat_completion,
@@ -218,6 +220,7 @@ def select_top_matches(
     limit: int = MAX_TOP_MATCHES,
     min_team_history: int = MIN_TOP_TEAM_HISTORY,
     allow_low_history: bool = False,
+    prioritize_dashboard_top: bool = False,
 ) -> list[dict]:
     """Select evidence-rich fixtures, optionally retaining low-history matches for cautious AI review.
 
@@ -225,6 +228,7 @@ def select_top_matches(
     shortlist. The scanner may opt into low-history fallback so an independent AI
     can explain uncertainty instead of silently skipping every fixture. Such
     fallback dossiers are quality-capped to low and never bypass betting gates.
+    Dashboard callers may move strong fixtures to the front, earliest kickoff first.
     """
     try:
         max_items = min(MAX_TOP_MATCHES, max(0, int(limit)))
@@ -266,16 +270,19 @@ def select_top_matches(
             unique[identity] = card
             history_ready_by_identity[identity] = history_ready
 
-    ranked = sorted(
-        unique.values(),
-        key=lambda card: (
+    def ranking_key(card):
+        strong = prioritize_dashboard_top and is_strong_model_1x2(card)
+        kickoff = fixture_kickoff_local(card) if strong else None
+        return (
+            strong,
+            -kickoff.timestamp() if kickoff else float("-inf"),
             history_ready_by_identity.get(_candidate_identity(card), False),
             _candidate_evidence(card),
             str(card.get("date_iso") or ""),
             _candidate_identity(card),
-        ),
-        reverse=True,
-    )
+        )
+
+    ranked = sorted(unique.values(), key=ranking_key, reverse=True)
     result = []
     for card in ranked[:max_items]:
         features = card.get("independent_features") or {}

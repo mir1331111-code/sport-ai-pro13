@@ -4,6 +4,7 @@ from html import escape
 
 import streamlit as st
 
+from betting.market_ranking import is_strong_model_1x2
 from config import MIN_FAVORITE_HISTORY
 from data.fixture_time import app_timezone, fixture_kickoff_local
 from llm.deep_analysis import saved_top_match_opinion, select_top_matches
@@ -16,7 +17,14 @@ def _render_dossiers(data):
     saved = [card for card in data.get("cards") or [] if isinstance(card, dict)]
     today = datetime.now(app_timezone())
     upcoming = [card for card in saved if (start := fixture_kickoff_local(card)) and start > today]
-    candidates = select_top_matches(upcoming, min_team_history=MIN_FAVORITE_HISTORY, allow_low_history=True)
+    remaining_top = [
+        card for card in upcoming
+        if is_strong_model_1x2(card) and structured_ai_probabilities(card) is None
+    ]
+    candidates = select_top_matches(
+        remaining_top or upcoming, min_team_history=MIN_FAVORITE_HISTORY, allow_low_history=True,
+        prioritize_dashboard_top=True,
+    )
     dossiers = [card for card in saved if card.get("deep_analysis") or card.get("llm_opinion")]
     dossiers.sort(key=lambda card: str(card.get("ai_forecast_at") or ""), reverse=True)
     status = data.get("ai_analysis_status") or {}
