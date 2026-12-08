@@ -180,8 +180,8 @@ def render_forecast_sync_status():
         "🔄 Проверить результаты матчей сейчас",
         key="learning_center_force_result_sync",
         help=(
-            "Запускает принудительную сверку до 60 уникальных матчей. "
-            "Учитываются только подтверждённые FT; повторные запросы ограничены."
+            "Сверяет результаты SStats за дни из очереди и делает до 12 отдельных запросов по матчам. "
+            "В журнал попадают подтверждённые результаты основного времени."
         ),
     ):
         st.session_state["_force_forecast_sync_requested"] = True
@@ -226,6 +226,13 @@ def render_forecast_sync_status():
     ) or "подтверждённых источников пока нет"
     st.caption("Диагностика очереди · " + " · ".join(diagnostics))
     st.caption("Источники подтверждённых результатов: " + source_summary)
+    if status.get("sstats_days_checked"):
+        st.caption(
+            f"Пакетная сверка SStats · дней {status['sstats_days_checked']} · "
+            f"найдено счетов {status.get('sstats_bulk_matched', 0)} · "
+            f"дней с ошибкой источника {status.get('sstats_day_errors', 0)} · "
+            f"отдельных проверок {status.get('individual_lookups', 0)}"
+        )
 
     if status.get("error"):
         st.error("Сверка завершилась ошибкой: " + str(status.get("error")))

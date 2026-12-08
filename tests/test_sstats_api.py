@@ -872,11 +872,12 @@ class SStatsTests(unittest.TestCase):
         self.assertEqual(result["source"], "sstats")
         self.assertEqual(result["fixture_id"], "9876")
         self.assertEqual(request_mock.call_args.args[0], "Games/list")
-        self.assertEqual(request_mock.call_args.kwargs["params"]["Date"], "2026-11-02")
+        self.assertEqual(request_mock.call_args.kwargs["params"]["From"], "2026-11-02")
+        self.assertEqual(request_mock.call_args.kwargs["params"]["To"], "2026-11-03")
         self.assertEqual(request_mock.call_args.kwargs["params"]["Ended"], "true")
         self.assertNotIn("private-key", repr(result))
         self.assertEqual(cache_write.call_count, 2)
-        self.assertTrue(cache_write.call_args_list[0].args[0].startswith("sstats_ft_day_v1_"))
+        self.assertTrue(cache_write.call_args_list[0].args[0].startswith("sstats_ft_day_v2_"))
         self.assertTrue(cache_write.call_args_list[1].args[0].startswith("sstats_ft_result_v1_"))
 
     def test_completed_games_daily_payload_is_reused_across_fixture_lookups(self):
@@ -925,7 +926,39 @@ class SStatsTests(unittest.TestCase):
         self.assertEqual((first["home"], first["away"]), (2, 1))
         self.assertEqual((second["home"], second["away"]), (1, 1))
         self.assertEqual(request_mock.call_count, 1)
-        self.assertTrue(any(key.startswith("sstats_ft_day_v1_") for key in cache))
+        self.assertTrue(any(key.startswith("sstats_ft_day_v2_") for key in cache))
+
+    def test_completed_day_paginates_and_uses_the_local_calendar_date(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("Asia/Yekaterinburg")
+        base = {"date": "2026-11-01T22:15:00Z", "status": 8, "homeResult": 2, "awayResult": 1,
+                "homeTeam": {"name": "Home FC"}, "awayTeam": {"name": "Away FC"}}
+        page_one = [dict(base, id=index) for index in range(1, 1001)]
+        page_two = [dict(base, id=1001), dict(base, id=1002, date="2026-11-02T22:00:00Z")]
+        with (
+            patch.object(sstats, "cache_get", return_value=None),
+            patch.object(sstats, "cache_put"),
+            patch.object(sstats, "_sstats_timezone", return_value=(datetime(2026, 11, 3, tzinfo=tz), 5)),
+            patch.object(sstats, "_sstats_request", side_effect=[_Response(200, page_one), _Response(200, page_two)]) as request,
+        ):
+            index = sstats.sstats_completed_result_index("2026-11-02", "key")
+        self.assertEqual(len(index["by_id"]), 1001)
+        self.assertNotIn("1002", index["by_id"])
+        self.assertEqual(index["by_teams"], {})
+        self.assertEqual([call.kwargs["params"]["Offset"] for call in request.call_args_list], [0, 1000])
+
+    def test_direct_game_requires_matching_id_and_regulation_full_time(self):
+        game = {"id": 9876, "status": 8, "homeResult": 0, "awayResult": 2}
+        with patch.object(sstats, "_sstats_request", side_effect=[
+            _Response(200, {"data": {"game": dict(game, id=17)}}),
+            _Response(200, {"data": {"game": dict(game, status=9)}}),
+            _Response(200, {"data": {"game": game}}),
+        ]):
+            self.assertIsNone(sstats.sstats_game_result("9876", "key"))
+            self.assertIsNone(sstats.sstats_game_result("9876", "key"))
+            self.assertEqual(sstats.sstats_game_result("9876", "key")["away"], 2)
 
     def test_sstats_completed_result_rejects_non_ft_and_ambiguous_fixture(self):
         base = {
