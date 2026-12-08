@@ -77,7 +77,7 @@ from betting.market_math import blend_probability, proportional_devig
 from llm.analyst import LLMRateLimitError
 from llm.deep_analysis import (
     MAX_TOP_MATCHES, build_match_dossier, analyze_top_matches,
-    format_top_match_opinion, merge_context_snapshots,
+    analysis_with_market_percentages, format_top_match_opinion, merge_context_snapshots, saved_top_match_opinion,
     select_top_matches, top_match_shortlist_diagnostics, last_top_matches_status,
 )
 from model.independent_forecasts import (
@@ -2474,7 +2474,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     "<div class='pick-ai'><b>Анализ рынка</b>" + html.escape(market_analysis) + "</div>"
                     if market_analysis else ""
                 )
-                independent_note = str(card.get("llm_opinion") or "").strip()
+                independent_note = saved_top_match_opinion(card)
                 independent_html = (
                     "<div class='pick-ai'><b>Независимый анализ ИИ</b>"
                     + html.escape(independent_note) + "</div>"
@@ -3162,6 +3162,8 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             for rank, favorite_item in enumerate(top_match_candidates, start=1):
                 card = favorite_item["card"]
                 analysis = card.get("deep_analysis") or {}
+                if analysis:
+                    analysis = analysis_with_market_percentages(analysis)
                 dossier = build_match_dossier(card)
                 sstats_data = dossier.get("sstats_context") or {}
                 match_title = str(card.get("match_ru") or card.get("match") or "Матч")
