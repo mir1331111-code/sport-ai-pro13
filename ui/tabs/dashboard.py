@@ -1981,7 +1981,7 @@ def _select_board_match(fixtures, value_signals):
         column_config={
             "Начало": st.column_config.TextColumn(width=98),
             "Матч": st.column_config.TextColumn(width=176),
-            **{pick: st.column_config.NumberColumn(format="percent", width=45)
+            **{pick: st.column_config.NumberColumn(format="percent", width=62)
                for pick in OUTCOME_LABELS.values()},
             "Прогноз ИИ": st.column_config.TextColumn(
                 width=108, help="Наиболее вероятный исход 1X2 по сохранённому независимому разбору ИИ.",
