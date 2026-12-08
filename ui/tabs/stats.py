@@ -690,7 +690,6 @@ def _render_market_audit():
 
 def render():
     D = st.session_state.data
-    st.header("📈 Статистика")
     tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
         ["📊 Обзор", "🏆 По лигам", "📅 По дням", "🎯 По рынкам", "🤖 ИИ против модели", "⚽ Результаты"])
     with tab1:

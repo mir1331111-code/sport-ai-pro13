@@ -1,6 +1,9 @@
 """Unified product design system for NEURO BET PRO."""
 from __future__ import annotations
 
+from html import escape
+from pathlib import Path
+
 import streamlit as st
 
 
@@ -116,23 +119,6 @@ div[data-testid="stExpander"] {
 }
 div[data-testid="stExpander"] details summary { padding: 12px 15px !important; }
 
-/* Scanner product header */
-.scanner-hero {
-  position: relative; overflow: hidden; padding: 30px 32px 25px; margin: 0 0 20px;
-  border-radius: 19px; border: 1px solid #2b4944;
-  background: linear-gradient(115deg, #12231f 0%, #101b22 52%, #121b27 100%);
-  box-shadow: 0 16px 42px rgba(0,0,0,.17);
-}
-.scanner-hero:after {
-  content: ""; position: absolute; width: 300px; height: 300px; right: -125px; top: -180px;
-  border-radius: 50%; background: rgba(114,224,189,.11); filter: blur(18px); pointer-events: none;
-}
-.scanner-kicker { position: relative; font-size: .68rem; font-weight: 800; letter-spacing: .16em; color: var(--mint); margin-bottom: 9px; }
-.scanner-title { position: relative; font-size: clamp(1.8rem,3vw,2.55rem); font-weight: 800; letter-spacing: -.055em; color: #f3faf8; line-height: 1.12; }
-.scanner-subtitle { position: relative; color: #a9bbc1; font-size: .94rem; margin-top: 10px; max-width: 760px; line-height: 1.6; }
-.scanner-steps { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; margin-top: 20px; color: #cbd8d9; font-size: .75rem; font-weight: 650; }
-.scanner-steps span { padding: 7px 10px; border-radius: 8px; background: rgba(255,255,255,.035); border: 1px solid #2b3e43; }
-.scanner-steps i { color: #59766f; font-style: normal; }
 .scanner-help-pill { padding: 11px 12px; margin-bottom: 4px; border: 1px solid #31564b; border-radius: 10px; background: #12271f; color: #a9e9d1; font-size: .76rem; font-weight: 700; text-align: center; }
 
 /* Match and pick cards; retain existing component contracts. */
@@ -201,9 +187,6 @@ div[data-testid="stExpander"] details summary { padding: 12px 15px !important; }
   0%,100% { box-shadow: 0 0 0 rgba(114,224,189,0); }
   50% { box-shadow: 0 0 28px rgba(114,224,189,.08); }
 }
-.scanner-hero { animation: nbr-enter .42s cubic-bezier(.2,.7,.2,1) both; }
-.scanner-steps span { transition: transform .18s ease, border-color .18s ease, background .18s ease; }
-.scanner-steps span:hover { transform: translateY(-2px); border-color:#426a5e; background:rgba(114,224,189,.07); }
 .pick-feed { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin:14px 0 24px; }
 .pick-story {
   position:relative; overflow:hidden; min-width:0; padding:20px 21px 18px;
@@ -230,7 +213,6 @@ div[data-testid="stExpander"] details summary { padding: 12px 15px !important; }
 .pick-ai-empty { color:#8a9ca3; font-style:italic; }
 @media (max-width: 760px) {
   .block-container { padding:1rem .85rem 2.2rem !important; }
-  .scanner-hero { padding:22px 19px 19px; }
   .pick-feed { grid-template-columns:1fr; gap:11px; }
   .pick-story { padding:17px; }
   .pick-match { font-size:1.1rem; }
@@ -251,23 +233,16 @@ code, pre { font-family: 'IBM Plex Mono', monospace !important; }
 @media (max-width: 900px) {
   .block-container { padding: 1.2rem 1rem 2.5rem !important; }
   .signal-grid { grid-template-columns: repeat(3,minmax(0,1fr)); }
-  .scanner-hero { padding: 23px 19px 20px; }
-  .scanner-steps i { display: none; }
 }
 @media (max-width: 560px) {
   .signal-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .team-name { font-size: 1rem !important; }
-  .scanner-steps span { font-size: .68rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
 
 /* Product-wide finishing pass: consistent cards, spacing, and mobile layouts. */
-.scanner-section-label {
-  color: var(--muted); font-size: .68rem; font-weight: 800;
-  letter-spacing: .14em; margin: 8px 0 10px;
-}
 [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] { min-width: 0; }
 .stMarkdown p { line-height: 1.6; }
 .stTabs [data-baseweb="tab-panel"] { padding-top: 1.1rem; }
@@ -309,36 +284,7 @@ button[aria-label="View fullscreen"] { color:var(--muted) !important; }
   .kpis { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
 
-/* v14 analytics-terminal navigation and section shell */
-.terminal-section-head {
-  position:relative; display:flex; align-items:flex-end; justify-content:space-between;
-  gap:18px; padding:20px 23px; margin:10px 0 18px;
-  border:1px solid #2b4944; border-radius:16px;
-  background:linear-gradient(110deg,#12251f 0%,#101b22 58%,#131d27 100%);
-  box-shadow:0 10px 30px rgba(0,0,0,.14); overflow:hidden;
-}
-.terminal-section-head:after {
-  content:""; position:absolute; width:210px; height:210px; right:-80px; top:-135px;
-  border-radius:50%; background:rgba(114,224,189,.10); filter:blur(13px);
-}
-.terminal-section-kicker {
-  position:relative; z-index:1; color:#72e0bd; font-size:.66rem;
-  font-weight:850; letter-spacing:.17em; text-transform:uppercase; margin-bottom:6px;
-}
-.terminal-section-title {
-  position:relative; z-index:1; color:#f2f8f6; font-size:1.55rem;
-  letter-spacing:-.045em; line-height:1.15; font-weight:850;
-}
-.terminal-section-subtitle {
-  position:relative; z-index:1; color:#9db0b7; font-size:.84rem;
-  line-height:1.5; margin-top:7px; max-width:760px;
-}
-.terminal-section-status {
-  position:relative; z-index:1; flex-shrink:0; color:#a9e9d1;
-  background:#142a22; border:1px solid #31594b; border-radius:999px;
-  padding:7px 11px; font-size:.66rem; font-weight:850; letter-spacing:.08em;
-}
-div[data-testid="stRadio"] > label { display:none !important; }
+/* Analytics navigation */
 div[data-testid="stRadio"] div[role="radiogroup"] {
   display:flex !important; flex-wrap:wrap !important; gap:7px !important;
   align-items:center !important; padding:7px !important; margin:0 0 17px !important;
@@ -376,13 +322,10 @@ div[data-testid="stMetric"] { min-height:91px; }
 @media (max-width: 900px) {
   div[data-testid="stRadio"] div[role="radiogroup"] { gap:5px !important; }
   div[data-testid="stRadio"] div[role="radiogroup"] > label { padding:8px 10px !important; }
-  .terminal-section-head { padding:17px 18px; }
 }
 @media (max-width: 600px) {
   div[data-testid="stRadio"] div[role="radiogroup"] { overflow-x:auto !important; flex-wrap:nowrap !important; }
   div[data-testid="stRadio"] div[role="radiogroup"] > label { flex:0 0 auto !important; }
-  .terminal-section-title { font-size:1.28rem; }
-  .terminal-section-status { display:none; }
 }
 
 /* NEURO BET PRO · premium football intelligence workspace */
@@ -843,10 +786,6 @@ section[data-testid="stSidebar"] div[data-testid="stExpander"] summary {
 .neo-baseline-note {color:#e1c17e;font-size:.59rem;font-weight:850;margin-top:4px;}
 .neo-dashboard-footer {padding:4px 2px 14px;color:#68857d;font-size:.58rem;line-height:1.5;}
 .neo-dashboard-footer span {color:#5bd7ab;font-weight:900;letter-spacing:.08em;}
-.terminal-section-head {
-  padding:15px 18px !important;margin:0 0 14px !important;border-radius:13px !important;
-}
-.terminal-section-title {font-size:1.28rem !important;}
 @media (max-width: 1500px) {
   .neo-kpi-grid {grid-template-columns:repeat(3,minmax(0,1fr));}
   .neo-bottom-panel {min-height:unset;}
@@ -1076,3 +1015,12 @@ div[data-testid="stButton"] > button {
 def inject() -> None:
     """Inject the app-wide design system once per Streamlit render."""
     st.markdown(CSS, unsafe_allow_html=True)
+    st.html(Path(__file__).with_name("workspace.css"))
+
+
+def workspace_heading(title: str, subtitle: str, *, timestamp: str = "") -> str:
+    timestamp_html = f"<span>{escape(timestamp)}</span>" if timestamp else ""
+    return (
+        f"<header class='mc-heading'><div><h1>{escape(title)}</h1>"
+        f"<p>{escape(subtitle)}</p></div>{timestamp_html}</header>"
+    )

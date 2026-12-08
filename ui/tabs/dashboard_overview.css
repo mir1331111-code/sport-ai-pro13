@@ -1,32 +1,4 @@
-.block-container:has(.mc-heading) { padding-top: 3.8rem !important; }
-
-.mc-heading, .mc-metrics, .mc-grid {
-  --mc-cyan: #3ce1ec;
-  --mc-lime: #b6f268;
-  --mc-muted: #9db8c1;
-  --mc-line: #24515c;
-  --mc-fill: #071921;
-  color: #eef9f8;
-}
-
-.mc-heading {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 1rem;
-  padding: .25rem .1rem .7rem;
-  border-bottom: 1px solid #2f939d;
-}
-
-.mc-heading h1 {
-  margin: 0 !important;
-  padding: 0 !important;
-  font-size: clamp(1.6rem, 2.8vw, 2.35rem) !important;
-  line-height: 1.15;
-}
-
-.mc-heading p { margin: .25rem 0 0; color: var(--mc-cyan); font-size: .84rem; }
-.mc-heading > span { color: #d3e6e9; text-align: right; font: 600 .77rem 'IBM Plex Mono', monospace; }
+.mc-metrics, .mc-grid { color: var(--mc-text); }
 
 .mc-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .55rem; }
 .mc-metrics article {
@@ -35,9 +7,9 @@
   gap: .65rem;
   min-width: 0;
   padding: .65rem .72rem;
-  background: linear-gradient(140deg, #0d232b, #07141b);
+  background: var(--mc-metric-fill);
   border: 1px solid var(--mc-line);
-  border-radius: .55rem;
+  border-radius: var(--mc-radius);
 }
 .mc-metrics article > span {
   display: grid;
@@ -58,7 +30,7 @@
 .st-key-mc_workspace [data-testid="stHorizontalBlock"] { align-items: flex-start; }
 .st-key-mc_workspace [data-testid="stColumn"] { min-width: 0; }
 .st-key-mc_workspace [data-testid="stDataFrame"] {
-  border: 1px solid #24515c;
+  border: 1px solid var(--mc-line);
   border-radius: .6rem;
   overflow: hidden;
 }
@@ -215,8 +187,6 @@
   .st-key-mc_workspace [data-testid="stColumn"] { width: 100%; }
 }
 @media (max-width: 600px) {
-  .mc-heading { align-items: flex-start; }
-  .mc-heading > span { font-size: .62rem; }
   .mc-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mc-grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "hero" "market" "goals" "distribution" "sample" "details" "context" "history"; }
   .mc-team .neo-team-badge { width: 34px; min-width: 34px; height: 34px; }

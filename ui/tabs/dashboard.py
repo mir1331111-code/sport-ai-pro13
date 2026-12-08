@@ -31,6 +31,7 @@ from config import (
     STRONG_FORECAST_MIN_PROB,
 )
 from betting.risk import MIN_BET_ODDS
+from ui import theme
 from ui.cards import _LEAGUE_FLAGS
 from model.forecast_ledger import ForecastLedger
 from model.independent_forecasts import compare_forecast_rows
@@ -2215,10 +2216,10 @@ def render(matrix_n=12):
 
     st.html(Path(__file__).with_name("dashboard_overview.css"))
     st.html(
-        "<header class='mc-heading'><div><h1>Обзор матчей</h1>"
-        f"<p>Предстоящие матчи с прогнозом · {len(fixtures)}</p></div>"
-        f"<span>{now:%d.%m.%Y · %H:%M}</span>"
-        "</header>" + _overview_metrics(ledger_rows)
+        theme.workspace_heading(
+            "Обзор матчей", f"Предстоящие матчи с прогнозом · {len(fixtures)}",
+            timestamp=f"{now:%d.%m.%Y · %H:%M}",
+        ) + _overview_metrics(ledger_rows)
     )
     scan_failure = data.get("scan_failure")
     if isinstance(scan_failure, dict):

@@ -1653,16 +1653,6 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         D["cards"] = cleaned_cards
         st.session_state.data = D
         usage.set_local_data(D)
-    # Modern scanner header and clear workflow: fixtures -> odds -> value -> portfolio.
-    st.markdown(
-        "<div class='scanner-hero'>"
-        "<div class='scanner-kicker'>NEURO BET PRO · MATCH INTELLIGENCE</div>"
-        "<div class='scanner-title'>Футбольный сканер</div>"
-        "<div class='scanner-subtitle'>Матчи, рыночные коэффициенты и value-сигналы — в одном рабочем пространстве.</div>"
-        "<div class='scanner-steps'><span>01 Матчи</span><i>→</i><span>02 Коэффициенты</span><i>→</i><span>03 Проверка value</span><i>→</i><span>04 Виртуальный портфель</span></div>"
-        "</div>",
-        unsafe_allow_html=True,
-    )
     # Keep the saved scan intact so it can still be opened from the archive.
     previous_cards = cleaned_cards
     last_scan_meta = D.get("scan_meta") if isinstance(D.get("scan_meta"), dict) else {}
@@ -1755,18 +1745,17 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             "Сохранённые результаты обновятся только после нажатия «Запустить сканирование»."
         )
 
-    st.markdown("<div class='scanner-section-label'>БЫСТРЫЙ ЗАПУСК</div>",
-                unsafe_allow_html=True)
-    c1, c2 = st.columns([1.25, 1], vertical_alignment="bottom")
-    days = c1.slider(
-        "Горизонт матчей", 1, MAX_SCAN_HORIZON_DAYS, DEFAULT_SCAN_HORIZON_DAYS,
-        key="scanner_horizon_days_v6",
-        help="Календарные дни в часовом поясе приложения, включая сегодня. "
-             "Выбранный период применяется и к загрузке, и к анализу."
-    )
-    scan = c2.button("⚡ Запустить сканирование", type="primary",
-                     width="stretch",
-                     disabled=st.session_state.get("_scan_in_progress", False))
+    with st.container(border=True, key="mc_scan_controls"):
+        c1, c2 = st.columns([1.25, 1], vertical_alignment="bottom", gap="medium")
+        days = c1.slider(
+            "Горизонт матчей", 1, MAX_SCAN_HORIZON_DAYS, DEFAULT_SCAN_HORIZON_DAYS,
+            key="scanner_horizon_days_v6",
+            help="Календарные дни в часовом поясе приложения, включая сегодня. "
+                 "Выбранный период применяется и к загрузке, и к анализу."
+        )
+        scan = c2.button("⚡ Запустить сканирование", type="primary",
+                         width="stretch",
+                         disabled=st.session_state.get("_scan_in_progress", False))
     dashboard_auto_start = bool(
         st.session_state.pop("_scanner_autostart_next", False)
     )
@@ -2170,18 +2159,13 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             and item.get("calibration_ready", True)
             and float(item.get("probability") or 0.0) >= STRONG_FORECAST_MIN_PROB
         )
-        st.markdown(
-            "<div style='display:flex;align-items:end;justify-content:space-between;gap:12px;margin:18px 0 4px'>"
-            "<div><div class='scanner-kicker'>MODEL FAVORITES · 1X2</div>"
-            "<h2 style='margin:0'>Самые вероятные исходы</h2>"
-            "<div style='color:#91a4ad;font-size:.88rem;margin-top:5px'>"
+        st.subheader("Самые вероятные исходы 1X2")
+        st.caption(
             f"Показано {len(favorite_matches)} уникальных матчей: целевой минимум {MIN_RECOMMENDED_MATCHES}, "
             f"максимум {MAX_RECOMMENDED_MATCHES}. Сильных прогнозов ≥{STRONG_FORECAST_MIN_PROB:.0%} "
             f"с историей ≥{favorite_history_floor} и калибровкой лиги: {strong_favorites}. "
             "Сортировка прежде всего по вероятности. Матчи с короткой историей явно помечаются "
-            "и не считаются сильными сигналами. Это прогнозы, не гарантии победы.</div></div>"
-            "</div>",
-            unsafe_allow_html=True,
+            "и не считаются сильными сигналами. Это прогнозы, не гарантии победы."
         )
         if low_history_favorites:
             st.caption(
@@ -2303,16 +2287,11 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 "завершённых матчей у каждой команды). Прогнозы без этой базы не выдаются за фаворитов."
             )
 
-        st.markdown(
-            "<div style='display:flex;align-items:end;justify-content:space-between;gap:12px;margin:18px 0 4px'>"
-            "<div><div class='scanner-kicker'>VALUE SHORTLIST · BOOKMAKER CHECK</div>"
-            "<h2 style='margin:0'>Подтверждённые Value-сигналы</h2>"
-            "<div style='color:#91a4ad;font-size:.88rem;margin-top:5px'>"
+        st.subheader("Подтверждённые Value-сигналы")
+        st.caption(
             "Этот отдельный список намеренно строгий: полная линия одного букмекера, "
             "подтверждённый Edge и EV от 5%, положительный Kelly. Здесь может быть 0–2 матча, "
-            "даже когда в расписании намного больше событий.</div></div>"
-            "</div>",
-            unsafe_allow_html=True,
+            "даже когда в расписании намного больше событий."
         )
         if not qualified:
             st.markdown(
