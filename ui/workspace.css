@@ -147,4 +147,10 @@
   .mc-heading { align-items: flex-start; }
   .mc-heading > span { font-size: .62rem; }
   .st-key-mc_section .stTabs [data-baseweb="tab-list"] { overflow-x: auto; }
+  .st-key-mc_scan_controls [data-testid="stHorizontalBlock"] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: .55rem;
+  }
+  .st-key-mc_scan_controls [data-testid="stColumn"] { width: 100%; }
 }
