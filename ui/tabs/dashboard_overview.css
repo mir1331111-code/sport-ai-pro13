@@ -67,8 +67,12 @@
 .mc-metrics strong { display: block; margin-top: .15rem; font: 700 1.06rem 'IBM Plex Mono', monospace; }
 .mc-positive { color: var(--mint); }
 
-.st-key-mc_workspace [data-testid="stHorizontalBlock"] { align-items: flex-start; }
-.st-key-mc_workspace [data-testid="stColumn"] { min-width: 0; }
+.st-key-mc_workspace [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) {
+  display: grid;
+  grid-template-columns: minmax(640px, 1.52fr) minmax(0, 1fr);
+  align-items: start;
+}
+.st-key-mc_workspace [data-testid="stColumn"] { min-width: 0; width: 100%; }
 .st-key-mc_board_list {
   background: var(--mc-fill);
   border-color: var(--mc-line);
@@ -240,9 +244,10 @@
 @media (max-width: 1160px) {
   .mc-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-@media (max-width: 1050px) {
-  .st-key-mc_workspace [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .st-key-mc_workspace [data-testid="stColumn"] { width: 100%; }
+@media (max-width: 1220px) {
+  .st-key-mc_workspace [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 @media (max-width: 600px) {
   .mc-heading.mc-stadium-banner { flex-direction: column; align-items: flex-start; justify-content: flex-end; gap: .6rem; }
