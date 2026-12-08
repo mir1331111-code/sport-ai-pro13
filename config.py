@@ -4,7 +4,7 @@ import os
 
 APP_VERSION = "14.4.19"
 # Display-only deployment marker; deliberately excluded from model cache fingerprints.
-APP_BUILD_ID = "2026.12.08-dashboard-ai-forecast-column"
+APP_BUILD_ID = "2026.12.08-dashboard-ai-top-matches"
 DATA_VERSION = 18
 
 # The favorites panel targets seven forecasts when the schedule contains them.

@@ -202,6 +202,13 @@ def market_forecast_summary(card: object, family: str) -> dict | None:
     return summary
 
 
+def is_strong_model_1x2(card: dict) -> bool:
+    """Identify the supported 1X2 forecasts shown in the dashboard's Top group."""
+    return card.get("model_support_status") == "team_supported" and bool(
+        (market_forecast_summary(card, "winner") or {}).get("strong_forecast")
+    )
+
+
 def rank_market_forecasts(
     cards: object, family: str, limit: int | None = None,
     *, mode: str = "probability",

@@ -1,5 +1,5 @@
 # Runtime dependencies for App.py and the Streamlit scanner
-# Community Cloud restart for dashboard AI forecasts with source watching disabled.
+# Community Cloud restart to align dashboard and AI top matches with source watching disabled.
 streamlit==1.68.0
 requests>=2.31,<3
 numpy>=1.24,<3

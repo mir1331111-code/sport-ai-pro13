@@ -22,7 +22,7 @@ from betting.gate_report import (
     classify_card, near_misses, render_gate_details_html,
     render_near_misses_html, render_status_legend,
 )
-from betting.market_ranking import market_forecast_summary, rank_market_forecasts
+from betting.market_ranking import is_strong_model_1x2, market_forecast_summary, rank_market_forecasts
 from betting.market_math import PRODUCTION_MODEL_WEIGHT, blend_probability, proportional_devig
 from data.fixture_merge import is_sstats_market_source
 from data.fixture_time import app_timezone, fixture_kickoff_local
@@ -2241,9 +2241,7 @@ def render(matrix_n=12):
     value_signals = _board_value_signals(fixtures, now)
     top = {
         key: fixture for key, fixture in fixtures.items()
-        if not fixture["market_only"]
-        and fixture["card"].get("model_support_status") == "team_supported"
-        and (market_forecast_summary(fixture["card"], "winner") or {}).get("strong_forecast")
+        if not fixture["market_only"] and is_strong_model_1x2(fixture["card"])
     }
     categories = {
         "Все": fixtures,
