@@ -1,10 +1,14 @@
 [theme]
 base = "dark"
-primaryColor = "#72e0bd"
+primaryColor = "#3ce1ec"
 backgroundColor = "#080d12"
 secondaryBackgroundColor = "#101820"
 textColor = "#edf4f5"
 font = "sans serif"
+borderColor = "#24515c"
+dataframeBorderColor = "#24515c"
+dataframeHeaderBackgroundColor = "#0d232b"
+chartCategoricalColors = ["#3ce1ec", "#b6f268", "#83baff", "#f3c879", "#ff8d91", "#b2a1ff"]
 
 [server]
 headless = true

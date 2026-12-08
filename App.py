@@ -862,45 +862,33 @@ def _model_health(D):
 model_health = _model_health(D)
 
 TERMINAL_SECTIONS = {
-    "🏠 Дашборд": (
-        "SPORTS INTELLIGENCE", "OVERVIEW",
-        "Главная панель: прогнозы, журнал результатов и качество модели.", "SYSTEM ONLINE",
-    ),
+    "🏠 Дашборд": ("Обзор матчей", ""),
     "🏟 Сканер матчей": (
-        "MATCH INTELLIGENCE", "LIVE SCANNER",
-        "Поиск матчей, проверка источников и предматчевая аналитика.", "LIVE WORKSPACE",
+        "Сканер матчей", "Расписание, коэффициенты и Value-сигналы",
     ),
     "📊 Прогнозы": (
-        "MODEL OUTPUT", "AI FORECASTS",
-        "Вероятности основной модели и подтверждённые результаты.", "FORECAST DESK",
+        "Прогнозы", "Вероятности модели и фактические результаты",
     ),
     "💎 Value / портфель": (
-        "MARKET EDGE", "VALUE / PORTFOLIO",
-        "Реальные котировки, Edge и управление виртуальным портфелем.", "VALUE CONTROL",
+        "Value и портфель", "Проверенные сигналы и виртуальные позиции",
     ),
     "🧭 Качество данных": (
-        "SOURCE MONITOR", "DATA QUALITY",
-        "Составы, травмы, судьи, линии и свежесть данных.", "DATA AUDIT",
+        "Качество данных", "Покрытие источников, составы и актуальность линий",
     ),
     "🧠 Обучение": (
-        "PERFORMANCE REVIEW", "AI LEARNING CENTER",
-        "Разбор ошибок на подтверждённых результатах.", "LEARNING AUDIT",
+        "Обучение", "Сверка результатов и разбор ошибок модели",
     ),
     "🛡️ Риск": (
-        "EXPOSURE MONITOR", "RISK CONTROL",
-        "Экспозиция, концентрация и дневные лимиты.", "RISK DESK",
+        "Риск", "Открытые позиции, просадка и концентрация по матчам",
     ),
     "🧪 Model Lab": (
-        "VALIDATION WORKBENCH", "MODEL LAB",
-        "Brier, Log Loss, калибровка и независимая проверка.", "RESEARCH ONLY",
+        "Model Lab", "Предматчевая проверка 1X2 и калибровка вероятностей",
     ),
     "⚙️ API Center": (
-        "INTEGRATION HEALTH", "API CENTER",
-        "Статус ключей, дневные квоты и подключения источников.", "API MONITOR",
+        "API Center", "Подключения источников и дневные квоты",
     ),
     "🧰 Инструменты": (
-        "ANALYST TOOLKIT", "TOOLS",
-        "Калькулятор вероятностей, банкролла и исторический бэктест.", "TOOLBOX",
+        "Инструменты", "Калькулятор вероятностей и исторический бэктест",
     ),
 }
 
@@ -1506,38 +1494,28 @@ with st.sidebar:
     # API keys, risk settings, settlement and backup controls remain available here.
 
 # ==================== ACTIVE WORKSPACE ====================
-section_kicker, section_title, section_subtitle, section_status = TERMINAL_SECTIONS[active_section]
-if active_section != "🏠 Дашборд":
-    st.markdown(f"""
-    <div class="terminal-section-head">
-      <div>
-        <div class="terminal-section-kicker">{section_kicker} / NEURO BET PRO v{APP_VERSION}</div>
-        <div class="terminal-section-title">{section_title}</div>
-        <div class="terminal-section-subtitle">{section_subtitle}</div>
-      </div>
-      <div class="terminal-section-status">● {section_status}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
 if active_section == "🏠 Дашборд":
     dashboard.render(matrix_n)
-elif active_section == "🏟 Сканер матчей":
-    scanner.render(min_prob, kelly_frac, matrix_n, min_edge)
-elif active_section == "📊 Прогнозы":
-    stats.render()
-elif active_section == "💎 Value / портфель":
-    portfolio.render()
-elif active_section == "🧭 Качество данных":
-    analytics.render_data_quality()
-elif active_section == "🧠 Обучение":
-    analytics.render_learning_center()
-elif active_section == "🛡️ Риск":
-    analytics.render_portfolio_risk()
-elif active_section == "🧪 Model Lab":
-    analytics.render_model_lab(matrix_n)
-elif active_section == "⚙️ API Center":
-    analytics.render_api_center()
 else:
-    calculator.render(matrix_n)
-    st.divider()
-    backtest.render(matrix_n)
+    with st.container(key="mc_section"):
+        st.html(theme.workspace_heading(*TERMINAL_SECTIONS[active_section]))
+        if active_section == "🏟 Сканер матчей":
+            scanner.render(min_prob, kelly_frac, matrix_n, min_edge)
+        elif active_section == "📊 Прогнозы":
+            stats.render()
+        elif active_section == "💎 Value / портфель":
+            portfolio.render()
+        elif active_section == "🧭 Качество данных":
+            analytics.render_data_quality()
+        elif active_section == "🧠 Обучение":
+            analytics.render_learning_center()
+        elif active_section == "🛡️ Риск":
+            analytics.render_portfolio_risk()
+        elif active_section == "🧪 Model Lab":
+            analytics.render_model_lab(matrix_n)
+        elif active_section == "⚙️ API Center":
+            analytics.render_api_center()
+        else:
+            calculator.render(matrix_n)
+            st.divider()
+            backtest.render(matrix_n)

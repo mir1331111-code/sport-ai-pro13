@@ -421,7 +421,6 @@ def _render_latest_scan_gate_diagnostics(D: dict) -> None:
 
 def render():
     D = st.session_state.data
-    st.header("💼 Портфель")
     signal_count = _render_latest_signals(D)
     _render_latest_scan_gate_diagnostics(D)
     bets = [b for b in (D.get("bets") or []) if isinstance(b, dict)]
