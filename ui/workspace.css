@@ -1,12 +1,9 @@
 :root {
-  --mc-cyan: #3ce1ec;
-  --mc-lime: #b6f268;
-  --mc-muted: #9db8c1;
-  --mc-line: #24515c;
-  --mc-fill: #071921;
-  --mc-text: #eef9f8;
-  --mc-metric-fill: linear-gradient(140deg, #0d232b, #07141b);
-  --mc-radius: .55rem;
+  --mc-muted: var(--muted);
+  --mc-line: var(--line);
+  --mc-fill: var(--panel);
+  --mc-text: var(--text);
+  --mc-radius: .7rem;
 }
 
 .block-container:has(.mc-heading) { padding-top: 3.8rem !important; }
@@ -16,7 +13,7 @@
   justify-content: space-between;
   gap: 1rem;
   padding: .25rem .1rem .7rem;
-  border-bottom: 1px solid #2f939d;
+  border-bottom: 1px solid var(--accent-line);
   color: var(--mc-text);
 }
 .mc-heading h1 {
@@ -25,15 +22,15 @@
   font-size: clamp(1.6rem, 2.8vw, 2.35rem) !important;
   line-height: 1.15;
 }
-.mc-heading p { margin: .25rem 0 0; color: var(--mc-cyan); font-size: .84rem; }
-.mc-heading > span { color: #d3e6e9; text-align: right; font: 600 .77rem 'IBM Plex Mono', monospace; }
+.mc-heading p { margin: .35rem 0 0; color: var(--muted); font-size: .85rem; }
+.mc-heading > span { color: var(--muted); text-align: right; font: 600 .75rem 'IBM Plex Mono', monospace; }
 
 /* Apply the dashboard surfaces to Streamlit's native widgets. */
 .st-key-mc_section [data-testid="stColumn"] { min-width: 0; }
 .st-key-mc_section [data-testid="stMetric"] {
   min-height: 4.7rem;
   padding: .65rem .72rem !important;
-  background: var(--mc-metric-fill) !important;
+  background: var(--mc-fill) !important;
   border: 1px solid var(--mc-line) !important;
   border-radius: var(--mc-radius) !important;
 }
@@ -53,16 +50,18 @@
 .st-key-mc_section [data-testid="stMetricValue"] > div { overflow-wrap: anywhere; white-space: normal; }
 
 .st-key-mc_section h2, .st-key-mc_section h3 {
-  color: var(--mc-cyan) !important;
-  font-size: 1.04rem !important;
-  letter-spacing: 0 !important;
+  color: var(--mc-text) !important;
+  font-size: 1.13rem !important;
+  letter-spacing: -.025em !important;
 }
 .st-key-mc_section div[data-testid="stExpander"],
-.st-key-mc_scan_controls {
-  background: linear-gradient(155deg, #0b2129, var(--mc-fill) 58%) !important;
+.st-key-mc_scan_controls,
+.st-key-mc_ai_dossier {
+  background: var(--mc-fill) !important;
   border-color: var(--mc-line) !important;
   border-radius: var(--mc-radius) !important;
 }
+.mc-ai-opinion { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .st-key-mc_section div[data-testid="stExpander"] details summary { padding: .64rem .8rem !important; }
 .st-key-mc_section [data-testid="stDataFrame"],
 .st-key-mc_section [data-testid="stTable"] {
@@ -81,45 +80,44 @@
 }
 .st-key-mc_section div[data-testid="stRadio"] div[role="radiogroup"] { margin: 0 !important; }
 .st-key-mc_section .stTabs [data-baseweb="tab"],
-.st-key-mc_section div[data-testid="stRadio"] div[role="radiogroup"] > label {
+.st-key-mc_section div[data-testid="stRadio"] div[role="radiogroup"] [data-testid="stRadioOption"] {
   border-radius: .35rem !important;
   padding: .45rem .68rem !important;
 }
 .st-key-mc_section .stTabs [aria-selected="true"],
-.st-key-mc_section div[data-testid="stRadio"] div[role="radiogroup"] > label:has(input:checked) {
-  background: #10313b !important;
-  color: var(--mc-cyan) !important;
-  border-color: #347584 !important;
-  box-shadow: inset 0 0 0 1px #347584 !important;
+.st-key-mc_section div[data-testid="stRadio"] div[role="radiogroup"] [data-testid="stRadioOption"]:has(input:checked) {
+  background: var(--accent-wash) !important;
+  color: var(--accent) !important;
+  border-color: var(--accent-line) !important;
+  box-shadow: inset 0 0 0 1px var(--accent-line) !important;
 }
-.st-key-mc_section div[data-testid="stRadio"] div[role="radiogroup"] > label:has(input:checked) p {
-  color: var(--mc-cyan) !important;
+.st-key-mc_section div[data-testid="stRadio"] div[role="radiogroup"] [data-testid="stRadioOption"]:has(input:checked) p {
+  color: var(--accent) !important;
 }
 .st-key-mc_section .stTabs [data-baseweb="tab-highlight"] { display: none; }
 .st-key-mc_section div[data-testid="stRadio"] label:has(input:focus-visible),
 .st-key-mc_section .stTabs [role="tab"]:focus-visible {
-  outline: 2px solid var(--mc-cyan) !important;
+  outline: 2px solid var(--accent) !important;
   outline-offset: -2px;
 }
 
 .st-key-mc_section :is(.stButton, .stDownloadButton, .stFormSubmitButton) > button {
   border-color: var(--mc-line) !important;
   border-radius: var(--mc-radius) !important;
-  background: #102731 !important;
+  background: var(--panel-raised) !important;
 }
 .st-key-mc_section :is(.stButton, .stDownloadButton, .stFormSubmitButton) > button:enabled:hover {
-  border-color: #347584 !important;
-  background: #163743 !important;
-  transform: none;
+  border-color: var(--accent-line) !important;
+  background: var(--accent-wash) !important;
 }
 .st-key-mc_section :is(.stButton, .stFormSubmitButton) > button[kind="primary"]:enabled {
-  border-color: var(--mc-cyan) !important;
-  background: var(--mc-cyan) !important;
-  color: #051a21 !important;
+  border-color: var(--accent) !important;
+  background: var(--accent) !important;
+  color: var(--accent-ink) !important;
   box-shadow: none !important;
 }
 .st-key-mc_section :is(.stButton, .stFormSubmitButton) > button[kind="primary"]:enabled:hover {
-  background: #8cf6fa !important;
+  background: var(--accent-hover) !important;
 }
 .st-key-mc_section :is(.stButton, .stDownloadButton, .stFormSubmitButton) > button:disabled {
   opacity: .58;
@@ -128,7 +126,7 @@
 .st-key-mc_section .stButton > button[kind="primary"] p,
 .st-key-mc_section .stFormSubmitButton > button[kind="primary"] p { color: inherit; }
 .st-key-mc_section .vcard, .st-key-mc_section .pick-story {
-  background: linear-gradient(155deg, #0b2129, var(--mc-fill) 58%) !important;
+  background: var(--mc-fill) !important;
   border-color: var(--mc-line) !important;
   border-radius: var(--mc-radius) !important;
 }

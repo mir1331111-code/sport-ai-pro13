@@ -58,23 +58,24 @@ def _render_dossiers(data):
             card.get("match_ru") or card.get("match") or "Матч", card.get("league"), card.get("date_iso"),
         ) if value)
 
-    index = st.selectbox("Матч", range(len(dossiers)), format_func=label, key="ai_workspace_dossier")
-    card = dossiers[index]
-    analysis = card.get("deep_analysis") or {}
-    probs = structured_ai_probabilities(card)
-    if probs:
-        for column, outcome, name in zip(st.columns(3), ("H", "D", "A"), ("П1", "X", "П2")):
-            column.metric(name, f"{probs[outcome]:.1%}")
-    provenance = card.get("deep_analysis_model") or card.get("deep_analysis_provider")
-    if provenance:
-        st.caption(str(provenance))
-    opinion = saved_top_match_opinion(card) or "Текст разбора отсутствует."
-    st.html(f'<p style="white-space:pre-wrap;overflow-wrap:anywhere">{escape(opinion)}</p>')
-    for field, title in (("lineup_assessment", "Составы"), ("injury_assessment", "Травмы и дисквалификации"),
-                         ("form_assessment", "Форма и история"), ("referee_assessment", "Судья")):
-        if analysis.get(field):
-            with st.expander(title):
-                st.html(f'<p style="white-space:pre-wrap;overflow-wrap:anywhere">{escape(str(analysis[field]))}</p>')
+    with st.container(border=True, key="mc_ai_dossier"):
+        index = st.selectbox("Матч", range(len(dossiers)), format_func=label, key="ai_workspace_dossier")
+        card = dossiers[index]
+        analysis = card.get("deep_analysis") or {}
+        probs = structured_ai_probabilities(card)
+        if probs:
+            for column, outcome, name in zip(st.columns(3), ("H", "D", "A"), ("П1", "X", "П2")):
+                column.metric(name, f"{probs[outcome]:.1%}")
+        provenance = card.get("deep_analysis_model") or card.get("deep_analysis_provider")
+        if provenance:
+            st.caption(str(provenance))
+        opinion = saved_top_match_opinion(card) or "Текст разбора отсутствует."
+        st.html(f'<p class="mc-ai-opinion">{escape(opinion)}</p>')
+        for field, title in (("lineup_assessment", "Составы"), ("injury_assessment", "Травмы и дисквалификации"),
+                             ("form_assessment", "Форма и история"), ("referee_assessment", "Судья")):
+            if analysis.get(field):
+                with st.expander(title):
+                    st.html(f'<p class="mc-ai-opinion">{escape(str(analysis[field]))}</p>')
 
 
 def render():
