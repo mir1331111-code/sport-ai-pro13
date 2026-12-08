@@ -6,7 +6,7 @@ import streamlit as st
 
 from config import MIN_FAVORITE_HISTORY
 from data.fixture_time import app_timezone, fixture_kickoff_local
-from llm.deep_analysis import select_top_matches
+from llm.deep_analysis import saved_top_match_opinion, select_top_matches
 from model.independent_forecasts import structured_ai_probabilities
 from ui.tabs import scanner, stats
 from ui.tabs.dashboard import _dashboard_latest_ai_status
@@ -60,9 +60,7 @@ def _render_dossiers(data):
     provenance = card.get("deep_analysis_model") or card.get("deep_analysis_provider")
     if provenance:
         st.caption(str(provenance))
-    # The saved opinion contains the independent 1X2 verdict and any available
-    # totals, corners, cards and risk notes. Keep provider text in plain text.
-    opinion = str(card.get("llm_opinion") or analysis.get("match_assessment") or "Текст разбора отсутствует.")
+    opinion = saved_top_match_opinion(card) or "Текст разбора отсутствует."
     st.html(f'<p style="white-space:pre-wrap;overflow-wrap:anywhere">{escape(opinion)}</p>')
     for field, title in (("lineup_assessment", "Составы"), ("injury_assessment", "Травмы и дисквалификации"),
                          ("form_assessment", "Форма и история"), ("referee_assessment", "Судья")):

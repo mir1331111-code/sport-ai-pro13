@@ -533,6 +533,7 @@ _DEEP_ANALYSIS_SYSTEM_PROMPT = """Ты — независимый предмат
 - Голы: ожидаемые голы хозяев/гостей, ТБ 1.5/2.5/3.5/4.5 и обе забьют. Используй goal history и доступную provider xG. Provider xG имеет приоритет; proxy — только отдельно помеченная оценка по агрегированным ударам, не настоящий shot-level xG.
 - Угловые: ожидаемые угловые хозяев/гостей и ТБ 8.5/9.5/10.5/11.5. Используй только переданную историю угловых.
 - Карточки: ожидаемые карточки хозяев/гостей и ТБ 2.5/3.5/4.5/5.5. Используй только переданную историю карточек.
+Для всех вероятностей голов, угловых и карточек используй шкалу 0–100: для 78 процентов верни 78, а не 0.78. Ожидаемые голы, угловые и карточки указывай в единицах событий.
 Если для рынка нет достаточной фактической выборки, верни null для всей группы рынка. Не переноси средние одного рынка на другой. Вероятности Over должны быть монотонными: чем выше линия, тем ниже или равна вероятность.
 Если история команд неполная или отсутствует, всё равно дай осторожную оценку 1X2, но явно укажи, что статистической основы недостаточно и data_quality должно быть low. Не используй репутацию клуба, название лиги или догадки как замену истории; не создавай уверенный прогноз. Выбирай близкое к нейтральному распределение и перечисли недостающие показатели в risks.
 - составы: обязательно различай OFFICIAL XI, PREDICTED XI и NOT PUBLISHED/UNKNOWN. Только официальный стартовый XI можно называть подтверждённым; ожидаемый состав описывай как предварительный и указывай источник и дату. Не делай вид, что предполагаемый XI уже объявлен;
@@ -708,6 +709,36 @@ def _short_text(value: object, max_length: int = 360) -> str:
     return text[:max_length]
 
 
+def _market_percent_multiplier(values: list[float]) -> int:
+    # A group entirely in [0, 1] with fractional entries can be a provider's
+    # decimal probabilities. Keep percent-scale groups and all-zero groups as received.
+    return 100 if values and all(0 <= value <= 1 for value in values) and any(
+        0 < value < 1 for value in values
+    ) else 1
+
+
+def analysis_with_market_percentages(analysis: dict) -> dict:
+    """Convert saved analyses created before market probability units were recorded."""
+    if analysis.get("market_probability_unit") == "percent":
+        return analysis
+    normalized = {**analysis, "market_probability_unit": "percent"}
+    for key in ("goal_markets", "corner_markets", "card_markets"):
+        group = analysis.get(key)
+        if not isinstance(group, dict):
+            continue
+        probabilities = {
+            field: value
+            for field, raw in group.items()
+            if (field.startswith("over_") or field == "btts_yes")
+            and (value := _number(raw)) is not None
+        }
+        multiplier = _market_percent_multiplier(list(probabilities.values()))
+        if multiplier != 1:
+            normalized[key] = {
+                **group, **{field: round(value * multiplier, 1) for field, value in probabilities.items()},
+            }
+    return normalized
+
 
 def _normalize_market_group(
     raw: object,
@@ -729,11 +760,14 @@ def _normalize_market_group(
         if field in percentage_fields:
             if not 0.0 <= value <= 100.0:
                 return None
-            clean[field] = round(value, 1)
+            clean[field] = value
         else:
             if not 0.0 <= value <= expected_max:
                 return None
             clean[field] = round(value, 2)
+    multiplier = _market_percent_multiplier([clean[field] for field in percentage_fields])
+    for field in percentage_fields:
+        clean[field] = round(clean[field] * multiplier, 1)
     ordered = [clean[field] for field in monotonic_fields]
     if any(ordered[i] + 0.1 < ordered[i + 1] for i in range(len(ordered) - 1)):
         return None
@@ -807,6 +841,7 @@ def _normalize_analysis(raw: object, known: dict[str, dict]) -> dict | None:
         "fixture_id": fixture_id,
         "independent_pick": pick,
         "probabilities": normalized,
+        "market_probability_unit": "percent",
         "goal_markets": goal_markets,
         "corner_markets": corner_markets,
         "card_markets": card_markets,
@@ -1565,6 +1600,7 @@ def format_top_match_opinion(
     model_pick_code: str = "",
 ) -> str:
     """Keep 1X2 parsing stable while retaining independent multi-market estimates."""
+    analysis = analysis_with_market_percentages(analysis)
     probabilities = analysis.get("probabilities") or {}
     pick = str(analysis.get("independent_pick") or "X")
     labels = {"П1": "победа хозяев (П1)", "X": "ничья (X)", "П2": "победа гостей (П2)"}
@@ -1627,3 +1663,12 @@ def format_top_match_opinion(
                 f"основная модель — {model_pick_code}."
             )
     return result
+
+
+def saved_top_match_opinion(card: dict) -> str:
+    """Render a saved structured opinion using current market probability units."""
+    analysis = card.get("deep_analysis") or {}
+    probabilities = analysis.get("probabilities") or {}
+    if all(_number(probabilities.get(outcome)) is not None for outcome in ("П1", "X", "П2")):
+        return format_top_match_opinion(analysis, (card.get("ai_crosscheck") or {}).get("main_pick", ""))
+    return str(card.get("llm_opinion") or analysis.get("match_assessment") or "").strip()

@@ -862,6 +862,40 @@ class BatchGroqAnalysisTests(unittest.TestCase):
         parsed = parse_llm_probabilities(formatted)
         self.assertEqual(parsed, {"H": 0.30, "D": 0.45, "A": 0.25})
 
+    def test_fractional_market_probabilities_are_converted_on_receipt_and_for_saved_cards(self):
+        from llm.deep_analysis import _normalize_analysis, saved_top_match_opinion
+
+        dossier = build_match_dossier(make_card())
+        raw = {
+            "fixture_id": dossier["fixture_id"],
+            "independent_pick": "П1",
+            "probabilities": {"П1": 58, "X": 27, "П2": 15},
+            "goal_markets": {
+                "expected_home_goals": 1.5, "expected_away_goals": 1.7,
+                "over_1_5": 0.83, "over_2_5": 0.6, "over_3_5": 0.3,
+                "over_4_5": 0.1, "btts_yes": 0.5,
+            },
+            "corner_markets": {
+                "expected_home_corners": 5, "expected_away_corners": 4,
+                "over_8_5": 60, "over_9_5": 30, "over_10_5": 5, "over_11_5": 0.3,
+            },
+        }
+        normalized = _normalize_analysis(raw, {dossier["fixture_id"]: dossier})
+        self.assertEqual(normalized["goal_markets"]["over_1_5"], 83)
+        self.assertEqual(normalized["goal_markets"]["expected_home_goals"], 1.5)
+        self.assertEqual(normalized["corner_markets"], raw["corner_markets"])
+
+        for analysis in (raw, normalized):
+            with self.subTest(normalized=analysis is normalized):
+                opinion = saved_top_match_opinion({
+                    "deep_analysis": analysis, "ai_crosscheck": {"main_pick": "П2"},
+                    "llm_opinion": "ТБ 1.5 0.8%",
+                })
+                self.assertIn("ТБ 1.5 83.0%", opinion)
+                self.assertIn("ТБ 11.5 0.3%", opinion)
+                self.assertIn("П1 58.0%", opinion)
+                self.assertIn("независимый ИИ — П1, основная модель — П2", opinion)
+
 
 if __name__ == "__main__":
     unittest.main()
