@@ -32,7 +32,7 @@ MIN_TOP_PROBABILITY = 0.65
 MIN_TOP_TEAM_HISTORY = 5
 DEEP_ANALYSIS_CACHE_TTL = 1800
 GROQ_WEB_RESEARCH_CACHE_TTL = 10 * 60
-GROQ_WEB_RESEARCH_MAX_CHARS = 20000
+GROQ_WEB_RESEARCH_MAX_CHARS = 6500
 NO_PROXY = {"http": None, "https": None}
 
 
@@ -903,7 +903,7 @@ def _groq_browser_research(api_key: str, base: str, model: str, dossiers: list[d
             {"role": "user", "content": prompt},
         ],
         "temperature": 1,
-        "max_completion_tokens": 6144,
+        "max_completion_tokens": min(2200, 500 + 240 * len(dossiers)),
         "reasoning_effort": "low",
         "tool_choice": "required",
         "tools": [{"type": "browser_search"}],
@@ -1162,7 +1162,7 @@ def _analyze_top_matches_single(ctx: dict) -> dict[str, dict]:
     digest = hashlib.sha256(
         json.dumps(cache_context, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
-    cache_key = f"independent_multimarket_batch_v4_{digest}"
+    cache_key = f"independent_multimarket_batch_v5_{digest}"
     cache_ttl = (
         GROQ_WEB_RESEARCH_CACHE_TTL
         if use_groq_browser_search else DEEP_ANALYSIS_CACHE_TTL
@@ -1282,7 +1282,7 @@ def _analyze_top_matches_single(ctx: dict) -> dict[str, dict]:
         if not is_gemini:
             body["temperature"] = 0.2
         if is_gpt_oss:
-            body["max_completion_tokens"] = 8192
+            body["max_completion_tokens"] = min(4200, 1100 + 420 * len(dossiers))
             body.update({
                 "reasoning_effort": "low",
                 # Groq GPT-OSS accepts reasoning_format=hidden; do not combine it
@@ -1321,6 +1321,13 @@ def _analyze_top_matches_single(ctx: dict) -> dict[str, dict]:
         usage.llm_increment(1)
         if response.status_code == 429:
             raise LLMRateLimitError(_retry_after_seconds(response))
+        if response.status_code == 413 and is_groq:
+            _set_top_matches_status(
+                state="request_too_large", provider=provider, model=model,
+                candidate_count=len(dossiers), analysis_count=0, http_status=413,
+                message="Groq отклонил пакет по лимиту размера запроса (HTTP 413).",
+            )
+            return {}
         if response.status_code != 200:
             detail = str(getattr(response, "text", "") or "").strip()
             detail = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._-]+", r"\1[скрыт]", detail)
@@ -1350,6 +1357,13 @@ def _analyze_top_matches_single(ctx: dict) -> dict[str, dict]:
             }
         else:
             content, diagnostics = _extract_chat_completion(response_payload)
+        if is_groq and diagnostics.get("finish_reason") == "length":
+            _set_top_matches_status(
+                state="response_truncated", provider=provider, model=model,
+                candidate_count=len(dossiers), analysis_count=0,
+                message="Ответ Groq обрезан по лимиту длины.",
+            )
+            return {}
         if not content:
             _set_top_matches_status(
                 state="empty_response", provider=provider, model=model,
@@ -1444,6 +1458,45 @@ def _analyze_top_matches_single(ctx: dict) -> dict[str, dict]:
         return {}
 
 
+def _analyze_provider_batches(context):
+    """Retry oversized or truncated Groq requests with smaller disjoint groups."""
+    try:
+        result = _analyze_top_matches_single(context)
+    except LLMRateLimitError:
+        result = {}
+    limits = {"request_too_large", "response_truncated"}
+    status = last_top_matches_status()
+    dossiers = (context.get("candidates") or [])[:MAX_TOP_MATCHES] if isinstance(context, dict) else []
+    if result or status.get("state") not in limits or len(dossiers) <= 1:
+        return result
+
+    midpoint = len(dossiers) // 2
+    batches = [dossiers[:midpoint], dossiers[midpoint:]]
+    accepted_status = {}
+    while batches and usage.llm_remaining() > 0:
+        batch = batches.pop(0)
+        try:
+            analyses = _analyze_top_matches_single({**context, "candidates": batch})
+        except LLMRateLimitError:
+            break
+        status = last_top_matches_status()
+        if analyses:
+            result.update(analyses)
+            accepted_status = status
+        elif status.get("state") in limits and len(batch) > 1:
+            midpoint = len(batch) // 2
+            batches[:0] = [batch[:midpoint], batch[midpoint:]]
+        elif status.get("state") in {"rate_limited", "daily_limit"}:
+            break
+    if result:
+        _set_top_matches_status(**{
+            **accepted_status, "state": "completed" if len(result) == len(dossiers) else "partial",
+            "candidate_count": len(dossiers), "analysis_count": len(result),
+            "message": f"Пакет разделён на меньшие группы. Проверено {len(result)} из {len(dossiers)} разборов.",
+        })
+    return result
+
+
 def analyze_top_matches(ctx: dict) -> dict[str, dict]:
     """Run the chosen AI provider and fall back to Groq 20B after a 120B rate limit.
 
@@ -1453,10 +1506,7 @@ def analyze_top_matches(ctx: dict) -> dict[str, dict]:
     the 20B fallback; the status makes that limitation explicit.
     """
     context = dict(ctx) if isinstance(ctx, dict) else ctx
-    try:
-        result = _analyze_top_matches_single(context)
-    except LLMRateLimitError:
-        result = {}
+    result = _analyze_provider_batches(context)
 
     if result:
         return result
@@ -1479,10 +1529,7 @@ def analyze_top_matches(ctx: dict) -> dict[str, dict]:
     fallback_context = dict(context)
     fallback_context["provider"] = "Groq GPT-OSS 20B"
     fallback_context["model"] = LLM_PROVIDERS["Groq GPT-OSS 20B"]["model"]
-    try:
-        fallback_result = _analyze_top_matches_single(fallback_context)
-    except LLMRateLimitError:
-        fallback_result = {}
+    fallback_result = _analyze_provider_batches(fallback_context)
     fallback_status = last_top_matches_status()
     if fallback_result:
         _set_top_matches_status(**{

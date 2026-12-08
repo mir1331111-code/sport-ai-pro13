@@ -21,6 +21,8 @@ def _render_dossiers(data):
     dossiers.sort(key=lambda card: str(card.get("ai_forecast_at") or ""), reverse=True)
     status = data.get("ai_analysis_status") or {}
     last_message = status.get("message") or _dashboard_latest_ai_status(data.get("report") or [])
+    if "HTTP 413" in str(last_message):
+        last_message = "Последний пакет превысил лимит Groq. При повторном запросе он будет разделён при необходимости."
     if last_message:
         st.caption(str(last_message))
     if candidates:
