@@ -172,7 +172,7 @@ except ImportError as exc:
     _SETTLEMENT_READY_FALLBACK = True
 from model.independent_forecasts import settle_due_forecasts  # noqa: E402
 from ui import theme  # noqa: E402
-from ui.tabs import scanner, portfolio, stats, calculator, backtest, analytics, dashboard  # noqa: E402
+from ui.tabs import scanner, portfolio, stats, calculator, backtest, analytics, dashboard, ai_analysis  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="[APP] %(message)s")
 log = logging.getLogger("neurobet")
@@ -882,6 +882,9 @@ TERMINAL_SECTIONS = {
     "📊 Прогнозы": (
         "Прогнозы", "Вероятности модели и фактические результаты",
     ),
+    "🤖 ИИ-анализ": (
+        "ИИ-анализ", "Независимые разборы топ-матчей и результаты прогнозов ИИ",
+    ),
     "💎 Value / портфель": (
         "Value и портфель", "Проверенные сигналы и виртуальные позиции",
     ),
@@ -1516,6 +1519,8 @@ else:
             scanner.render(min_prob, kelly_frac, matrix_n, min_edge)
         elif active_section == "📊 Прогнозы":
             stats.render()
+        elif active_section == "🤖 ИИ-анализ":
+            ai_analysis.render()
         elif active_section == "💎 Value / портфель":
             portfolio.render()
         elif active_section == "🧭 Качество данных":

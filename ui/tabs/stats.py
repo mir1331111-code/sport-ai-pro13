@@ -506,7 +506,7 @@ def _render_by_market(D):
     st.dataframe(rows, width="stretch", hide_index=True)
 
 
-def _render_independent_ai():
+def render_independent_ai():
     st.subheader("🤖 Независимый прогноз ИИ против основной модели")
     st.caption(
         "Сравниваются вероятности П1/X/П2 на одних и тех же матчах. "
@@ -542,6 +542,18 @@ def _render_independent_ai():
     c2.metric("Прогнозы ИИ", report["ai_forecasts"])
     c3.metric("Сверено основной модели", report["main_settled"])
     c4.metric("Сверено ИИ", report["ai_settled"])
+
+    versions = report.get("ai_metrics_by_version") or []
+    if versions:
+        st.markdown("**Результаты ИИ по версиям**")
+        st.dataframe([{
+            "Версия ИИ": row["model_version"].removeprefix("independent-llm-"),
+            "Записано": row["recorded"], "Подтверждённый FT": row["n"],
+            "Точность 1X2": f"{row['accuracy']:.1%}" if row["n"] else "—",
+            "Brier": round(row["brier"], 4) if row["n"] else "—",
+            "Log Loss": round(row["log_loss"], 4) if row["n"] else "—",
+        } for row in versions], width="stretch", hide_index=True)
+        st.caption("Для каждой версии учитывается первый проверенный предматчевый прогноз по матчу.")
 
     if report.get("settled_unverified_timing"):
         st.caption(
@@ -691,7 +703,7 @@ def render():
         _render_by_market(D)
         _render_market_audit()
     with tab5:
-        _render_independent_ai()
+        render_independent_ai()
     with tab6:
         _render_results_archive()
 

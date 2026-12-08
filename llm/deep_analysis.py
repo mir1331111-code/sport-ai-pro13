@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 import hashlib
 import json
 import math
@@ -819,17 +821,16 @@ def _normalize_analysis(raw: object, known: dict[str, dict]) -> dict | None:
     }
 
 
-_LAST_TOP_MATCHES_STATUS: dict[str, Any] = {}
+_LAST_TOP_MATCHES_STATUS = ContextVar("top_matches_status", default=None)
 
 
 def last_top_matches_status() -> dict[str, Any]:
     """Return the latest provider request status without exposing credentials."""
-    return dict(_LAST_TOP_MATCHES_STATUS)
+    return dict(_LAST_TOP_MATCHES_STATUS.get() or {})
 
 
 def _set_top_matches_status(**values) -> None:
-    _LAST_TOP_MATCHES_STATUS.clear()
-    _LAST_TOP_MATCHES_STATUS.update(values)
+    _LAST_TOP_MATCHES_STATUS.set(values)
 
 
 def resolve_provider_model(provider: str, requested_model: str | None = None) -> str:

@@ -22,10 +22,11 @@ from config import (
     APP_VERSION, APP_BUILD_ID, DEFAULT_SCAN_HORIZON_DAYS, MAX_SCAN_HORIZON_DAYS,
     DIV_NAMES, DIV_TO_ODDS, DIV_TO_TSDB, DB_FILE,
     STRONG_FORECAST_MIN_PROB, MIN_RECOMMENDED_MATCHES,
-    MAX_RECOMMENDED_MATCHES, MIN_FAVORITE_HISTORY, llm_provider_key_config,
+    MAX_RECOMMENDED_MATCHES, MIN_FAVORITE_HISTORY, llm_provider_key_config, normalize_llm_provider,
 )
 from storage import usage
 from storage import user_datasets
+from storage.secret_store import load_local_secrets
 from storage.scan_state import (
     load_scan_schedule_snapshot, publish_scan_results, save_scan_schedule, schedule_preview_rows,
 )
@@ -80,7 +81,7 @@ from llm.deep_analysis import (
     select_top_matches, top_match_shortlist_diagnostics, last_top_matches_status,
 )
 from model.independent_forecasts import (
-    historical_features, historical_xg_features,
+    historical_features, historical_xg_features, record_independent_ai_forecasts,
     record_scan_forecasts, parse_llm_probabilities, build_ai_crosscheck,
     _fixture_identity as forecast_fixture_identity,
 )
@@ -370,11 +371,11 @@ def _runtime_secret(session_key: str, *names: str) -> str:
 
 def _provider_api_key(provider: str) -> str:
     """Resolve only the credential assigned to the selected provider."""
-    key_config = llm_provider_key_config(provider)
+    key_config = llm_provider_key_config(normalize_llm_provider(provider))
     return _runtime_secret(
         key_config["session"], key_config["env"], key_config["storage"],
         *tuple(key_config.get("aliases") or ()),
-    )
+    ) or load_local_secrets().get(key_config["storage"], "")
 
 
 def _provider_display_name(provider: str) -> str:
@@ -1603,6 +1604,130 @@ def _show_schedule_preview(placeholder, snapshot, *, results_run_id=None):
                 hide_index=True,
                 width="stretch",
             )
+
+
+def _attach_top_analysis(card, analysis, fixture_id, ai_status, received_at):
+    model_pick = max(
+        ((pick, float(card.get(field) or 0))
+         for pick, field in (("П1", "p1"), ("X", "px"), ("П2", "p2"))),
+        key=lambda item: item[1],
+    )[0]
+    card.update(
+        ai_forecast_at=received_at.isoformat(), deep_analysis=analysis,
+        deep_analysis_provider=ai_status.get("provider"), deep_analysis_model=ai_status.get("model"),
+        deep_analysis_fixture_id=fixture_id, deep_analysis_fallback_from=ai_status.get("fallback_from"),
+        llm_opinion=format_top_match_opinion(analysis, model_pick_code=model_pick),
+        ai_crosscheck=build_ai_crosscheck(card, analysis),
+    )
+    if ai_status.get("used_fallback"):
+        card["deep_analysis_browser_search"] = False
+
+
+def render_ai_refresh(data, candidates, *, button_key):
+    """Refresh selected AI dossiers and append their real pre-match probabilities."""
+    now = datetime.now(app_timezone())
+    selected = []
+    for item in candidates:
+        card = item["card"]
+        kickoff = fixture_kickoff_local(card)
+        if kickoff and kickoff > now:
+            selected.append(dict(card))
+    if not st.button(
+        "Обновить ИИ-анализ топ-матчей", key=button_key, disabled=not selected,
+        help="Обновляет доступный контекст SStats и отправляет выбранной модели один пакет матчей.",
+    ):
+        return
+
+    meta = data.get("meta") or {}
+    provider = normalize_llm_provider(meta.get("llm_provider"))
+    model = str(meta.get("llm_model") or "")
+    api_key = _provider_api_key(provider)
+    sstats_key = _runtime_secret("sstats_api_key_input", "SSTATS_API_KEY", "sstats_api_key")
+    context_rows = [{
+        "Date": f"{card.get('date_iso', '')} {card.get('time', '')}".strip(),
+        "date_iso": card.get("date_iso"), "kickoff_utc": card.get("kickoff_utc"),
+        "HomeTeam": card.get("home_team"), "AwayTeam": card.get("away_team"),
+        "sstats_game_id": card["sstats_game_id"],
+    } for card in selected if card.get("sstats_game_id")]
+    contexts = {}
+    with st.spinner("Проверяю доступные сведения и запрашиваю независимый разбор…"):
+        if api_key and sstats_key and context_rows:
+            try:
+                contexts, _ = sstats_context_enrich(
+                    context_rows, sstats_key, date_from=now.date().isoformat(),
+                    date_to=max((row.get("date_iso") or now.date().isoformat()) for row in context_rows),
+                    now=now, max_injury_checks=MAX_TOP_MATCHES, max_lineup_checks=MAX_TOP_MATCHES,
+                    timezone_offset=round(now.utcoffset().total_seconds() / 3600),
+                )
+            except Exception:
+                contexts = {}
+
+        dossiers = {}
+        for rank, card in enumerate(selected, start=1):
+            kickoff = fixture_kickoff_local(card)
+            if kickoff <= datetime.now(now.tzinfo):
+                continue
+            fixture_key = fixture_row_key(card.get("home_team"), card.get("away_team"), card.get("date_iso"))
+            card["deep_analysis_context"] = merge_context_snapshots(
+                card.get("deep_analysis_context") or card.get("api_context") or {},
+                contexts.get(fixture_key) or {},
+            )
+            dossier = build_match_dossier(card)
+            dossier["shortlist_rank"] = rank
+            dossiers[dossier["fixture_id"]] = (dossier, card)
+        try:
+            analyses = analyze_top_matches({"api_key": api_key, "provider": provider, "model": model,
+                                            "candidates": [dossier for dossier, _ in dossiers.values()]})
+            status = last_top_matches_status()
+        except Exception as exc:
+            analyses = {}
+            status = {"state": "request_error", "message": f"Ошибка запроса: {type(exc).__name__}."}
+
+    status["provider"] = status.get("provider") or provider
+    status["model"] = status.get("model") or model
+    recorded_at = datetime.now(timezone.utc)
+    accepted = {}
+    for fixture_id, analysis in analyses.items():
+        if fixture_id not in dossiers:
+            continue
+        _, card = dossiers[fixture_id]
+        if fixture_kickoff_local(card) <= recorded_at:
+            continue
+        _attach_top_analysis(card, analysis, fixture_id, status, recorded_at)
+        identity = forecast_fixture_identity(card)
+        if identity:
+            accepted[identity[0]] = card
+
+    try:
+        saved = record_independent_ai_forecasts(accepted.values(), db_path=DB_FILE) if accepted else 0
+    except Exception as exc:
+        st.error(f"ИИ вернул разбор, но журнал пока недоступен ({type(exc).__name__}).")
+        return
+
+    latest = usage.get_local_data() or data
+    if (latest.get("scan_meta") or {}).get("scan_run_id") != (data.get("scan_meta") or {}).get("scan_run_id"):
+        st.session_state.data = latest
+        st.warning("Во время запроса завершился новый скан. Предматчевые прогнозы уже записаны в статистику.")
+        return
+    updated = dict(latest)
+    updated_cards = []
+    for card in latest.get("cards") or []:
+        identity = forecast_fixture_identity(card) if isinstance(card, dict) else None
+        updated_cards.append(accepted.get(identity[0], card) if identity else card)
+    updated["cards"] = updated_cards
+    # Store only display metadata. Provider errors can contain credential-bearing URLs.
+    message = str(status.get("message") or "Разборы не получены.")
+    if api_key:
+        message = message.replace(api_key, "[скрыто]")
+    updated["ai_analysis_status"] = {
+        "provider": status["provider"], "model": status["model"], "state": status.get("state"),
+        "message": message[:300], "accepted": len(accepted), "recorded": saved,
+    }
+    if not usage.set_local_data(updated):
+        st.error("Не удалось сохранить разборы вместе с карточками скана.")
+        return
+    st.session_state.data = usage.latest_portfolio(updated)
+    st.rerun()
 
 
 def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
@@ -3032,188 +3157,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     "В этом сканировании нет матчей с достаточной домашней/выездной историей для независимого анализа."
                 )
 
-            refresh_top_dossiers = st.button(
-                f"🔄 Обновить SStats-досье и повторить анализ {_provider_display_name(D.get('meta', {}).get('llm_provider', 'Groq (бесплатно, быстро)'))}",
-                key="top_matches_refresh_sstats_groq",
-                disabled=not bool(top_match_candidates),
-                help=(
-                    "Повторно проверяет доступные составы, травмы и судью выбранных "
-                    "матчей, затем отправляет выбранной AI-модели один пакетный запрос."
-                ),
-            )
-            if refresh_top_dossiers:
-                refresh_sstats_key = _runtime_secret(
-                    "sstats_api_key_input", "SSTATS_API_KEY", "sstats_api_key"
-                )
-                refresh_provider = D.get("meta", {}).get(
-                    "llm_provider", "Groq (бесплатно, быстро)"
-                )
-                refresh_provider_name = _provider_display_name(refresh_provider)
-                refresh_llm_key = _provider_api_key(refresh_provider)
-                if not refresh_llm_key:
-                    st.error(
-                        f"Для анализа {refresh_provider_name} не задан ключ "
-                        f"{llm_provider_key_config(refresh_provider)['env']}."
-                    )
-                elif usage.llm_remaining() <= 0:
-                    st.error("Дневной лимит LLM исчерпан.")
-                else:
-                    with st.spinner(
-                        f"Обновляю SStats-контекст и отправляю {refresh_provider_name} до "
-                        f"{len(top_match_candidates)} матчей; для GPT-OSS 120B также запускаю "
-                        "Browser Search по точным командам и датам…"
-                    ):
-                        refresh_now = datetime.now(app_timezone())
-                        refresh_rows = []
-                        for item in top_match_candidates:
-                            refresh_card = item["card"]
-                            if refresh_card.get("sstats_game_id") in (None, ""):
-                                continue
-                            home_name = str(refresh_card.get("home_team") or "")
-                            away_name = str(refresh_card.get("away_team") or "")
-                            date_key = str(refresh_card.get("date_iso") or "")[:10]
-                            refresh_key = fixture_row_key(
-                                home_name, away_name, date_key
-                            )
-                            refresh_rows.append({
-                                "Date": (
-                                    f"{date_key} {refresh_card.get('time') or ''}"
-                                ).strip(),
-                                "date_iso": date_key,
-                                "kickoff_utc": refresh_card.get("kickoff_utc") or "",
-                                "HomeTeam": home_name,
-                                "AwayTeam": away_name,
-                                "sstats_game_id": refresh_card.get("sstats_game_id"),
-                            })
-
-                        refreshed_contexts = {}
-                        refresh_logs = []
-                        if refresh_sstats_key and refresh_rows:
-                            offset = refresh_now.utcoffset()
-                            offset_hours = (
-                                int(round(offset.total_seconds() / 3600))
-                                if offset else 0
-                            )
-                            try:
-                                refreshed_contexts, refresh_logs = sstats_context_enrich(
-                                    refresh_rows,
-                                    refresh_sstats_key,
-                                    date_from=refresh_now.date().isoformat(),
-                                    date_to=(
-                                        refresh_now.date() + timedelta(days=days - 1)
-                                    ).isoformat(),
-                                    now=refresh_now,
-                                    max_injury_checks=MAX_TOP_MATCHES,
-                                    max_lineup_checks=MAX_TOP_MATCHES,
-                                    timezone_offset=offset_hours,
-                                )
-                            except Exception as exc:
-                                refresh_logs.append(
-                                    f"SStats refresh error: {type(exc).__name__}"
-                                )
-                        elif not refresh_sstats_key:
-                            refresh_logs.append(
-                                "SStats key не задан; анализ продолжен на уже имеющихся исторических данных."
-                            )
-                        elif not refresh_rows:
-                            refresh_logs.append(
-                                "SStats game IDs отсутствуют; обновить досье невозможно."
-                            )
-
-                        refresh_dossiers = []
-                        refresh_cards_by_id = {}
-                        for rank, item in enumerate(top_match_candidates, start=1):
-                            refresh_card = item["card"]
-                            home_name = str(refresh_card.get("home_team") or "")
-                            away_name = str(refresh_card.get("away_team") or "")
-                            date_key = str(refresh_card.get("date_iso") or "")[:10]
-                            refresh_key = fixture_row_key(
-                                home_name, away_name, date_key
-                            )
-                            refresh_card["deep_analysis_context"] = merge_context_snapshots(
-                                refresh_card.get("deep_analysis_context")
-                                or refresh_card.get("api_context") or {},
-                                refreshed_contexts.get(refresh_key)
-                                if isinstance(refreshed_contexts.get(refresh_key), dict)
-                                else {},
-                            )
-                            dossier = build_match_dossier(refresh_card)
-                            dossier["shortlist_rank"] = rank
-                            refresh_dossiers.append(dossier)
-                            refresh_cards_by_id[dossier["fixture_id"]] = refresh_card
-
-                        try:
-                            refreshed_analyses = analyze_top_matches({
-                                "api_key": refresh_llm_key,
-                                "provider": refresh_provider,
-                                "model": D.get("meta", {}).get("llm_model", ""),
-                                "candidates": refresh_dossiers,
-                            })
-                        except LLMRateLimitError as exc:
-                            refreshed_analyses = {}
-                            refresh_logs.append(
-                                f"{refresh_provider_name} rate limit: "
-                                + (
-                                    f"retry after {exc.retry_after_seconds:.0f}s"
-                                    if exc.retry_after_seconds is not None
-                                    else "лимит провайдера"
-                                )
-                            )
-                        except Exception as exc:
-                            refreshed_analyses = {}
-                            refresh_logs.append(
-                                f"{refresh_provider_name} deep analysis error: {type(exc).__name__}"
-                            )
-                        ai_received_at = datetime.now(timezone.utc)
-                        ai_status = last_top_matches_status()
-                        if ai_status.get("browser_search_status") not in (None, "", "not_enabled"):
-                            refresh_logs.append(
-                                "Groq Browser Search: "
-                                + str(ai_status.get("browser_search_status"))
-                                + " · "
-                                + str(ai_status.get("message") or "")
-                            )
-                        for fixture_id, analysis in refreshed_analyses.items():
-                            refresh_card = refresh_cards_by_id.get(fixture_id)
-                            kickoff = fixture_kickoff_local(refresh_card)
-                            if not refresh_card or kickoff is None or kickoff <= ai_received_at:
-                                continue
-                            refresh_card["ai_forecast_at"] = ai_received_at.isoformat()
-                            model_pick = max(
-                                (("П1", float(refresh_card.get("p1") or 0.0)),
-                                 ("X", float(refresh_card.get("px") or 0.0)),
-                                 ("П2", float(refresh_card.get("p2") or 0.0))),
-                                key=lambda pair: pair[1],
-                            )[0]
-                            refresh_card["deep_analysis"] = analysis
-                            refresh_card["deep_analysis_provider"] = refresh_provider
-                            refresh_card["deep_analysis_model"] = str(D.get("meta", {}).get("llm_model") or "")
-                            refresh_card["llm_opinion"] = format_top_match_opinion(
-                                analysis, model_pick_code=model_pick
-                            )
-                            refresh_card["deep_analysis_fixture_id"] = fixture_id
-                            refresh_card["ai_crosscheck"] = build_ai_crosscheck(
-                                refresh_card, analysis
-                            )
-
-                        updated_data = dict(D)
-                        updated_data["cards"] = all_cards
-                        updated_report = list(D.get("report") or [])
-                        updated_report.extend(
-                            "🏆 TOP refresh: " + str(line) for line in refresh_logs
-                        )
-                        updated_report.append(
-                            f"🏆 TOP refresh: {refresh_provider_name} получил {len(refreshed_analyses)}/"
-                            f"{len(refresh_dossiers)} досье."
-                        )
-                        updated_data["report"] = updated_report[-150:]
-                        st.session_state.data = updated_data
-                        usage.set_local_data(updated_data)
-                        st.success(
-                            f"Досье обновлены; {refresh_provider_name} вернул {len(refreshed_analyses)} "
-                            f"из {len(refresh_dossiers)} разборов."
-                        )
-                        st.rerun()
+            render_ai_refresh(D, top_match_candidates, button_key="top_matches_refresh_sstats_groq")
 
             for rank, favorite_item in enumerate(top_match_candidates, start=1):
                 card = favorite_item["card"]
@@ -4886,24 +4830,11 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     if kickoff is None or kickoff <= ai_received_at:
                         logs.append(f"⏱ AI-разбор вне предматчевого окна: {card.get('match', '')}.")
                         continue
-                    card["ai_forecast_at"] = ai_received_at.isoformat()
-                    model_pick_code = max(
-                        (("П1", float(card.get("p1") or 0.0)),
-                         ("X", float(card.get("px") or 0.0)),
-                         ("П2", float(card.get("p2") or 0.0))),
-                        key=lambda pair: pair[1],
-                    )[0]
-                    card["deep_analysis"] = analysis
-                    card["deep_analysis_provider"] = actual_llm_provider
-                    card["deep_analysis_model"] = actual_llm_model
-                    if ai_status.get("used_fallback"):
-                        card["deep_analysis_fallback_from"] = str(ai_status.get("fallback_from") or llm_prov)
-                        card["deep_analysis_browser_search"] = False
-                    card["llm_opinion"] = format_top_match_opinion(
-                        analysis, model_pick_code=model_pick_code
+                    _attach_top_analysis(
+                        card, analysis, fixture_id,
+                        {**ai_status, "provider": actual_llm_provider, "model": actual_llm_model},
+                        ai_received_at,
                     )
-                    card["deep_analysis_fixture_id"] = fixture_id
-                    card["ai_crosscheck"] = build_ai_crosscheck(card, analysis)
                     if card["ai_crosscheck"].get("status") == "disagreement":
                         logs.append(
                             f"⚠️ AI CROSS-CHECK: {card.get('match_ru') or card.get('match')}: "
@@ -5134,6 +5065,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         )
         D2 = dict(D)
         D2.pop("scan_failure", None)
+        D2.pop("ai_analysis_status", None)
         D2["cards"] = cards
         D2["report"] = logs
         D2["scan_meta"] = {
