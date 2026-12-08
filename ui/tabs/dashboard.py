@@ -34,7 +34,7 @@ from betting.risk import MIN_BET_ODDS
 from ui import theme
 from ui.cards import _LEAGUE_FLAGS
 from model.forecast_ledger import ForecastLedger
-from model.independent_forecasts import compare_forecast_rows
+from model.independent_forecasts import compare_forecast_rows, structured_ai_probabilities
 from model.historical_match_stats import poisson_over_probability
 
 
@@ -1940,10 +1940,17 @@ def _board_rows(fixtures, value_signals):
         card = fixture["card"]
         league = str(card.get("league") or card.get("div") or "—")
         flag = _LEAGUE_FLAGS.get(card.get("div"), "")
+        ai_probabilities = structured_ai_probabilities(card)
+        ai_forecast = "—"
+        if ai_probabilities:
+            pick = max(OUTCOMES, key=ai_probabilities.get)
+            probability = f"{ai_probabilities[pick]:.1%}".replace(".", ",")
+            ai_forecast = f"{OUTCOME_LABELS[pick]} · {probability}"
         rows.append({
             "Начало": fixture["kickoff"].strftime("%d.%m %H:%M"),
             "Матч": match_name(card),
             **fixture["forecast"],
+            "Прогноз ИИ": ai_forecast,
             "Value": value_signals.get(key, {}).get("ev"),
             "Лига": f"{flag} {league}".strip(),
         })
@@ -1967,12 +1974,15 @@ def _select_board_match(fixtures, value_signals):
         on_select="rerun",
         selection_mode="single-row-required",
         selection_default={"selection": {"rows": [default_row]}},
-        alt="Предстоящие матчи и их вероятности 1X2. Выбор строки открывает карточку матча.",
+        alt="Предстоящие матчи, вероятности 1X2 и независимые прогнозы ИИ. Выбор строки открывает карточку матча.",
         column_config={
             "Начало": st.column_config.TextColumn(width=78),
             "Матч": st.column_config.TextColumn(width=145),
             **{pick: st.column_config.NumberColumn(format="percent", width=45)
                for pick in OUTCOME_LABELS.values()},
+            "Прогноз ИИ": st.column_config.TextColumn(
+                width=108, help="Наиболее вероятный исход 1X2 по сохранённому независимому разбору ИИ.",
+            ),
             "Value": st.column_config.NumberColumn(
                 format="percent", width=53, help="Ожидаемая доходность только для подтверждённых исходов 1X2.",
             ),

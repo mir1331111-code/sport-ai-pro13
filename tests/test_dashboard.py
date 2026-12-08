@@ -166,6 +166,9 @@ class DashboardHelperTests(unittest.TestCase):
         strong = card("Strong FC", .70)
         near = card("Near FC", .61)
         background = card("Background FC", .50)
+        strong["deep_analysis"] = {"probabilities": {"П1": 19.5, "X": 18, "П2": 62.5}}
+        near["llm_opinion"] = "Оценка ИИ: П1 28.0% · X 49.0% · П2 23.0%."
+        background["deep_analysis"] = {"probabilities": {"П1": 90}}
         groups = dashboard_recommendation_groups(
             [approved, strong, near, background],
             now=now,
@@ -229,10 +232,17 @@ class DashboardHelperTests(unittest.TestCase):
             self.assertEqual(len(table.value), 5)
             self.assertEqual(table.value["Value"].notna().sum(), 1)
             self.assertIn("Strong FC", table.value.iloc[1]["Матч"])
+            self.assertEqual(
+                table.value["Прогноз ИИ"].tolist(),
+                ["—", "П2 · 62,5%", "X · 49,0%", "—", "—"],
+            )
+            self.assertAlmostEqual(table.value.iloc[1]["П1"], .70)
             table_key = table.proto.id.rsplit("-", 1)[-1]
             app.session_state[table_key] = {"selection": {"rows": [1], "columns": [], "cells": []}}
             app.run()
             self.assertEqual(app.session_state["mc_selected_fixture"], "fixture:Strong FC")
+            app.button_group(key="mc_match_filter").set_value("Топ").run()
+            self.assertIn("П2 · 62,5%", app.dataframe[0].value["Прогноз ИИ"].tolist())
             app.button_group(key="mc_match_filter").set_value("Value 1X2").run()
             self.assertEqual(len(app.dataframe[0].value), 1)
         self.assertFalse(app.exception)
