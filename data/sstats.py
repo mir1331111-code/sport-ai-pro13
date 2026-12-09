@@ -3045,7 +3045,9 @@ def sstats_context_enrich(
     return context_by_fixture, logs
 
 
-def _parse_sstats_timed_1x2(payload, event_id: str, received_at: datetime) -> tuple[dict | None, str]:
+def _parse_sstats_timed_1x2(
+    payload, event_id: str, received_at: datetime, *, reference_lines=(),
+) -> tuple[dict | None, str]:
     data = _sstats_unwrap(payload)
     if not isinstance(data, dict):
         return None, "empty"
@@ -3061,73 +3063,111 @@ def _parse_sstats_timed_1x2(payload, event_id: str, received_at: datetime) -> tu
     if not isinstance(markets, list):
         return None, "empty"
 
-    labels = {"home": "1", "draw": "X", "away": "2", "1": "1", "x": "X", "2": "2"}
+    labels = {
+        "home": "1", "homewin": "1", "1": "1", "draw": "X", "tie": "X", "x": "X",
+        "away": "2", "awaywin": "2", "2": "2",
+    }
+    fields = {"team", "winner", "selection", "position", "result", "outcome"}
+    picks = {"П1": "1", "X": "X", "П2": "2"}
+    referenced = {
+        " ".join(str(entry.get("bookmaker") or "").casefold().split()): {
+            name: _sstats_float(entry["quotes"].get(pick)) for pick, name in picks.items()
+        }
+        for entry in reference_lines
+        if isinstance(entry, dict) and isinstance(entry.get("quotes"), dict)
+    }
     bookmaker_rows = []
+    eligible_markets = 0
     for market in markets:
-        if not isinstance(market, dict) or str(market.get("bettingType") or "").upper() != "HOME_DRAW_AWAY":
+        if not isinstance(market, dict):
+            continue
+        betting_type = re.sub(r"[^A-Z0-9]", "", str(market.get("bettingType") or "").upper())
+        if betting_type not in {"HOMEDRAWAWAY", "1X2"}:
             continue
         period = str(market.get("periodType") or "")
-        scope = str(market.get("bettingScope") or "").upper()
-        if (period, scope) not in {("3", "FULL_TIME"), ("3", ""), ("", "FULL_TIME")}:
+        scope = re.sub(r"[^A-Z0-9]", "", str(market.get("bettingScope") or "").upper())
+        if (period, scope) not in {("3", "FULLTIME"), ("3", ""), ("", "FULLTIME")}:
             continue
         outcomes = market.get("outcomes")
         if not isinstance(outcomes, list):
             continue
-        selections = []
+        eligible_markets += 1
+        bookmaker = market.get("bookmakerName")
+        selections, unlabeled = {}, []
         for outcome in outcomes:
-            if not isinstance(outcome, dict) or outcome.get("handicap") not in (None, ""):
+            if not isinstance(outcome, dict) or outcome.get("handicap") not in (None, "", 0, "0", "0.0"):
+                continue
+            price = _sstats_float(outcome.get("value"))
+            if price is None:
                 continue
             params = outcome.get("parameters")
             params = params if isinstance(params, dict) else {}
             raw_key = str(outcome.get("key") or "").strip().casefold()
-            keys = [
-                str(params.get(field) or "").strip().casefold()
-                for field in ("team", "winner", "selection", "position")
-            ]
+            keys = [str(value or "") for field, value in params.items() if str(field).casefold() in fields]
             if "=" in raw_key:
                 keys.extend(
-                    value.strip() for key, _, value in (part.partition("=") for part in raw_key.split(","))
-                    if key.strip() in {"team", "winner", "selection", "position"}
+                    value for key, _, value in (part.partition("=") for part in raw_key.split(","))
+                    if key.strip() in fields
                 )
             else:
                 keys.append(raw_key)
-            picked = {labels[key] for key in keys if key in labels}
-            if len(picked) == 1:
-                selections.append({"name": picked.pop(), "value": outcome.get("value")})
-        bookmaker_rows.append({
-            "marketName": "Full Time Result", "bookmakerName": market.get("bookmakerName"), "odds": selections,
-        })
+            normalized = {re.sub(r"[^a-z0-9]", "", key.casefold()) for key in keys}
+            picked = {labels[key] for key in normalized if key in labels}
+            if len(picked) > 1:
+                break
+            if picked:
+                name = picked.pop()
+                if name in selections and selections[name] != price:
+                    break
+                selections[name] = price
+            else:
+                unlabeled.append(price)
+        else:
+            if len(selections) < 3 and unlabeled:
+                anchor = referenced.get(" ".join(str(bookmaker or "").casefold().split()))
+                # An exact, distinct three-price match from this same bookmaker can
+                # resolve provider label aliases without assuming the order of its outcomes.
+                observed_prices = [*selections.values(), *unlabeled]
+                if (anchor and len(observed_prices) == len(set(observed_prices)) == 3
+                        and set(anchor.values()) == set(observed_prices)
+                        and all(anchor[name] == price for name, price in selections.items())):
+                    selections = anchor
+            bookmaker_rows.append({
+                "marketName": "Full Time Result", "bookmakerName": bookmaker,
+                "odds": [{"name": name, "value": price} for name, price in selections.items()],
+            })
     result = _sstats_parse_markets(bookmaker_rows)
     if result["one_x_two_diagnostics"]["status"] != "confirmed":
-        return None, "incomplete"
+        return None, "incomplete" if eligible_markets else "no_full_time_market"
     result["odds_received_at"] = received_at.isoformat()
     result["odds_provider_updated_at"] = updated.astimezone(timezone.utc).isoformat()
     return result, "confirmed"
 
 
-def sstats_timed_1x2(event_id, api_key: str) -> tuple[dict | None, str]:
+def sstats_timed_1x2(event_id, api_key: str, *, reference_lines=()) -> tuple[dict | None, str]:
     """Fetch the provider's dated full-time 1X2 response for an exact Flashscore ID."""
     event_id = str(event_id or "").strip()
     key = str(api_key or "").strip()
     if not key or not re.fullmatch(r"[a-zA-Z0-9]{8}", event_id):
         return None, "no_fixture"
     key_tag = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    cache_key = f"sstats_prematch_timed_v2_{event_id}_{key_tag}"
+    cache_key = f"sstats_prematch_timed_v3_{event_id}_{key_tag}"
     cached = cache_get(cache_key, 300)
-    if isinstance(cached, dict):
-        return cached.get("line"), str(cached.get("status") or "empty")
     try:
-        response = _sstats_request("Ls/GameOdds", key, params={"id": event_id}, timeout=(4, 8))
-        status_code = response.status_code
-        if status_code != 200:
-            return None, f"HTTP {status_code}"
-        result, status = _parse_sstats_timed_1x2(response.json(), event_id, datetime.now(timezone.utc))
+        if not isinstance(cached, dict):
+            response = _sstats_request("Ls/GameOdds", key, params={"id": event_id}, timeout=(4, 8))
+            if response.status_code != 200:
+                return None, f"HTTP {response.status_code}"
+            cached = {"payload": response.json(), "received_at": datetime.now(timezone.utc).isoformat()}
+            cache_put(cache_key, cached)
+        return _parse_sstats_timed_1x2(
+            cached["payload"], event_id, datetime.fromisoformat(cached["received_at"]),
+            reference_lines=reference_lines,
+        )
     except requests.RequestException:
         return None, "unavailable"
-    except (ValueError, TypeError):
+    except (ValueError, KeyError, TypeError):
         return None, "provider_error"
-    cache_put(cache_key, {"line": result, "status": status})
-    return result, status
 
 
 def sstats_odds_fixture(game_id, api_key: str, logs=None) -> Optional[dict]:

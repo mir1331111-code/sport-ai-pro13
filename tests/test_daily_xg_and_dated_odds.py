@@ -93,6 +93,30 @@ class SStatsDatedOddsTests(unittest.TestCase):
             _parse_sstats_timed_1x2({"data": data}, data["gameId"], self.received), (None, "invalid_timestamp"),
         )
 
+    def test_unknown_labels_require_exact_bookmaker_prices_and_consistent_known_picks(self):
+        market = self.market("Book A")
+        market["outcomes"] = [
+            {"key": "other-id-1", "value": "4.30"}, {"key": "other-id-2", "value": "3.20"},
+            {"key": "team=home", "value": "2.10"},
+        ]
+        payload = {"data": {"gameId": "ABCd1234", "updated": "2026-12-09T11:48:00Z", "markets": [market]}}
+        reference = [{"bookmaker": "book a", "quotes": {"П1": 2.1, "X": 3.2, "П2": 4.3}}]
+        result, status = _parse_sstats_timed_1x2(payload, "ABCd1234", self.received, reference_lines=reference)
+        self.assertEqual(status, "confirmed")
+        self.assertEqual((result["П1"], result["X"], result["П2"]), (2.1, 3.2, 4.3))
+
+        reference[0]["quotes"]["П2"] = 4.4
+        self.assertEqual(
+            _parse_sstats_timed_1x2(payload, "ABCd1234", self.received, reference_lines=reference),
+            (None, "incomplete"),
+        )
+        reference[0]["quotes"]["П2"] = 4.3
+        market["outcomes"][-1]["key"] = "team=away"
+        self.assertEqual(
+            _parse_sstats_timed_1x2(payload, "ABCd1234", self.received, reference_lines=reference),
+            (None, "incomplete"),
+        )
+
     def test_dated_benchmark_distinguishes_provider_time_from_receipt_time(self):
         data = {"gameId": "ABCd1234", "updated": "2026-12-09T11:48:00Z",
                 "markets": [self.market("Book A"), self.market("Book B", away="4.0")]}
