@@ -41,9 +41,18 @@ class PrematchBenchmarkTests(unittest.TestCase):
     def test_scans_deduplicate_and_share_one_confirmed_score_across_windows(self):
         early = self.kickoff - timedelta(hours=4)
         late = self.kickoff - timedelta(minutes=50)
-        self.assertEqual(self.scan(early)["market_snapshots_recorded"], 1)
+        first_group = {"status": "confirmed", "complete_lines": [
+            {"bookmaker": "Named Book", "quotes": {"П1": 2.0, "X": 3.4, "П2": 4.0}},
+            {"bookmaker": "Second Book", "quotes": {"П1": 2.15, "X": 3.4, "П2": 3.7}},
+        ]}
+        later_group = {"status": "confirmed", "complete_lines": [
+            first_group["complete_lines"][0],
+            {"bookmaker": "SECOND BOOK", "quotes": {"П1": 1.95, "X": 3.6, "П2": 4.1}},
+            {"bookmaker": "Third Book", "quotes": {"П1": 4.2, "X": 3.4, "П2": 1.85}},
+        ]}
+        self.assertEqual(self.scan(early, one_x_two_diagnostics=first_group)["market_snapshots_recorded"], 1)
         self.assertEqual(self.scan(late - timedelta(minutes=10))["market_snapshots_recorded"], 1)
-        self.assertEqual(self.scan(late)["market_snapshots_recorded"], 1)
+        self.assertEqual(self.scan(late, one_x_two_diagnostics=later_group)["market_snapshots_recorded"], 1)
         self.assertEqual(self.scan(late, market_odds={"П1": 2.1, "X": 3.4, "П2": 4.0})[
             "market_snapshots_recorded"], 0)
         ledger = ForecastLedger(self.path)
@@ -64,6 +73,11 @@ class PrematchBenchmarkTests(unittest.TestCase):
         latest, = cohorts["До 2 часов"]
         self.assertEqual(latest["model_at"], late.isoformat())
         self.assertIsNotNone(latest["settled_at"])
+        self.assertEqual(latest["consensus"]["books"], 3)
+        self.assertEqual(latest["movement"]["books"], 2)
+        self.assertGreater(latest["movement"]["delta"]["H"], 0)
+        self.assertEqual(latest["movement"]["supporting"]["H"], 1)
+        self.assertEqual(latest["division"], "E0")
         self.assertEqual(pooled_prematch_cohort(cohorts), [latest])
         self.assertAlmostEqual(latest["market"]["H"], .5 / (.5 + 1 / 3.4 + .25))
         report = evaluate_prematch_cohort([latest])

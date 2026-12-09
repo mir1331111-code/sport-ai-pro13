@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import datetime
 from itertools import chain
 
+from betting.market_consensus import QUOTE_MAX_AGE, bookmaker_lines, consensus_movement, market_consensus
 from betting.market_math import PRODUCTION_MODEL_WEIGHT, proportional_devig
 from model.forecast_ledger import OUTCOMES, _probabilities
 from model.walk_forward import MARKET_BLEND_WEIGHTS, _metrics, _paired_differences
@@ -32,6 +33,7 @@ def _keep_latest(fixtures: dict, row: dict) -> None:
 def prematch_cohorts(rows: list[dict]) -> dict[str, list[dict]]:
     """Keep the latest pre-match observation per fixture in each lead window."""
     cohorts = {label: {} for _, label in LEAD_WINDOWS}
+    observations = []
     for row in rows:
         try:
             kickoff, model_at, quote_at, recorded_at = (
@@ -55,11 +57,37 @@ def prematch_cohorts(rows: list[dict]) -> dict[str, list[dict]]:
         hours = (kickoff - ready_at).total_seconds() / 3600
         label = next(label for bound, label in LEAD_WINDOWS if hours < bound)
         fixture_id = row["fixture_id"]
-        _keep_latest(cohorts[label], {
+        observed_lines = []
+        division = ""
+        if row.get("market_context_json") and recorded_at - quote_at <= QUOTE_MAX_AGE:
+            try:
+                context = json.loads(row["market_context_json"])
+                observed_lines = bookmaker_lines(context["lines"])
+                division = str(context["division"] or "")
+            except (ValueError, KeyError, TypeError):
+                pass
+        observations.append({
             **row, "rank": (ready_at, model_at, quote_at), "model": model, "market": market,
+            "consensus": market_consensus(observed_lines), "bookmaker_lines": observed_lines,
+            "lead": label, "division": division, "quote_at": quote_at,
             "matchday": fixture_id.split(":", 2)[1] if fixture_id.startswith("ind:")
             else kickoff.date().isoformat(),
         })
+
+    previous = {}
+    for observation in sorted(observations, key=lambda row: row["quote_at"]):
+        if observation["consensus"]:
+            fixture_id = observation["fixture_id"]
+            pair = previous.get(fixture_id)
+            if pair and pair["quote_at"] < observation["quote_at"]:
+                changes = consensus_movement(pair["bookmaker_lines"], observation["bookmaker_lines"])
+                if changes:
+                    observation["movement"] = changes
+            elif pair and pair.get("movement") and pair["bookmaker_lines"] == observation["bookmaker_lines"]:
+                observation["movement"] = pair["movement"]
+            if pair is None or pair["quote_at"] < observation["quote_at"]:
+                previous[fixture_id] = observation
+        _keep_latest(cohorts[observation["lead"]], observation)
     return {label: list(fixtures.values()) for label, fixtures in cohorts.items()}
 
 

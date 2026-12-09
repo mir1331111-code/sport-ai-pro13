@@ -96,13 +96,14 @@ CREATE TABLE IF NOT EXISTS forecast_market_snapshots (
  bookmaker TEXT NOT NULL,
  probabilities_json TEXT NOT NULL,
  odds_json TEXT NOT NULL,
+ market_context_json TEXT,
  PRIMARY KEY(forecast_key, model_at, odds_received_at)
 );
 """
 
 MARKET_SNAPSHOT_FIELDS = (
     "forecast_key", "scan_run_id", "kickoff_at", "model_at", "odds_received_at",
-    "recorded_at", "bookmaker", "probabilities_json", "odds_json",
+    "recorded_at", "bookmaker", "probabilities_json", "odds_json", "market_context_json",
 )
 
 
@@ -135,6 +136,9 @@ class ForecastLedger:
 
             if "challenger_json" not in columns:
                 conn.execute("ALTER TABLE forecasts ADD COLUMN challenger_json TEXT")
+            snapshot_columns = {row[1] for row in conn.execute("PRAGMA table_info(forecast_market_snapshots)")}
+            if "market_context_json" not in snapshot_columns:
+                conn.execute("ALTER TABLE forecast_market_snapshots ADD COLUMN market_context_json TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15)
@@ -158,11 +162,14 @@ class ForecastLedger:
             prices = _odds(item["odds"])
             if not bookmaker or not prices or set(prices) != set(OUTCOMES):
                 raise ValueError("market snapshots require a bookmaker and all three prices")
+            context = item.get("market_context")
             values.append((
                 item["forecast_key"], item.get("scan_run_id"), kickoff, model_at,
                 quote_at, recorded_at, bookmaker,
                 json.dumps(_probabilities(item["probabilities"]), sort_keys=True, separators=(",", ":")),
                 json.dumps(prices, sort_keys=True, separators=(",", ":")),
+                json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                if context is not None else None,
             ))
         if not values:
             return 0
@@ -170,7 +177,7 @@ class ForecastLedger:
         with self._connect() as conn:
             cursor = conn.executemany(
                 f"""INSERT INTO forecast_market_snapshots ({columns})
-                VALUES (?,?,?,?,?,?,?,?,?)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(forecast_key, model_at, odds_received_at) DO NOTHING""",
                 values,
             )
@@ -178,7 +185,7 @@ class ForecastLedger:
 
     def market_snapshot_rows(self, *, model_version: str | None = None) -> list[dict]:
         """Read observations alongside the verified score from their fixture forecast."""
-        query = """SELECT s.*, f.fixture_id, f.league, f.model_version, f.result,
+        query = """SELECT s.*, f.fixture_id, f.home_team, f.away_team, f.league, f.model_version, f.result,
                    f.home_score, f.away_score, f.settled_at
                    FROM forecast_market_snapshots s JOIN forecasts f USING(forecast_key)"""
         params = ()

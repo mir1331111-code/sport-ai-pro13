@@ -11,6 +11,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from betting.market_consensus import QUOTE_MAX_AGE, bookmaker_lines
 from betting.market_math import proportional_devig
 from config import APP_VERSION, DB_FILE, LLM_PROVIDERS, normalize_llm_provider
 from data.fixture_merge import is_sstats_market_source
@@ -535,12 +536,30 @@ def _market_snapshot_line(card: dict, model_at: datetime, recorded_at: datetime)
     if len(stamps) != 1 or None in stamps:
         return None
     quote_at = stamps.pop()
-    if quote_at > recorded_at or abs(model_at - quote_at) > timedelta(minutes=30):
+    if not timedelta(0) <= recorded_at - quote_at <= QUOTE_MAX_AGE or abs(model_at - quote_at) > QUOTE_MAX_AGE:
         return None
+    book = str(books["П1"]).strip()
+    odds = {outcome: float(prices[pick]) for outcome, pick in zip(OUTCOMES, picks)}
+    diagnostic_lines = diagnostics.get("complete_lines")
+    lines = bookmaker_lines([
+        {
+            "bookmaker": item.get("bookmaker"),
+            "odds": {outcome: item["quotes"].get(pick) for outcome, pick in zip(OUTCOMES, picks)},
+        }
+        for item in diagnostic_lines[:12]
+        if isinstance(item, dict) and isinstance(item.get("quotes"), dict)
+    ]) if isinstance(diagnostic_lines, list) else []
+    # All lines in a comparison came from the response that supplied the displayed triplet.
+    same_response = any(
+        item["odds"] == odds and item["bookmaker"].casefold() == " ".join(book.split()).casefold()
+        for item in lines
+    )
     return {
-        "bookmaker": str(books["П1"]).strip(),
-        "odds": {outcome: float(prices[pick]) for outcome, pick in zip(OUTCOMES, picks)},
-        "odds_received_at": quote_at,
+        "bookmaker": book, "odds": odds, "odds_received_at": quote_at,
+        "market_context": {
+            "division": str(card.get("div") or "").strip(),
+            "lines": [{"bookmaker": item["bookmaker"], "odds": item["odds"]} for item in lines],
+        } if same_response else None,
     }
 
 
@@ -846,8 +865,11 @@ def record_scan_forecasts(
         ledger.record_prediction, "main_recorded",
     )
     recorded_at = now if legacy_clock else datetime.now(timezone.utc)
-    snapshots = [dict(record, recorded_at=recorded_at) for record in pending_snapshots
-                 if recorded_at < record["kickoff_at"]]
+    snapshots = [
+        dict(record, recorded_at=recorded_at) for record in pending_snapshots
+        if recorded_at < record["kickoff_at"]
+        and recorded_at - record["odds_received_at"] <= QUOTE_MAX_AGE
+    ]
     try:
         stats["market_snapshots_recorded"] = ledger.record_market_snapshots(snapshots)
     except (sqlite3.Error, ValueError):

@@ -216,7 +216,7 @@ def restore_audit_export_bytes(
                 )
                 snapshot_count = _insert_rows(
                     conn, "forecast_market_snapshots", MARKET_SNAPSHOT_FIELDS, market_snapshots,
-                    json_fields=("probabilities_json", "odds_json"),
+                    json_fields=("probabilities_json", "odds_json", "market_context_json"),
                 )
                 market_count = _insert_rows(
                     conn, "market_forecasts", MARKET_FIELDS, market_forecasts,

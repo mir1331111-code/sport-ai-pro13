@@ -11,6 +11,7 @@ import streamlit as st
 
 from betting.market_math import PRODUCTION_MODEL_WEIGHT
 from config import APP_VERSION, DB_FILE
+from model.adaptive_market import evaluate_adaptive_market
 from model.analytics_quality import card_quality, merge_bet_records, portfolio_risk
 from model.forecast_ledger import ForecastLedger, MarketForecastLedger
 from model.scan_ledger import ScanLedger
@@ -876,6 +877,73 @@ def _render_calibration_experiment(cohort, selected_league=None):
         st.caption(f"Для сравнения ничьих в диапазоне 30–40% накоплено {draw['n']} из {RELIABILITY_MIN_MATCHES} матчей.")
 
 
+def _render_adaptive_market(cohorts, selected):
+    st.subheader("Консенсус букмекеров и вес модели")
+    st.caption(
+        "Консенсус строится из полных линий одного ответа SStats. С каждой линии отдельно "
+        "снимается маржа, затем вероятности объединяются по медиане. Свежесть измеряется "
+        "по времени получения ответа приложением."
+    )
+    report = evaluate_adaptive_market(cohorts, selected)
+    st.caption(
+        f"Матчей со снимками минимум двух букмекеров · {report['observed']} "
+        f"· С финальным счётом · {report['settled']}"
+    )
+    if report["test"]:
+        st.caption(
+            f"Подбор веса · {report['training']} матчей · Общий вес модели {report['global_weight']:.0%} "
+            f"· Более поздняя проверка с {report['cutoff']} (UTC) · {report['test']} матчей"
+        )
+        if not report["scores"]["adaptive"].get("intervals"):
+            st.caption(
+                f"Предварительно. Для интервалов нужны {MIN_EVALUATION_MATCHES} "
+                f"проверочных матчей и {MIN_EVALUATION_DAYS} игровых дней."
+            )
+    else:
+        st.caption(
+            f"Адаптивный вес появится в сравнении после обучения на {MIN_EVALUATION_MATCHES} "
+            f"матчах за {MIN_EVALUATION_DAYS} игровых дней и появления более поздних результатов."
+        )
+    if report["scores"]:
+        names = {
+            "single": "Один букмекер без маржи", "fixed": "Модель 25% / один букмекер 75%",
+            "consensus": "Консенсус без маржи", "consensus_fixed": "Модель 25% / консенсус 75%",
+            "adaptive": "Подобранный вес модели / консенсус",
+        }
+        comparison = []
+        for key, score in report["scores"].items():
+            bounds = score.get("intervals", {}).get("log_loss") or {}
+            comparison.append({
+                "Вариант": names[key], "Brier": round(score["brier"], 4),
+                "Log Loss": round(score["log_loss"], 4),
+                "95% интервал Δ Log Loss к 25/75": f"{bounds['low']:+.4f} … {bounds['high']:+.4f}"
+                if bounds.get("low") is not None else "—",
+            })
+        st.dataframe(comparison, hide_index=True, width="stretch")
+    if report["weights"]:
+        with st.expander("Веса по турнирам и времени до матча"):
+            st.dataframe([{
+                "Турнир": division or "Общий вес", "До начала": lead, "Вес модели": f"{weight:.0%}",
+            } for (division, lead), weight in sorted(report["weights"].items())], hide_index=True, width="stretch")
+    moves = [row for row in selected if row.get("movement")]
+    if moves:
+        with st.expander("Изменения линии между снимками"):
+            st.caption(
+                "Сравниваются одни и те же букмекеры. Дробь рядом с изменением показывает, "
+                "сколько из них сдвинули оценку в ту же сторону хотя бы на 0,25 п.п."
+            )
+            st.dataframe([{
+                "Матч": f"{row['home_team']} — {row['away_team']}",
+                "Последний снимок": row["quote_at"].astimezone(timezone.utc).strftime("%d.%m %H:%M UTC"),
+                "Букмекеров в обоих снимках": row["movement"]["books"],
+                **{label: f"{100 * row['movement']['delta'][key]:+.1f} п.п. · "
+                   f"{row['movement']['supporting'][key]}/{row['movement']['books']}"
+                   for key, label in (("H", "П1"), ("D", "X"), ("A", "П2"))},
+            } for row in sorted(moves, key=lambda row: row["quote_at"], reverse=True)[:30]],
+                hide_index=True, width="stretch",
+            )
+
+
 def _render_prematch_benchmark(ledger, model_version):
     st.subheader("Предматчевая проверка 1X2")
     st.caption(
@@ -887,10 +955,12 @@ def _render_prematch_benchmark(ledger, model_version):
     ).items() if rows}
     if not cohorts:
         st.info("Первый подходящий снимок появится после скана будущих матчей с подтверждённой линией П1/X/П2.")
+        _render_adaptive_market({}, [])
         _render_calibration_experiment([])
         return
 
-    cohorts = {ALL_LEAD_WINDOWS: pooled_prematch_cohort(cohorts), **cohorts}
+    lead_cohorts = cohorts
+    cohorts = {ALL_LEAD_WINDOWS: pooled_prematch_cohort(lead_cohorts), **lead_cohorts}
     lead, league = st.columns(2)
     window = lead.selectbox("До начала матча", list(cohorts), key="prematch_benchmark_window")
     all_leagues = cohorts[window]
@@ -902,6 +972,7 @@ def _render_prematch_benchmark(ledger, model_version):
     )
     if selected_league is not None:
         cohort = [row for row in cohort if row["league"] == selected_league]
+    _render_adaptive_market(lead_cohorts, cohort)
     report = evaluate_prematch_cohort(cohort)
     played, waiting, days = st.columns(3)
     played.metric("Матчи с финальным счётом", report["settled"])

@@ -34,6 +34,22 @@ class SStatsMarketParserTests(unittest.TestCase):
         )
         self.assertEqual(parsed["one_x_two_diagnostics"]["status"], "confirmed")
 
+    def test_requires_an_intact_unambiguous_market_row_per_bookmaker(self):
+        combined_only = {"bookmakerName": "Split Book", "odds": [
+            {"marketName": "1X2", "odds": [{"name": "Home", "value": 2.0}, {"name": "Draw", "value": 3.4}]},
+            {"marketName": "Full Time Result", "odds": [{"name": "Away", "value": 4.0}]},
+        ]}
+        parsed = _sstats_parse_markets([
+            combined_only, bookmaker("Book A", "1X2", 2.10, 3.50, 3.80),
+            bookmaker("book a", "Full Time Result", 2.10, 3.50, 3.80),
+            bookmaker("Book B", "1X2", 2.05, 3.55, 3.75),
+            bookmaker(" BOOK B ", "Full Time Result", 1.95, 3.60, 3.80),
+        ])
+        self.assertEqual(parsed["bookmaker_by_pick"]["П1"], "Book A")
+        self.assertEqual(parsed["one_x_two_diagnostics"]["complete_lines"], [{
+            "bookmaker": "Book A", "quotes": {"П1": 2.10, "X": 3.50, "П2": 3.80},
+        }])
+
     def test_reports_partial_1x2_outcomes_without_publishing_a_market_line(self):
         parsed = _sstats_parse_markets([{
             "bookmakerName": "Book A",
