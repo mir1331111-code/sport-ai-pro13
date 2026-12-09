@@ -693,6 +693,7 @@ def record_scan_forecasts(
                     "forecast_key": key,
                     "model_version": main_version,
                     "probabilities": main_probs,
+                    "challenger": card.get("challenger_forecast") if main_at is not None else None,
                     "xg_used": bool(card.get("xg_used")),
                     "forecast_at": main_ready,
                     "timing_verified": main_at is not None,

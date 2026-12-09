@@ -25,6 +25,7 @@ class AuditArchiveRestoreTests(unittest.TestCase):
                 "away_team": "Away",
                 "league": "Test League",
                 "probabilities": {"H": 0.5, "D": 0.3, "A": 0.2},
+                "challenger": {"version": "test", "probabilities": {"H": 0.6, "D": 0.25, "A": 0.15}},
                 "entry_odds": {"H": 2.1, "D": 3.2, "A": 3.8},
                 "odds_source": "Test Book",
                 "xg_used": 0,
@@ -169,6 +170,9 @@ class AuditArchiveRestoreTests(unittest.TestCase):
 
             forecast = ForecastLedger(path).rows()[0]
             self.assertEqual(forecast["probabilities"], {"H": 0.5, "D": 0.3, "A": 0.2})
+            self.assertEqual(forecast["challenger"], {
+                "version": "test", "probabilities": {"H": 0.6, "D": 0.25, "A": 0.15},
+            })
             self.assertEqual(forecast["result"], "H")
             self.assertEqual(forecast["home_score"], 2)
 

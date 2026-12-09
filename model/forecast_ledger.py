@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS forecasts (
  away_team TEXT NOT NULL,
  league TEXT,
  probabilities_json TEXT NOT NULL,
+ challenger_json TEXT,
  entry_odds_json TEXT,
  odds_source TEXT,
  xg_used INTEGER CHECK(xg_used IS NULL OR xg_used IN (0,1)),
@@ -114,6 +115,7 @@ class ForecastLedger:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
             columns = {
                 str(row[1]) for row in conn.execute(
                     "PRAGMA table_info(forecasts)"
@@ -130,6 +132,9 @@ class ForecastLedger:
                 conn.execute("ALTER TABLE forecasts ADD COLUMN timing_verified INTEGER")
             if "odds_received_at" not in columns:
                 conn.execute("ALTER TABLE forecasts ADD COLUMN odds_received_at TEXT")
+
+            if "challenger_json" not in columns:
+                conn.execute("ALTER TABLE forecasts ADD COLUMN challenger_json TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15)
@@ -192,6 +197,7 @@ class ForecastLedger:
         odds_source: str | None = None, xg_used: bool | None = None,
         scan_run_id: str | None = None, timing_verified: bool | None = None,
         odds_received_at: datetime | str | None = None,
+        challenger: Mapping[str, Any] | None = None,
     ) -> int:
         """Insert one immutable forecast. Repeated keys return the original id."""
         return self.record_predictions_batch([{
@@ -210,6 +216,7 @@ class ForecastLedger:
             "scan_run_id": scan_run_id,
             "timing_verified": timing_verified,
             "odds_received_at": odds_received_at,
+            "challenger": challenger,
         }])[0]
 
     def record_predictions_batch(
@@ -249,13 +256,25 @@ class ForecastLedger:
             if verified and (kickoff is None or datetime.fromisoformat(stamp) >= datetime.fromisoformat(kickoff)):
                 raise ValueError("a verified forecast must be ready before kickoff")
             prices_json = json.dumps(prices, sort_keys=True) if prices is not None else None
+            created_at = _timestamp(None)
+            challenger_json = None
+            if (challenger := item.get("challenger")) is not None:
+                if not isinstance(challenger, Mapping) or not str(challenger.get("version") or "").strip():
+                    raise ValueError("challenger must identify its model version")
+                challenger_probs = _probabilities(challenger.get("probabilities"))
+                if verified and (
+                    datetime.fromisoformat(stamp) <= datetime.fromisoformat(created_at) < datetime.fromisoformat(kickoff)
+                ):
+                    challenger_json = json.dumps({
+                        "version": str(challenger["version"]), "probabilities": challenger_probs,
+                    }, sort_keys=True)
             values = (
                 required["forecast_key"], required["fixture_id"],
                 str(item.get("scan_run_id") or "").strip() or None,
                 kickoff, stamp, required["model_version"], required["home_team"],
                 required["away_team"], item.get("league"),
                 json.dumps(probs, sort_keys=True), prices_json,
-                item.get("odds_source"), stored_xg, verified, quote_stamp, _timestamp(None),
+                item.get("odds_source"), stored_xg, verified, quote_stamp, created_at, challenger_json,
             )
             expected = (
                 required["fixture_id"], stamp, required["model_version"],
@@ -270,8 +289,8 @@ class ForecastLedger:
         insert_sql = """INSERT OR IGNORE INTO forecasts
             (forecast_key,fixture_id,scan_run_id,kickoff_at,forecast_at,model_version,
              home_team,away_team,league,probabilities_json,entry_odds_json,
-             odds_source,xg_used,timing_verified,odds_received_at,created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+             odds_source,xg_used,timing_verified,odds_received_at,created_at,challenger_json)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
         select_sql = """SELECT forecast_key,id,fixture_id,forecast_at,model_version,
             home_team,away_team,league,probabilities_json,entry_odds_json,odds_source,xg_used
             FROM forecasts WHERE forecast_key IN ({})"""
@@ -365,11 +384,15 @@ class ForecastLedger:
             )
         return True
 
-    def rows(self, *, settled_only: bool = False, model_version: str | None = None) -> list[dict]:
+    def rows(
+        self, *, settled_only: bool = False, model_version: str | None = None, challenger_only: bool = False,
+    ) -> list[dict]:
         query = "SELECT * FROM forecasts"
         clauses, params = [], []
         if settled_only:
             clauses.append("result IS NOT NULL")
+        if challenger_only:
+            clauses.append("challenger_json IS NOT NULL")
         if model_version is not None:
             clauses.append("model_version=?")
             params.append(model_version)
@@ -379,7 +402,7 @@ class ForecastLedger:
         with self._connect() as conn:
             rows = [dict(row) for row in conn.execute(query, params).fetchall()]
         for row in rows:
-            for field in ("probabilities_json", "entry_odds_json", "closing_odds_json"):
+            for field in ("probabilities_json", "entry_odds_json", "closing_odds_json", "challenger_json"):
                 raw = row.pop(field)
                 row[field.removesuffix("_json")] = json.loads(raw) if raw else None
         return rows

@@ -19,6 +19,7 @@ from model.learning_service import ForecastLearningService
 from model.prematch_benchmark import (
     ALL_LEAD_WINDOWS, RELIABILITY_MIN_MATCHES, evaluate_prematch_cohort, pooled_prematch_cohort, prematch_cohorts,
 )
+from model.prematch_challenger import archive_report, evaluate_live_challenger
 from model.prematch_calibration import (
     MIN_EVALUATION_DAYS, MIN_EVALUATION_MATCHES, MIN_FIT_MATCHES, evaluate_calibration_experiment,
 )
@@ -943,9 +944,67 @@ def _render_prematch_benchmark(ledger, model_version):
     _render_calibration_experiment(all_leagues, selected_league)
 
 
+def _render_challenger(ledger, model_version):
+    st.subheader("CatBoost · проверка нового движка 1X2")
+    archive = archive_report()
+    if not archive:
+        st.info("Архив проверки относится к другой версии модели или недоступен.")
+        return
+    st.caption(
+        "АПЛ, Бундеслига, Серия А, Ла Лига и Лига 1. CatBoost рассчитывает П1, X и П2 "
+        "по состоянию команд до матча, без коэффициентов, составов и назначения судьи."
+    )
+    report = evaluate_live_challenger(
+        ledger.rows(model_version=model_version, challenger_only=True), model_version=model_version,
+    )
+    st.caption(
+        f"Предматчевых пар в журнале · {report['recorded']} · С финальным счётом · "
+        f"{report['matches']} · Игровых дней · {report['days']}"
+    )
+    labels = {
+        "engine": "Текущая модель", "full": "CatBoost", "market": "Рынок без маржи",
+        "blend40": "Модель 40% / рынок 60%", "blend25": "Модель 25% / рынок 75%",
+    }
+
+    def table(scores):
+        return [{
+            "Вариант": labels[key], "Brier": round(score["brier"], 4),
+            "Log Loss": round(score["log_loss"], 4),
+            "Точность исхода": f"{score['accuracy']:.1%}",
+        } for key, score in scores.items()]
+
+    if report["scores"]:
+        st.dataframe(table(report["scores"]), width="stretch", hide_index=True)
+        for label, key in (("Brier", "brier"), ("Log Loss", "log_loss")):
+            interval = report["intervals"].get(key)
+            if interval:
+                st.caption(f"95% интервал Δ {label} · {interval['low']:+.4f} … {interval['high']:+.4f}")
+    if not report["intervals"]:
+        st.caption(
+            f"Для оценки устойчивости нужно от {MIN_EVALUATION_MATCHES} пар "
+            f"и {MIN_EVALUATION_DAYS} игровых дней. Пары сохраняются при сканировании будущих матчей."
+        )
+
+    with st.expander("Результаты архивной проверки CatBoost"):
+        training = archive["training"]
+        st.caption(
+            f"Обучение · {training['n']} матчей до {training['cutoff']} · "
+            "Параметры подобраны на сезоне 2024/25. Время снятия архивных котировок Bet365 неизвестно."
+        )
+        for title, key in (("Сезон 2025/26", "test_2526"), ("Сезон 2026/27", "test_2627")):
+            result = archive[key]
+            st.markdown(f"**{title} · {result['n']} матчей**")
+            st.dataframe(table(result["arms"]), width="stretch", hide_index=True)
+        st.caption("Меньшие Brier и Log Loss означают более точные оценки вероятностей.")
+        st.markdown("[Архив Football-Data](https://www.football-data.co.uk/data.php)")
+
+
 def render_model_lab(matrix_n=12):
     try:
-        _render_prematch_benchmark(ForecastLedger(DB_FILE), f"main-model-v{APP_VERSION}")
+        ledger = ForecastLedger(DB_FILE)
+        model_version = f"main-model-v{APP_VERSION}"
+        _render_challenger(ledger, model_version)
+        _render_prematch_benchmark(ledger, model_version)
     except Exception as exc:
         st.warning(f"Не удалось загрузить предматчевую проверку ({type(exc).__name__}).")
     _render_fixed_holdout_runner(matrix_n)
