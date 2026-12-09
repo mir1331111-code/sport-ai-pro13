@@ -16,7 +16,12 @@ from model.forecast_ledger import ForecastLedger, MarketForecastLedger
 from model.scan_ledger import ScanLedger
 from model.error_learner import OnlineErrorLearner
 from model.learning_service import ForecastLearningService
-from model.prematch_benchmark import RELIABILITY_MIN_MATCHES, evaluate_prematch_cohort, prematch_cohorts
+from model.prematch_benchmark import (
+    ALL_LEAD_WINDOWS, RELIABILITY_MIN_MATCHES, evaluate_prematch_cohort, pooled_prematch_cohort, prematch_cohorts,
+)
+from model.prematch_calibration import (
+    MIN_EVALUATION_DAYS, MIN_EVALUATION_MATCHES, MIN_FIT_MATCHES, evaluate_calibration_experiment,
+)
 from storage import sqlite_store as db
 
 
@@ -791,22 +796,98 @@ def _render_fixed_holdout_runner(matrix_n=12):
         )
 
 
+def _render_calibration_experiment(cohort, selected_league=None):
+    st.subheader("Калибровка 1X2 · эксперимент")
+    st.caption(
+        "Мультиномиальная регрессия корректирует П1, X и П2 вместе. "
+        "Обучение использует результаты, подтверждённые до начала проверочного периода. "
+        "При малой выборке лиги применяется общая поправка."
+    )
+    report = evaluate_calibration_experiment(cohort, league=selected_league)
+    if report.get("cutoff"):
+        st.caption(
+            f"Проверка с {report['cutoff']} (UTC) · "
+            f"Обучение: {report['training']} матчей · Проверка: {report['evaluation']} матчей"
+        )
+    if not report["eligible"]:
+        st.info("Сравнение появится после первых подтверждённых результатов с сохранённым временем прогноза и сверки.")
+        return
+    if not report["scores"]:
+        st.info(
+            f"Для эксперимента нужны предматчевые снимки и минимум {MIN_FIT_MATCHES} "
+            "ранее сверенных матчей с достаточным числом результатов каждого исхода. "
+            "На более поздних матчах появится парная проверка."
+        )
+        return
+
+    weight = f"{PRODUCTION_MODEL_WEIGHT:.0%}"
+    labels = {
+        "market": "Рынок без маржи",
+        "model": "Текущая модель",
+        "production_blend": f"Текущая смесь · {weight} модели",
+        "calibrated": "Модель с калибровкой",
+        "calibrated_blend_25": "Смесь · 25% калиброванной модели",
+        "calibrated_blend_default": f"Смесь · {weight} калиброванной модели",
+    }
+    comparison = []
+    for key, score in report["scores"].items():
+        interval = score["market_intervals"].get("log_loss") or {}
+        comparison.append({
+            "Вариант": labels[key],
+            "Brier": round(score["brier"], 4),
+            "Log Loss": round(score["log_loss"], 4),
+            "Δ Log Loss к рынку": round(score["market_delta"].get("log_loss", 0), 4),
+            "95% интервал Δ": f"{interval['low']:+.4f} … {interval['high']:+.4f}"
+            if interval.get("low") is not None else "—",
+        })
+    st.dataframe(comparison, width="stretch", hide_index=True)
+    delta = report["calibration_delta"]
+    st.caption(
+        f"Калибровка относительно текущей модели · Δ Brier {delta['brier']:+.4f} "
+        f"· Δ Log Loss {delta['log_loss']:+.4f} · Отдельных поправок по лигам: {report['models_by_league']}"
+    )
+    if not report["sufficient"]:
+        st.info(
+            f"Предварительный результат. Для интервалов нужно {MIN_EVALUATION_MATCHES} "
+            f"проверочных матчей и {MIN_EVALUATION_DAYS} игровых дней."
+        )
+    elif all(
+        report["calibration_intervals"][metric]["high"] < 0 for metric in ("brier", "log_loss")
+    ):
+        st.success("На проверочной выборке калибровка улучшила обе метрики относительно текущей модели.")
+    else:
+        st.info("Улучшение одновременно по Brier и Log Loss пока не подтверждено.")
+
+    draw = report["draw_bin"]
+    if draw["n"] >= RELIABILITY_MIN_MATCHES:
+        raw, corrected, actual = draw["averages"]
+        st.caption(
+            f"Ничьи на тех же {draw['n']} матчах с исходной оценкой 30–40% · "
+            f"модель {raw:.1%} · после калибровки {corrected:.1%} · по результатам {actual:.1%}"
+        )
+    elif draw["n"]:
+        st.caption(f"Для сравнения ничьих в диапазоне 30–40% накоплено {draw['n']} из {RELIABILITY_MIN_MATCHES} матчей.")
+
+
 def _render_prematch_benchmark(ledger, model_version):
     st.subheader("Предматчевая проверка 1X2")
     st.caption(
         "Модель, рынок без маржи и их смеси сравниваются на одних и тех же сыгранных матчах. "
-        "Для каждого матча в выбранном интервале берётся последний снимок полной линии одного букмекера."
+        "Для каждого матча берётся один последний снимок полной линии одного букмекера в выбранном интервале."
     )
     cohorts = {label: rows for label, rows in prematch_cohorts(
         ledger.market_snapshot_rows(model_version=model_version)
     ).items() if rows}
     if not cohorts:
         st.info("Первый подходящий снимок появится после скана будущих матчей с подтверждённой линией П1/X/П2.")
+        _render_calibration_experiment([])
         return
 
+    cohorts = {ALL_LEAD_WINDOWS: pooled_prematch_cohort(cohorts), **cohorts}
     lead, league = st.columns(2)
     window = lead.selectbox("До начала матча", list(cohorts), key="prematch_benchmark_window")
-    cohort = cohorts[window]
+    all_leagues = cohorts[window]
+    cohort = all_leagues
     leagues = sorted({row["league"] for row in cohort if row["league"]})
     selected_league = league.selectbox(
         "Турнир", [None, *leagues], format_func=lambda value: value or "Все турниры",
@@ -821,6 +902,7 @@ def _render_prematch_benchmark(ledger, model_version):
     days.metric("Игровые дни с результатами", report["matchdays"])
     if not report["settled"]:
         st.info("Снимки сохранены. Сравнение появится после получения финальных результатов.")
+        _render_calibration_experiment(all_leagues, selected_league)
         return
 
     comparison = []
@@ -852,6 +934,7 @@ def _render_prematch_benchmark(ledger, model_version):
         "Фактическая частота": f"{row['observed']:.1%}" if row["observed"] is not None else "—",
     } for row in report["reliability"]], width="stretch", hide_index=True)
     st.caption(f"Фактическая частота отображается от {RELIABILITY_MIN_MATCHES} матчей в диапазоне.")
+    _render_calibration_experiment(all_leagues, selected_league)
 
 
 def render_model_lab(matrix_n=12):

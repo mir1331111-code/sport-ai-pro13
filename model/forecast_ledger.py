@@ -174,7 +174,7 @@ class ForecastLedger:
     def market_snapshot_rows(self, *, model_version: str | None = None) -> list[dict]:
         """Read observations alongside the verified score from their fixture forecast."""
         query = """SELECT s.*, f.fixture_id, f.league, f.model_version, f.result,
-                   f.home_score, f.away_score
+                   f.home_score, f.away_score, f.settled_at
                    FROM forecast_market_snapshots s JOIN forecasts f USING(forecast_key)"""
         params = ()
         if model_version is not None:

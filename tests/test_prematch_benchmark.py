@@ -9,7 +9,7 @@ from model.audit_export import build_audit_export
 from model.audit_restore import restore_audit_export_bytes
 from model.forecast_ledger import ForecastLedger
 from model.independent_forecasts import record_scan_forecasts, settle_due_forecasts
-from model.prematch_benchmark import evaluate_prematch_cohort, prematch_cohorts
+from model.prematch_benchmark import evaluate_prematch_cohort, pooled_prematch_cohort, prematch_cohorts
 from model.scan_ledger import ScanLedger
 
 
@@ -63,6 +63,8 @@ class PrematchBenchmarkTests(unittest.TestCase):
         self.assertEqual(len(cohorts["От 2 до 6 часов"]), 1)
         latest, = cohorts["До 2 часов"]
         self.assertEqual(latest["model_at"], late.isoformat())
+        self.assertIsNotNone(latest["settled_at"])
+        self.assertEqual(pooled_prematch_cohort(cohorts), [latest])
         self.assertAlmostEqual(latest["market"]["H"], .5 / (.5 + 1 / 3.4 + .25))
         report = evaluate_prematch_cohort([latest])
         self.assertEqual((report["settled"], report["matchdays"]), (1, 1))
