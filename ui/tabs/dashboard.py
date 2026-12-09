@@ -537,9 +537,9 @@ def _grok_panel(cards, meta):
 
 
 def context_summary(card):
-    context = card.get("deep_analysis_context")
-    if not isinstance(context, dict):
-        context = card.get("api_context")
+    context = card.get("api_context")
+    if not isinstance(context, dict) or not context:
+        context = card.get("deep_analysis_context")
     context = context if isinstance(context, dict) else {}
     lineup = context.get("lineup") if isinstance(context.get("lineup"), dict) else {}
     home = lineup.get("home") if isinstance(lineup.get("home"), dict) else {}
@@ -2085,22 +2085,55 @@ def _overview_goals(card, home, away):
 
 def _overview_context(card):
     api = card.get("api_context")
+    if not isinstance(api, dict) or not api:
+        api = card.get("deep_analysis_context")
     api = api if isinstance(api, dict) else {}
     summary = context_summary(card)
     referee = api.get("referee")
     referee = referee if isinstance(referee, dict) else {}
     injuries = api.get("injuries")
     injuries = injuries if isinstance(injuries, list) and api.get("injuries_is_confirmed") else []
-    absent = "".join(
-        f"<li><span>{esc(item['player_name'])}</span><small>{esc(item.get('reason') or item.get('team_name') or '')}</small></li>"
-        for item in injuries[:3] if isinstance(item, dict) and item.get("player_name")
-    )
+    injuries = [*injuries, *(api.get("lineup_absences") or [])]
+    absence_rows = []
+    seen_players = set()
+    for item in injuries:
+        if not isinstance(item, dict) or not item.get("player_name"):
+            continue
+        name = str(item["player_name"])
+        if name.casefold() in seen_players:
+            continue
+        seen_players.add(name.casefold())
+        status = {"doubtful": "Под вопросом", "missing": "Отсутствует"}.get(item.get("type"))
+        detail = " · ".join(str(part) for part in (status, item.get("reason") or item.get("team_name")) if part)
+        absence_rows.append(f"<li><span>{esc(name)}</span><small>{esc(detail)}</small></li>")
+    absent = "".join(absence_rows[:3])
+    official = api.get("lineup") or {}
+    predicted = api.get("predicted_lineup") or {}
+    team_lineups = []
+    source_names = {"sstats": "SStats", "sstats-flashscore": "Flashscore / SStats", "football-data.org": "football-data.org"}
+    for side, label in (("home", "Хозяева"), ("away", "Гости")):
+        confirmed = (official.get(side) or {}).get("confirmed")
+        lineup = (official if confirmed else predicted).get(side) or {}
+        names = lineup.get("starting_xi") or []
+        if not names:
+            continue
+        source = source_names.get(lineup.get("source"), "")
+        status = "Подтверждённый" if confirmed else "Ожидаемый"
+        formation = f" · {esc(lineup['formation'])}" if lineup.get("formation") else ""
+        stamp = _observed_time(lineup.get("source_updated_at") if not confirmed else lineup.get("timestamp"))
+        source_label = f"{source} · {stamp.astimezone(app_timezone()):%d.%m %H:%M}" if source and stamp else source
+        team_lineups.append(
+            f"<details class='mc-lineup'><summary>{label} · {status} ({len(names)}){formation}</summary>"
+            f"<p>{esc(', '.join(str(name) for name in names))}</p>"
+            f"<p class='mc-muted'>{esc(source_label)}</p></details>"
+        )
     return _overview_panel(
         "context", "Составы и судья",
         "<dl class='mc-list'>"
         f"<div><dt>Стартовые составы</dt><dd>{'Подтверждены' if summary['xi'] else 'Нет подтверждения'}</dd></div>"
         f"<div><dt>Судья</dt><dd>{esc(referee.get('name') or 'Нет подтверждения') if summary['referee'] else 'Нет подтверждения'}</dd></div>"
         "</dl>"
+        + "".join(team_lineups)
         + (f"<ul class='mc-absent'>{absent}</ul>" if absent else ""),
     )
 
@@ -2283,6 +2316,18 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
     )
 
 
+@st.fragment(run_every="5m")
+def _render_live_match(fixture, ledger_rows, value_signal):
+    from ui.tabs.scanner import refresh_prematch_card
+
+    now = datetime.now(app_timezone())
+    kickoff = fixture["kickoff"]
+    if kickoff <= now:
+        st.rerun()
+    refresh_prematch_card(fixture["card"], kickoff, now)
+    st.html(_overview_match(fixture, ledger_rows, value_signal))
+
+
 def render(matrix_n=12):
     data = st.session_state.get("data") or {}
     cards = [card for card in (data.get("cards") or []) if isinstance(card, dict)]
@@ -2338,4 +2383,4 @@ def render(matrix_n=12):
             st.html("<p class='mc-table-scroll-note'>Прокрутите таблицу вправо, чтобы увидеть прогноз ИИ.</p>")
             selected = _select_board_match(visible, value_signals)
         with details:
-            st.html(_overview_match(visible[selected], ledger_rows, value_signals.get(selected)))
+            _render_live_match(visible[selected], ledger_rows, value_signals.get(selected))

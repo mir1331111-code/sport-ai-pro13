@@ -1159,7 +1159,7 @@ class SStatsTests(unittest.TestCase):
         contexts, _ = sstats.sstats_context_enrich(
             rows, "private-key", date_from="2026-11-11", date_to="2026-11-11",
             now=datetime(2026, 11, 11, 12, tzinfo=timezone.utc),
-            max_injury_checks=0, max_lineup_checks=1, timezone_offset=0,
+            max_injury_checks=0, max_lineup_checks=1, max_detail_checks=0, timezone_offset=0,
         )
 
         self.assertEqual(

@@ -6,7 +6,7 @@ import json
 import math
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +71,8 @@ class ContextStore:
                     ON fixture_context_snapshots(fixture_id, observed_at);
                 CREATE INDEX IF NOT EXISTS idx_context_referee
                     ON fixture_context_snapshots(referee_id, observed_at);
+                CREATE INDEX IF NOT EXISTS idx_context_kickoff
+                    ON fixture_context_snapshots(kickoff_at);
                 """
             )
 
@@ -99,7 +101,8 @@ class ContextStore:
             raise ValueError("context must be a mapping")
         referee = context.get("referee") or {}
         referee_name = str(referee.get("name") or "").strip()
-        referee_id = referee_entity_id(referee_name, data_source)
+        referee_provider = str(referee.get("source") or data_source)
+        referee_id = referee_entity_id(referee_name, referee_provider)
         reliability = referee.get("source_reliability")
         if reliability is not None:
             reliability = float(reliability)
@@ -130,7 +133,7 @@ class ContextStore:
                             excluded.source_reliability, referees.source_reliability
                         )
                     """,
-                    (referee_id, referee_name, data_source, reliability, observed, observed),
+                    (referee_id, referee_name, referee_provider, reliability, observed, observed),
                 )
             connection.execute(
                 """
@@ -181,3 +184,44 @@ class ContextStore:
         for row in rows:
             row["payload"] = json.loads(row.pop("payload_json"))
         return rows
+
+    def lineup_audit(self, *, as_of: datetime, days: int = 90) -> dict:
+        """Compare pre-match expected and official lineups using Flashscore player IDs."""
+        end = _timestamp(as_of.isoformat())
+        start = _timestamp((as_of - timedelta(days=days)).isoformat())
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT kickoff_at, observed_at, payload_json
+                FROM fixture_context_snapshots
+                WHERE kickoff_at >= ? AND kickoff_at < ? AND observed_at < kickoff_at
+                  AND (json_type(payload_json, '$.predicted_lineup') IS NOT NULL
+                       OR json_type(payload_json, '$.lineup.home.player_ids') IS NOT NULL
+                       OR json_type(payload_json, '$.lineup.away.player_ids') IS NOT NULL)
+                ORDER BY observed_at, id
+                """,
+                (start, end),
+            ).fetchall()
+        predictions = {}
+        official = {}
+        for row in rows:
+            context = json.loads(row["payload_json"])
+            event = context.get("sstats_event_id")
+            if not event:
+                continue
+            for side in ("home", "away"):
+                key = event, row["kickoff_at"], side
+                expected = (context.get("predicted_lineup") or {}).get(side) or {}
+                actual = (context.get("lineup") or {}).get(side) or {}
+                expected_ids = set(expected.get("player_ids") or []) - {""}
+                actual_ids = set(actual.get("player_ids") or []) - {""}
+                if actual.get("confirmed") and len(actual_ids) == 11:
+                    official[key] = actual_ids
+                elif key not in official and len(expected_ids) == 11:
+                    predictions[key] = expected_ids
+        paired = predictions.keys() & official.keys()
+        hits = [len(predictions[key] & official[key]) for key in paired]
+        return {
+            "expected_teams": len(predictions), "paired_teams": len(hits),
+            "matching_players": sum(hits), "possible_players": 11 * len(hits),
+        }

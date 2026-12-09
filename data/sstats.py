@@ -9,6 +9,7 @@ import hashlib
 import math
 import os
 import re
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -2470,7 +2471,7 @@ def _sstats_context_cache_get(endpoint: str, api_key: str, params=None, *, ttl: 
     params_tag = hashlib.sha256(
         repr(sorted((str(k), str(v)) for k, v in query.items())).encode("utf-8")
     ).hexdigest()[:12]
-    cache_key = f"sstats_context_v2_{str(endpoint).strip('/').replace('/', '_')}_{key_tag}_{params_tag}"
+    cache_key = f"sstats_context_v3_{str(endpoint).strip('/').replace('/', '_')}_{key_tag}_{params_tag}"
     cached = cache_get(cache_key, ttl)
     if isinstance(cached, dict):
         return cached
@@ -2480,8 +2481,9 @@ def _sstats_context_cache_get(endpoint: str, api_key: str, params=None, *, ttl: 
     payload = response.json() or {}
     if not isinstance(payload, dict) or str(payload.get("status") or "").casefold() == "error":
         raise ValueError("SStats context returned an API error")
-    cache_put(cache_key, payload)
-    return payload
+    result = {"data": payload.get("data")}
+    cache_put(cache_key, result)
+    return result
 
 
 def _sstats_context_data(payload):
@@ -2651,6 +2653,77 @@ def _sstats_context_side_lineup(payload, side: str, team_name: str):
     return _find_team(data)
 
 
+def _ls_lineups(payload, event_id, observed, *, predicted=False):
+    """Parse the documented side/kind fields; player profiles are not starters."""
+    data = _sstats_context_data(payload)
+    lineups = data.get("lineups") if isinstance(data, dict) else None
+    sides = {}
+    absences = []
+    if not isinstance(lineups, list):
+        return sides, absences
+    for row in lineups:
+        if not isinstance(row, dict) or str(row.get("gameId") or "") != event_id:
+            continue
+        side = {"1": "home", "2": "away"}.get(str(row.get("side")))
+        if not side or side in sides:
+            continue
+        updated = _parse_provider_date(row.get("updatedAt"))
+        if updated is not None and (updated.tzinfo is None or updated > observed):
+            continue
+        if predicted and (updated is None or row.get("hasOfficialLineup") is True):
+            continue
+        players = row.get("players")
+        if not isinstance(players, list):
+            continue
+        starters = {}
+        for player in players:
+            if not isinstance(player, dict):
+                continue
+            name = _sstats_context_name(player)
+            player_id = str(player.get("playerId") or "").strip()
+            kind = str(player.get("kind"))
+            if name and (predicted or kind == "0"):
+                starters.setdefault(player_id or name.casefold(), (name, player_id))
+            if name and not predicted and kind in {"3", "4"}:
+                absences.append({
+                    "player_name": name, "player_id": player_id, "side": side,
+                    "type": "missing" if kind == "3" else "doubtful",
+                    "reason": str(player.get("missingReason") or ""),
+                })
+        if starters:
+            sides[side] = {
+                "starting_xi": [name for name, _ in starters.values()],
+                "player_ids": [player_id for _, player_id in starters.values()],
+                "formation": row.get("formation"),
+                "confirmed": not predicted and len(starters) == 11,
+                "source": "sstats-flashscore",
+                "source_updated_at": updated.isoformat() if updated else None,
+                "timestamp": observed.isoformat(),
+            }
+    return sides, absences
+
+
+def _sstats_numeric_context(payload, game_id):
+    data = _sstats_context_data(payload)
+    game = data.get("game") if isinstance(data, dict) else None
+    if not isinstance(game, dict) or str(game.get("id") or "") != game_id:
+        return {}, ""
+    players = data.get("lineupPlayers")
+    players = players if isinstance(players, list) else []
+    sides = {}
+    for side in ("home", "away"):
+        team = game.get(f"{side}Team")
+        team_id = str(team.get("id") or "") if isinstance(team, dict) else ""
+        names = {
+            _sstats_context_name(player) for player in players
+            if isinstance(player, dict) and team_id and str(player.get("teamId") or "") == team_id
+            and player.get("startXI") is True
+        } - {""}
+        if len(names) == 11:
+            sides[side] = {"starting_xi": sorted(names), "confirmed": True, "source": "sstats"}
+    return sides, _sstats_context_name(data.get("refereeName"))
+
+
 def _sstats_context_injuries_confirmed(data):
     """Only treat a documented list payload as a confirmed injury-feed response."""
     if isinstance(data, list):
@@ -2765,9 +2838,6 @@ def _sstats_ls_event_key(event: dict):
                 break
         if external_id:
             break
-    referee = _sstats_context_find_value(
-        merged, {"referee", "refereename", "mainreferee", "refereefullname"}
-    )
     if not (date_key and home_name and away_name):
         return None, external_id
     return (
@@ -2815,6 +2885,7 @@ def sstats_context_enrich(
     now: datetime | None = None,
     max_injury_checks: int = 20,
     max_lineup_checks: int = 12,
+    max_detail_checks: int = 4,
     timezone_offset: int | None = None,
 ) -> tuple[dict[tuple[str, str, str], dict], list[str]]:
     """Enrich SStats Games/list fixtures using SStats injuries and Flashscore Ls endpoints.
@@ -2828,6 +2899,7 @@ def sstats_context_enrich(
     if not key:
         return {}, ["SStats context: API key отсутствует; контекст недоступен."]
     now = now or datetime.now()
+    started = time.monotonic()
     if timezone_offset is None:
         _clock, timezone_offset = _sstats_timezone()
 
@@ -2847,10 +2919,12 @@ def sstats_context_enrich(
         # The Ls endpoint is a separate Flashscore feed. Its supported filters
         # are not the Games/list date/time filters; keep this request to the
         # documented Upcoming + Limit parameters and match locally below.
-        ls_payload = _sstats_context_cache_get(
-            "Ls/List", key,
-            {"Upcoming": "true", "Limit": 1000},
-            ttl=1800,
+        ls_payload = (
+            _sstats_context_cache_get(
+                "Ls/List", key, {"Upcoming": "true", "Limit": 1000}, ttl=1800,
+            )
+            if max_lineup_checks and any(not row.get("sstats_event_id") for row in valid_rows)
+            else {"data": []}
         )
         ls_records = _sstats_context_data(ls_payload)
         if isinstance(ls_records, dict):
@@ -2910,7 +2984,7 @@ def sstats_context_enrich(
         [
             row for row in valid_rows
             if kickoff_by_identity[id(row)] is not None
-            and timedelta(0) <= kickoff_by_identity[id(row)] - current_utc <= timedelta(hours=24)
+            and timedelta(0) < kickoff_by_identity[id(row)] - current_utc <= timedelta(hours=24)
         ],
         key=lambda row: kickoff_by_identity[id(row)],
     )[:max(0, int(max_injury_checks))]
@@ -2918,18 +2992,25 @@ def sstats_context_enrich(
     lineup_candidates = sorted(
         [
             row for row in valid_rows
-            if fixture_keys[id(row)] in ls_by_key
+            if (row.get("sstats_event_id") or fixture_keys[id(row)] in ls_by_key)
             and kickoff_by_identity[id(row)] is not None
-            and timedelta(0) <= kickoff_by_identity[id(row)] - current_utc <= timedelta(hours=24)
+            and timedelta(0) < kickoff_by_identity[id(row)] - current_utc <= timedelta(hours=24)
         ],
         key=lambda row: kickoff_by_identity[id(row)],
     )[:max(0, int(max_lineup_checks))]
     injury_candidate_ids = {id(row) for row in injury_candidates}
     lineup_candidate_ids = {id(row) for row in lineup_candidates}
+    detail_rows = sorted(
+        (row for row in valid_rows if kickoff_by_identity[id(row)] is not None
+         and timedelta(0) < kickoff_by_identity[id(row)] - current_utc <= timedelta(minutes=90)
+         and str(row.get("sstats_game_id")).isdigit()),
+        key=lambda row: kickoff_by_identity[id(row)],
+    )
+    detail_candidate_ids = {id(row) for row in detail_rows[:max(0, int(max_detail_checks))]}
 
     context_by_fixture = {}
     injury_checked = injury_found = info_checked = lineup_checked = lineup_confirmed = referee_confirmed = 0
-    linked_fixtures = 0
+    linked_fixtures = predicted_count = 0
 
     for row in valid_rows:
         home = str(row.get("HomeTeam") or "")
@@ -2938,7 +3019,10 @@ def sstats_context_enrich(
         ls_match = ls_by_key.get(fixture_key_value)
         ls_id = str(row.get("sstats_event_id") or "").strip() or (ls_match[0] if ls_match else "")
         linked_fixtures += int(bool(ls_id))
-        referee = ls_match[1] if ls_match else ""
+        kickoff = kickoff_by_identity[id(row)]
+        if kickoff is not None and kickoff <= current_utc:
+            continue
+        referee = ls_match[1] if ls_match and ls_match[0] == ls_id else ""
         context = {
             "provider": "sstats",
             "sstats_game_id": str(row.get("sstats_game_id")),
@@ -2948,7 +3032,7 @@ def sstats_context_enrich(
             "referee": {
                 "id": None, "name": referee or None, "is_confirmed": bool(referee),
                 "timestamp": current_utc.isoformat() if referee else None,
-                "source_reliability": None,
+                "source_reliability": None, "source": "sstats-flashscore" if referee else None,
             },
             "lineup": {
                 "home": {"starting_xi": [], "confirmed": False},
@@ -2982,50 +3066,82 @@ def sstats_context_enrich(
                     f"⚠️ SStats injuries game={row.get('sstats_game_id')}: {type(exc).__name__}"
                 )
 
-        if id(row) in lineup_candidate_ids and ls_id:
+        lineup = context["lineup"]
+
+        def detail(endpoint, *, ttl):
             try:
-                info_payload = _sstats_context_cache_get(
-                    "Ls/GameInfo", key, {"id": ls_id}, ttl=60 * 60,
+                return _sstats_context_cache_get(
+                    endpoint, key, {"id": ls_id} if endpoint.startswith("Ls/") else {}, ttl=ttl,
                 )
-                info_data = _sstats_context_data(info_payload)
-                if info_data is not None:
-                    info_checked += 1
-                    if not context["referee"]["is_confirmed"]:
-                        referee = _sstats_context_find_value(
-                            info_data,
-                            {"referee", "refereename", "mainreferee", "refereefullname"},
-                        )
-                        if referee:
-                            context["referee"].update({
-                                "name": referee, "is_confirmed": True,
-                                "timestamp": current_utc.isoformat(),
-                            })
-                lineup_payload = _sstats_context_cache_get(
-                    "Ls/GameLineups", key, {"id": ls_id}, ttl=10 * 60,
-                )
-                home_players = _sstats_context_side_lineup(
-                    lineup_payload, "home", home
-                )
-                away_players = _sstats_context_side_lineup(
-                    lineup_payload, "away", away
-                )
-                # Never promote a partial squad or a substitutes list to a confirmed XI.
-                home_confirmed = len(home_players) == 11
-                away_confirmed = len(away_players) == 11
-                context["lineup"] = {
-                    "home": {"starting_xi": home_players, "confirmed": home_confirmed},
-                    "away": {"starting_xi": away_players, "confirmed": away_confirmed},
-                    "is_confirmed": home_confirmed and away_confirmed,
-                    "timestamp": current_utc.isoformat(),
-                    "source_reliability": None,
-                }
-                lineup_checked += 1
-                lineup_confirmed += int(home_confirmed and away_confirmed)
-                referee_confirmed += int(bool(context["referee"]["is_confirmed"]))
             except Exception as exc:
-                logs.append(
-                    f"⚠️ SStats Ls details event={ls_id}: {type(exc).__name__}"
-                )
+                logs.append(f"⚠️ SStats {endpoint}: {type(exc).__name__}")
+                return None
+
+        def observed_now():
+            return current_utc + timedelta(seconds=time.monotonic() - started)
+
+        def confirm_referee(name, source):
+            if name and not context["referee"]["is_confirmed"]:
+                context["referee"].update({
+                    "name": name, "is_confirmed": True, "source": source,
+                    "timestamp": observed_now().isoformat(),
+                })
+
+        near_kickoff = kickoff is not None and kickoff - current_utc <= timedelta(minutes=90)
+        if id(row) in lineup_candidate_ids and ls_id:
+            info = _sstats_context_data(detail("Ls/GameInfo", ttl=180 if near_kickoff else 3600))
+            if isinstance(info, dict):
+                game = info.get("game")
+                info_id = str(game.get("id") or "") if isinstance(game, dict) else ""
+                if not info_id or info_id == ls_id:
+                    info_checked += 1
+                    confirm_referee(_sstats_context_name(info.get("referee")), "sstats-flashscore")
+            official = detail("Ls/GameLineups", ttl=120 if near_kickoff else 600)
+            if official is not None:
+                lineup_checked += 1
+                sides, absences = _ls_lineups(official, ls_id, observed_now())
+                lineup.update(sides)
+                if absences:
+                    context["lineup_absences"] = absences
+                official_data = _sstats_context_data(official)
+                if isinstance(official_data, dict) and "lineups" not in official_data:
+                    for side, team in (("home", home), ("away", away)):
+                        names = _sstats_context_side_lineup(official, side, team)
+                        lineup[side] = {
+                            "starting_xi": names, "confirmed": len(names) == 11,
+                            "source": "sstats-flashscore",
+                        }
+
+        if id(row) in detail_candidate_ids and (
+            not all(lineup[side].get("confirmed") for side in ("home", "away"))
+            or not context["referee"]["is_confirmed"]
+        ):
+            game_id = context["sstats_game_id"]
+            sides, name = _sstats_numeric_context(detail(f"Games/{game_id}", ttl=180), game_id)
+            for side, result in sides.items():
+                if not lineup[side].get("confirmed"):
+                    lineup[side] = result
+            confirm_referee(name, "sstats")
+
+        lineup["is_confirmed"] = all(lineup[side].get("confirmed") for side in ("home", "away"))
+        if any(lineup[side].get("starting_xi") for side in ("home", "away")):
+            lineup["timestamp"] = observed_now().isoformat()
+        if (id(row) in lineup_candidate_ids and not lineup["is_confirmed"]
+                and re.fullmatch(r"[A-Za-z0-9]{8}", ls_id)):
+            predicted_payload = detail("Ls/GamePredictedLineups", ttl=900)
+            predicted, _ = _ls_lineups(
+                predicted_payload, ls_id, observed_now(), predicted=True,
+            )
+            if predicted:
+                context["predicted_lineup"] = predicted
+                predicted_count += 1
+
+        observed = observed_now()
+        if kickoff is not None and observed >= kickoff:
+            continue
+        context["timestamp"] = observed.isoformat()
+        lineup_confirmed += int(lineup["is_confirmed"])
+        referee_confirmed += int(context["referee"]["is_confirmed"])
 
         context_by_fixture[fixture_key_value] = context
 
@@ -3035,12 +3151,12 @@ def sstats_context_enrich(
         f"linked fixtures={linked_fixtures}/{len(valid_rows)}; "
         f"injuries checked={injury_checked}, entries={injury_found}; "
         f"GameInfo={info_checked}; lineups checked={lineup_checked}, "
-        f"confirmed XI={lineup_confirmed}; confirmed referees={referee_confirmed}."
+        f"confirmed XI={lineup_confirmed}; expected XI={predicted_count}; "
+        f"confirmed referees={referee_confirmed}."
     )
     if linked_fixtures == 0:
         logs.append(
-            "ℹ️ SStats Ls/List не связал ни один Games/list матч с Flashscore string ID; "
-            "составы и судьи оставлены неизвестными, без подстановки данных из другого матча."
+            "ℹ️ Ни один матч не связан с Flashscore ID; доступные сведения проверяются по SStats game ID."
         )
     return context_by_fixture, logs
 

@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 import streamlit as st
 
@@ -1075,6 +1076,20 @@ def _render_challenger(ledger, model_version):
 
 
 def render_model_lab(matrix_n=12):
+    from storage.context_store import ContextStore
+
+    with st.expander("Проверка ожидаемых составов · последние 90 дней"):
+        try:
+            audit = ContextStore(DB_FILE).lineup_audit(as_of=datetime.now(timezone.utc))
+        except (OSError, sqlite3.Error, ValueError):
+            st.caption("Журнал составов временно недоступен.")
+        else:
+            paired = audit["paired_teams"]
+            if paired:
+                st.metric("Игроков, попавших в старт", f"{audit['matching_players']}/{audit['possible_players']}")
+                st.caption(f"Сопоставлено составов команд: {paired} из {audit['expected_teams']}.")
+            else:
+                st.caption("Ожидаем первые пары ожидаемых и подтверждённых составов, полученных до матча.")
     try:
         ledger = ForecastLedger(DB_FILE)
         model_version = f"main-model-v{APP_VERSION}"

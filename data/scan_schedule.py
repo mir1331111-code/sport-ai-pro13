@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from data.fixture_merge import (
     enforce_sstats_odds_only, enrich_fixture_visual_metadata, merge_fixture_sources,
 )
+from data.prematch_context import link_fdorg_context_ids
 
 
 class ScheduleUnavailable(RuntimeError):
@@ -72,4 +73,6 @@ def load_scan_schedule(days, logs, *, sstats_key, fdorg_token,
         row for row in merged
         if isinstance(row, dict) and row.get("HomeTeam") and row.get("AwayTeam")
     ])
+    if fdorg:
+        link_fdorg_context_ids(rows, fdorg)
     return ScanSchedule(rows, len(source_rows), counts, status)
