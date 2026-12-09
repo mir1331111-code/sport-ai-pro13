@@ -80,18 +80,24 @@ class SStatsDatedOddsTests(unittest.TestCase):
             "markets": [self.market("Book A"), self.market("Book B", away="4.0"),
                         self.market("Half Book", 1, "FIRST_HALF"), self.market("Cup Book", 4, "FULL_TIME")],
         }
-        result = _parse_sstats_timed_1x2({"data": data}, data["gameId"], self.received)
+        result, status = _parse_sstats_timed_1x2({"data": data}, data["gameId"], self.received)
+        self.assertEqual(status, "confirmed")
         self.assertEqual(result["odds_received_at"], self.received.isoformat())
         self.assertEqual(result["odds_provider_updated_at"], "2026-12-09T11:48:00+00:00")
         self.assertEqual(result["one_x_two_diagnostics"]["complete_bookmaker_count"], 2)
-        self.assertIsNone(_parse_sstats_timed_1x2({"data": data}, "XYZd1234", self.received))
+        self.assertEqual(
+            _parse_sstats_timed_1x2({"data": data}, "XYZd1234", self.received), (None, "wrong_fixture"),
+        )
         data["updated"] = "2026-12-09T12:05:00Z"
-        self.assertIsNone(_parse_sstats_timed_1x2({"data": data}, data["gameId"], self.received))
+        self.assertEqual(
+            _parse_sstats_timed_1x2({"data": data}, data["gameId"], self.received), (None, "invalid_timestamp"),
+        )
 
     def test_dated_benchmark_distinguishes_provider_time_from_receipt_time(self):
         data = {"gameId": "ABCd1234", "updated": "2026-12-09T11:48:00Z",
                 "markets": [self.market("Book A"), self.market("Book B", away="4.0")]}
-        result = _parse_sstats_timed_1x2({"data": data}, data["gameId"], self.received)
+        result, status = _parse_sstats_timed_1x2({"data": data}, data["gameId"], self.received)
+        self.assertEqual(status, "confirmed")
         card = {
             **result, "div": "E0", "odds_source": "sstats",
             "market_odds": {key: result[key] for key in ("П1", "X", "П2")},
