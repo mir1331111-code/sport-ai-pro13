@@ -3804,8 +3804,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         support_by_division = {}
         support_examples = []
         logs.append(
-            "🎯 Источник букмекерских коэффициентов: только SStats Games/list и Odds/{gameId}; "
-            "коэффициенты других провайдеров и импортированные файлы в скане не используются."
+            "🎯 Источник букмекерских коэффициентов: SStats Games/list, Odds/{gameId} и Ls/GameOdds."
         )
 
         for match_idx, (r, d, kickoff_local, kickoff_time_text) in enumerate(scan_fixtures, 1):
@@ -4121,7 +4120,9 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                         and timed_odds_calls < timed_odds_limit
                     ):
                         timed_odds_calls += 1
-                        timed_line, timed_status = sstats_timed_1x2(event_id, sstats_key)
+                        timed_line, timed_status = sstats_timed_1x2(
+                            event_id, sstats_key, reference_lines=one_x_two_diagnostics.get("complete_lines") or (),
+                        )
                         timed_odds_blocked = timed_status in {"HTTP 401", "HTTP 403", "HTTP 429"}
                         if timed_line:
                             updated = _observed_time(timed_line.get("odds_provider_updated_at"))
@@ -4592,7 +4593,8 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             if timed_odds_status:
                 labels = {
                     "confirmed": "принято", "stale": "снимок старше 30 мин", "timing": "вне предматчевого окна",
-                    "empty": "нет снимка", "incomplete": "нет полной линии основного времени",
+                    "empty": "нет снимка", "no_full_time_market": "в снимке нет рынка 1X2 основного времени",
+                    "incomplete": "рынок 1X2 есть, полная линия не подтверждена",
                     "no_timestamp": "нет времени сохранения", "invalid_timestamp": "невалидное время сохранения",
                     "wrong_fixture": "другой матч", "unavailable": "сбой соединения", "provider_error": "ошибка API",
                 }
