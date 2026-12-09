@@ -881,12 +881,13 @@ def _render_adaptive_market(cohorts, selected):
     st.subheader("Консенсус букмекеров и вес модели")
     st.caption(
         "Консенсус строится из полных линий одного ответа SStats. С каждой линии отдельно "
-        "снимается маржа, затем вероятности объединяются по медиане. Свежесть измеряется "
-        "по времени получения ответа приложением."
+        "снимается маржа, затем вероятности объединяются по медиане. Для подбора веса используются "
+        "снимки с подтверждённым временем сохранения в SStats."
     )
     report = evaluate_adaptive_market(cohorts, selected)
     st.caption(
-        f"Матчей со снимками минимум двух букмекеров · {report['observed']} "
+        f"Матчей с датированной линией · {len(selected)} "
+        f"· Минимум два букмекера · {report['observed']} "
         f"· С финальным счётом · {report['settled']}"
     )
     if report["test"]:
@@ -934,12 +935,12 @@ def _render_adaptive_market(cohorts, selected):
             )
             st.dataframe([{
                 "Матч": f"{row['home_team']} — {row['away_team']}",
-                "Последний снимок": row["quote_at"].astimezone(timezone.utc).strftime("%d.%m %H:%M UTC"),
+                "Последний снимок": row["market_at"].astimezone(timezone.utc).strftime("%d.%m %H:%M UTC"),
                 "Букмекеров в обоих снимках": row["movement"]["books"],
                 **{label: f"{100 * row['movement']['delta'][key]:+.1f} п.п. · "
                    f"{row['movement']['supporting'][key]}/{row['movement']['books']}"
                    for key, label in (("H", "П1"), ("D", "X"), ("A", "П2"))},
-            } for row in sorted(moves, key=lambda row: row["quote_at"], reverse=True)[:30]],
+            } for row in sorted(moves, key=lambda row: row["market_at"], reverse=True)[:30]],
                 hide_index=True, width="stretch",
             )
 
@@ -950,9 +951,8 @@ def _render_prematch_benchmark(ledger, model_version):
         "Модель, рынок без маржи и их смеси сравниваются на одних и тех же сыгранных матчах. "
         "Для каждого матча берётся один последний снимок полной линии одного букмекера в выбранном интервале."
     )
-    cohorts = {label: rows for label, rows in prematch_cohorts(
-        ledger.market_snapshot_rows(model_version=model_version)
-    ).items() if rows}
+    snapshots = ledger.market_snapshot_rows(model_version=model_version)
+    cohorts = {label: rows for label, rows in prematch_cohorts(snapshots).items() if rows}
     if not cohorts:
         st.info("Первый подходящий снимок появится после скана будущих матчей с подтверждённой линией П1/X/П2.")
         _render_adaptive_market({}, [])
@@ -972,7 +972,11 @@ def _render_prematch_benchmark(ledger, model_version):
     )
     if selected_league is not None:
         cohort = [row for row in cohort if row["league"] == selected_league]
-    _render_adaptive_market(lead_cohorts, cohort)
+    provider_cohorts = prematch_cohorts(snapshots, provider_time_only=True)
+    provider_rows = pooled_prematch_cohort(provider_cohorts) if window == ALL_LEAD_WINDOWS else provider_cohorts[window]
+    if selected_league is not None:
+        provider_rows = [row for row in provider_rows if row["league"] == selected_league]
+    _render_adaptive_market(provider_cohorts, provider_rows)
     report = evaluate_prematch_cohort(cohort)
     played, waiting, days = st.columns(3)
     played.metric("Матчи с финальным счётом", report["settled"])

@@ -1923,7 +1923,10 @@ def _focus_fixtures(cards, now):
         forecast = market if use_market else model
         weight = None
         quote_at = _observed_time((card.get("odds_received_at_by_pick") or {}).get("П1"))
-        quote_age = (now - quote_at) if quote_at and quote_at <= now else None
+        provider_at = _observed_time(card.get("odds_provider_updated_at"))
+        valid_provider_time = provider_at is not None and quote_at is not None and provider_at <= quote_at <= now
+        age_stamp = provider_at if valid_provider_time else quote_at
+        quote_age = now - age_stamp if age_stamp and age_stamp <= now else None
         model_at = _observed_time(card.get("model_forecast_at"))
         line = _market_snapshot_line(card, model_at, now) if market and model_at and model_at <= now else None
         context = (line or {}).get("market_context")
@@ -1939,7 +1942,7 @@ def _focus_fixtures(cards, now):
         fixture = {
             "card": card, "kickoff": kickoff, "model": model, "quotes": quotes, "market": market,
             "forecast": forecast, "market_only": use_market, "forecast_model_weight": weight,
-            "quote_age": quote_age, "consensus": consensus,
+            "quote_age": quote_age, "consensus": consensus, "provider_time_verified": valid_provider_time,
         }
         fixtures.setdefault(_dashboard_fixture_identity(card), fixture)
 
@@ -2134,7 +2137,8 @@ def _overview_market(fixture):
             age_label = "Время получения линии неизвестно"
         else:
             minutes = int(quote_age.total_seconds() // 60)
-            age_label = f"Получено {minutes} мин назад"
+            clock_label = "Сохранено SStats" if fixture.get("provider_time_verified") else "Получено приложением"
+            age_label = f"{clock_label} {minutes} мин назад"
             if quote_age > QUOTE_MAX_AGE:
                 age_label += " · снимок устарел"
         note += f"<p class='mc-muted'>{age_label}</p>"

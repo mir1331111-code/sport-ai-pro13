@@ -8,10 +8,12 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from datetime import date
 from typing import Any
 
 from config import APP_VERSION, DATA_VERSION
-from model.training import prepare_completed_training_rows, train_engine_chronologically
+from model.engine import _norm, _row_xg_pair
+from model.training import _parse_match_date, prepare_completed_training_rows, train_engine_chronologically
 
 _STABLE_SCHEMA = "neuro-engine-stable-v2"
 
@@ -117,3 +119,45 @@ def bring_engine_up_to_date(engine: Any, history: dict, train_divs, logs: list) 
         f"{sum(int(value or 0) for value in skipped.values())}."
     )
     return len(delta)
+
+
+def recent_training_rows(engine: Any, history: dict, today: date) -> list[dict]:
+    """Take closed calendar dates strictly after each competition's trained history."""
+    dates = getattr(engine, "lg_hg_dates", {})
+    cutoffs = {
+        division: max((day for stamp in dates.get(division, ()) if (day := _parse_match_date(stamp))),
+                      default=None)
+        for division in history
+    }
+    prepared, _ = prepare_completed_training_rows(history, sorted(history))
+    fixtures = {}
+    conflicts = {}
+    for item in prepared:
+        division = item["league"]
+        cutoff = cutoffs[division]
+        day = item["match_date"].date()
+        if cutoff is None or not cutoff < day < today:
+            continue
+        key = (division, day, _norm(item["home"]), _norm(item["away"]))
+        previous = fixtures.get(key)
+        if previous is None:
+            fixtures[key] = item
+        elif (previous["home_goals"], previous["away_goals"]) != (item["home_goals"], item["away_goals"]):
+            conflicts[division] = min(conflicts.get(division, day), day)
+        elif _row_xg_pair(previous["row"])[0] is None and _row_xg_pair(item["row"])[0] is not None:
+            fixtures[key] = item
+    # Leave a contested day and later results in that division for a consistent refresh.
+    return [item for (_, day, _, _), item in fixtures.items() if day < conflicts.get(item["league"], today)]
+
+
+def append_recent_training_rows(engine: Any, rows: list[dict]) -> None:
+    """Extend independent competition states and retain their replay manifest."""
+    if not rows:
+        return
+    before = int(engine.trained_n)
+    train_engine_chronologically(
+        engine, engine.match_stats, rows, processed_offset=before, total_count=before + len(rows),
+    )
+    manifest = sorted([*engine._incremental_manifest, *training_manifest(rows)])
+    engine._incremental_manifest = manifest
+    engine._incremental_cutoff = manifest[-1][0]

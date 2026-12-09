@@ -1,5 +1,5 @@
 # Runtime dependencies for App.py and the Streamlit scanner
-# Community Cloud restart for bookmaker consensus and adaptive 1X2 evaluation.
+# Community Cloud restart for daily xG updates and dated SStats 1X2 snapshots.
 streamlit==1.68.0
 requests>=2.31,<3
 numpy>=1.24,<3

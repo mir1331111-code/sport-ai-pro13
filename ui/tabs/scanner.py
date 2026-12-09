@@ -74,7 +74,9 @@ from betting.risk import (
     KELLY_FRACTION, MIN_BET_ODDS, MAX_MARKET_STAKE_PCT,
     MAX_MATCH_EXPOSURE_PCT, MAX_DAILY_EXPOSURE_PCT, size_bet,
 )
+from betting.market_consensus import QUOTE_MAX_AGE
 from betting.market_math import blend_probability, proportional_devig
+from data.sstats import sstats_timed_1x2
 from llm.analyst import LLMRateLimitError
 from llm.deep_analysis import (
     MAX_TOP_MATCHES, build_match_dossier, analyze_top_matches,
@@ -3779,6 +3781,11 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         # complete bookmaker line. Fetch details for the whole normal daily slate
         # (107-140 matches in recent scans), with an environment/Secrets override.
         sstats_detail_calls = 0
+        timed_odds_calls = timed_odds_used = 0
+        timed_odds_limit = _runtime_int(
+            "sstats_timed_odds_max_per_scan", "SSTATS_TIMED_ODDS_MAX_PER_SCAN",
+            default=24, minimum=0,
+        )
         SSTATS_DETAIL_MAX_PER_SCAN = _runtime_int(
             "sstats_detail_max_per_scan",
             "SSTATS_DETAIL_MAX_PER_SCAN",
@@ -3947,6 +3954,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             odds_source = str(r.get("odds_source") or ("sstats" if market_odds else "no_market"))
             bookmaker_by_pick = dict(r.get("bookmaker_by_pick") or {})
             one_x_two_diagnostics = dict(r.get("one_x_two_diagnostics") or {})
+            odds_provider_updated_at = None
             if market_odds and odds_source in {"", "no_market", "model_only"}:
                 odds_source = "sstats"
             total_market_odds = dict(r.get("total_market_odds") or {})
@@ -4100,6 +4108,30 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                                 btts_odds_source = "sstats"
                             if detailed.get("stat_market_odds"):
                                 extra_market_source = "sstats"
+
+                    event_id = str(r.get("sstats_event_id") or api_context.get("sstats_event_id") or "").strip()
+                    if (
+                        sstats_key and re.fullmatch(r"[a-zA-Z0-9]{8}", event_id) and kickoff_local
+                        and timedelta(0) < kickoff_local - model_forecast_at <= timedelta(hours=48)
+                        and timed_odds_calls < timed_odds_limit
+                    ):
+                        timed_odds_calls += 1
+                        timed_line = sstats_timed_1x2(event_id, sstats_key)
+                        if timed_line:
+                            updated = _observed_time(timed_line.get("odds_provider_updated_at"))
+                            received = _observed_time(timed_line.get("odds_received_at"))
+                            now_odds = datetime.now(timezone.utc)
+                            if (
+                                updated and received and updated <= received <= now_odds < kickoff_local
+                                and now_odds - updated <= QUOTE_MAX_AGE
+                            ):
+                                market_odds = {pick: timed_line[pick] for pick in ("П1", "X", "П2")}
+                                bookmaker_by_pick.update(timed_line["bookmaker_by_pick"])
+                                quote_received_at.update(dict.fromkeys(market_odds, received.isoformat()))
+                                one_x_two_diagnostics = timed_line["one_x_two_diagnostics"]
+                                odds_provider_updated_at = updated.isoformat()
+                                odds_source = "sstats"
+                                timed_odds_used += 1
 
                     # If no provider has a verified line, leave odds empty.
 
@@ -4441,6 +4473,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 "model_forecast_at": model_forecast_at.isoformat(),
                 "market_forecast_at": datetime.now(scan_timezone).isoformat(),
                 "odds_received_at_by_pick": quote_received_at,
+                "odds_provider_updated_at": odds_provider_updated_at,
                 "learning_decision": learning_preview,
                 "over": P["over"], "btts": P["btts"],
                 "odds_source": odds_source,
@@ -4546,6 +4579,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         )
 
         if sstats_key:
+            logs.append(f"🕒 SStats 1X2: свежая линия со временем поставщика у {timed_odds_used} из {timed_odds_calls} проверенных матчей.")
             sstats_id_count = sum(
                 1 for row in rows
                 if isinstance(row, dict) and row.get("sstats_game_id") not in (None, "")

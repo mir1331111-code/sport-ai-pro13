@@ -18,8 +18,10 @@ from config import (
 )
 from model.engine_cache import engine_cache_fingerprint
 from data.sources import load_seasonal, season_str, parse_date
-from model.engine import Engine, _norm
+from model.engine import Engine, _norm, _row_xg_pair
 from data.team_names import normalize_team
+from data.fixture_time import app_timezone
+from model.holdout import TOP_FIVE_LEAGUES
 from model.shot_xg import enrich_history_with_shot_xg
 from model.validation_cache import select_validation_rows, validation_cache_key
 from model.training import (
@@ -116,7 +118,7 @@ def _valid_fitted_engine(candidate):
 
 
 def _promote_stable_engine_cache(candidate, stable_key, logs=None):
-    """Publish a legacy-key engine under the canonical training-only key."""
+    """Publish a fitted engine under the canonical training-only key."""
     import gzip
     import os
     import pickle
@@ -142,7 +144,7 @@ def _promote_stable_engine_cache(candidate, stable_key, logs=None):
             handle.write(packed)
         os.replace(temp_path, path)
         if logs is not None:
-            logs.append("♻️ Существующая модель перенесена на стабильный ключ обучения.")
+            logs.append("💾 Готовая модель сохранена в стабильном кэше.")
     except Exception as exc:
         if logs is not None:
             logs.append(
@@ -991,6 +993,50 @@ def has_cached_engine(
     return False
 
 
+def _refresh_recent_league_results(engine, stable_key, today, logs):
+    """Update a warm engine from the current season's five small CSVs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from model.cache_locks import get_keyed_lock
+    from model.incremental import append_recent_training_rows, recent_training_rows
+
+    league_dates = getattr(engine, "lg_hg_dates", {})
+    divisions = [division for division in TOP_FIVE_LEAGUES if league_dates.get(division)]
+    if not divisions:
+        return engine
+    shared = _shared_engine_cache()
+    lock = get_keyed_lock(shared, stable_key)
+    if not lock.acquire(blocking=False):
+        return engine
+    try:
+        with shared.setdefault("lock", threading.RLock()):
+            engine = shared.setdefault("engines", {}).get(stable_key) or engine
+            checked = shared.setdefault("recent_history_checks", {})
+        now = time.monotonic()
+        last_check = checked.get(stable_key)
+        if last_check and last_check[0] == today and now < last_check[1]:
+            return engine
+
+        season = season_str(today.year if today.month >= 7 else today.year - 1)
+        with ThreadPoolExecutor(max_workers=len(divisions)) as pool:
+            latest = list(pool.map(lambda div: load_seasonal(div, season, cache_age=24 * 3600), divisions))
+        delta = recent_training_rows(engine, {div: [rows] for div, rows in zip(divisions, latest)}, today)
+        if delta:
+            candidate = copy.deepcopy(engine)
+            append_recent_training_rows(candidate, delta)
+            _defer_market_validation(candidate, logs)
+            _promote_stable_engine_cache(candidate, stable_key, logs)
+            engine = candidate
+        checked[stable_key] = (today, now + (6 * 3600 if all(latest) else 15 * 60))
+        xg_count = sum(_row_xg_pair(row["row"])[0] is not None for row in delta)
+        logs.append(f"📈 Текущий сезон: +{len(delta)} завершённых матчей, из них {xg_count} с xG.")
+    except Exception as error:
+        logs.append(f"⚠️ Обновление текущего сезона: {type(error).__name__}. Использован последний готовый движок.")
+    finally:
+        lock.release()
+    return engine
+
+
 def _load_engine(
     matrix_n, logs, update_loader, footballapi_key="",
     footballapi_xg_rows=None, custom_historical_rows=None,
@@ -1030,12 +1076,14 @@ def _load_engine(
             stable_candidate = None
 
     if stable_candidate is not None and not refresh_history:
+        engine = _refresh_recent_league_results(
+            stable_candidate, stable_key, datetime.now(app_timezone()).date(), logs,
+        )
         logs.append(
             f"⚡ Исторический архив не перечитывался: готовая модель из кэша "
-            f"({stable_candidate.trained_n} обучающих матчей). "
-            "Для обновления истории используй отдельную кнопку в блоке архивов."
+            f"({engine.trained_n} обучающих матчей)."
         )
-        return stable_candidate
+        return engine
 
     if stable_candidate is None and not refresh_history:
         logs.append(

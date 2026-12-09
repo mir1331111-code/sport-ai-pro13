@@ -487,10 +487,13 @@ def footballapi_xg_history(
 
 
 # ============ FOOTBALL-DATA.CO.UK ============
-def load_seasonal(div: str, season: str, *, force_refresh: bool = False) -> list:
+def load_seasonal(
+    div: str, season: str, *, force_refresh: bool = False, cache_age: int | None = None,
+) -> list:
     """Load one historical CSV; normal callers reuse the durable source cache."""
     ck = f"fd_{div}_{season}"
-    cached = None if force_refresh else cache_get(ck, CACHE_TTL["seasonal"])
+    ttl = CACHE_TTL["seasonal"] if cache_age is None else cache_age
+    cached = None if force_refresh else cache_get(ck, ttl)
     if cached is not None:
         return cached if isinstance(cached, list) else []
     url = f"https://www.football-data.co.uk/mmz4281/{season}/{div}.csv"
