@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timezone
+from functools import lru_cache
+import json
+from pathlib import Path
 
 import numpy as np
 
 from betting.market_math import PRODUCTION_MODEL_WEIGHT, blend_probability
 from model.forecast_ledger import OUTCOMES, _probabilities
+from model.holdout import _canonical_league, _holdout_code_hash
 from model.walk_forward import _metrics, _paired_differences
 
 
@@ -104,6 +108,24 @@ def _blend(model: dict, market: dict, weight: float = PRODUCTION_MODEL_WEIGHT) -
     return {key: blend_probability(model[key], market[key], weight) for key in OUTCOMES}
 
 
+@lru_cache(maxsize=1)
+def _archived_calibration() -> dict:
+    """Load the historical fit only for the engine on which its inputs were generated."""
+    path = Path(__file__).with_name('calibration_archive_1x2.json')
+    try:
+        archive = json.loads(path.read_text(encoding='utf-8'))
+        if archive['engine_sha256'] != _holdout_code_hash():
+            return {}
+        return {
+            **archive,
+            'cutoff': datetime.fromisoformat(archive['training_end_exclusive']).replace(tzinfo=timezone.utc),
+            'pooled': np.asarray(archive['pooled'], dtype=float),
+            'by_league': {league: np.asarray(values, dtype=float) for league, values in archive['by_league'].items()},
+        }
+    except (OSError, KeyError, TypeError, ValueError):
+        return {}
+
+
 def evaluate_calibration_experiment(cohort: list[dict], *, league: str | None = None) -> dict:
     """Fit on already known results, then compare alternatives on the later observations."""
     rows = _eligible_observations(cohort)
@@ -117,14 +139,33 @@ def evaluate_calibration_experiment(cohort: list[dict], *, league: str | None = 
     holdout = [row for row in rows if row['forecast_at'] >= cutoff and (league is None or row['league'] == league)]
     report.update(training=len(training), evaluation=len(holdout), cutoff=boundary_date.isoformat())
     pooled = _fit(training)
-    if pooled is None or not holdout:
-        return report
-
-    by_league = {key: [] for key in {row['league'] for row in holdout if row['league']}}
-    for row in training:
-        if row['league'] in by_league:
-            by_league[row['league']].append(row)
-    league_coefficients = {key: _fit(items, prior=pooled) for key, items in by_league.items()}
+    if pooled is not None and holdout:
+        by_league = {key: [] for key in {row['league'] for row in holdout if row['league']}}
+        for row in training:
+            if row['league'] in by_league:
+                by_league[row['league']].append(row)
+        league_coefficients = {key: _fit(items, prior=pooled) for key, items in by_league.items()}
+        report['training_source'] = 'live'
+    else:
+        archive = _archived_calibration()
+        if not archive:
+            return report
+        holdout = [
+            row for row in rows
+            if row.get('model_version') == archive['model_version'] and row['forecast_at'] >= archive['cutoff']
+            and (league is None or row['league'] == league)
+        ]
+        if not holdout:
+            return report
+        pooled = archive['pooled']
+        league_coefficients = {
+            name: archive['by_league'].get(_canonical_league(name))
+            for name in {row['league'] for row in holdout}
+        }
+        report.update(
+            training_source='archive', archive_training=archive['training_matches'],
+            archive_cutoff=archive['training_end_exclusive'], evaluation=len(holdout),
+        )
     report['models_by_league'] = sum(values is not None for values in league_coefficients.values())
     records = {key: [] for key in (
         'market', 'model', 'production_blend', 'calibrated', 'calibrated_blend_25', 'calibrated_blend_default',

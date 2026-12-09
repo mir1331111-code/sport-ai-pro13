@@ -69,3 +69,22 @@ class PrematchCalibrationTests(unittest.TestCase):
         rows[0]['settled_at'] = None
         rows[1]['settled_at'] = rows[1]['kickoff_at']
         self.assertEqual(evaluate_calibration_experiment(rows)['eligible'], 3)
+
+    def test_archived_fit_uses_only_later_verified_forecasts_from_the_matching_model(self):
+        rows = self.observations()[:25]
+        for row in rows:
+            row['model_version'] = 'main-model-v14.4.19'
+        rows[0]['model_version'] = 'main-model-later-revision'
+        rows[1].update(
+            recorded_at='2024-05-22T13:00:00+00:00',
+            kickoff_at='2024-05-22T17:00:00+00:00',
+            settled_at='2024-05-22T19:00:00+00:00',
+            matchday='2024-05-22',
+        )
+        report = evaluate_calibration_experiment(rows)
+        self.assertEqual(report['eligible'], 25)
+        self.assertEqual(report['training_source'], 'archive')
+        self.assertEqual(report['evaluation'], 23)
+        self.assertGreater(report['archive_training'], 3000)
+        self.assertEqual(len(report['scores']), 6)
+        self.assertFalse(report['sufficient'])

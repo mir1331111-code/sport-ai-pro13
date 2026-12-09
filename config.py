@@ -4,7 +4,7 @@ import os
 
 APP_VERSION = "14.4.19"
 # Display-only deployment marker; deliberately excluded from model cache fingerprints.
-APP_BUILD_ID = "2026.12.09-chronological-1x2-calibration"
+APP_BUILD_ID = "2026.12.09-calibration-live-comparison"
 DATA_VERSION = 18
 
 # The favorites panel targets seven forecasts when the schedule contains them.

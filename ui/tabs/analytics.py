@@ -804,7 +804,13 @@ def _render_calibration_experiment(cohort, selected_league=None):
         "При малой выборке лиги применяется общая поправка."
     )
     report = evaluate_calibration_experiment(cohort, league=selected_league)
-    if report.get("cutoff"):
+    if report.get("training_source") == "archive":
+        st.caption(
+            f"Зафиксированная архивная калибровка · обучение на {report['archive_training']} "
+            f"матчах до {report['archive_cutoff']} · свежая проверка на {report['evaluation']} "
+            f"матчах за {report['matchdays']} игровых дней"
+        )
+    elif report.get("cutoff"):
         st.caption(
             f"Проверка с {report['cutoff']} (UTC) · "
             f"Обучение: {report['training']} матчей · Проверка: {report['evaluation']} матчей"
