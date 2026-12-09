@@ -22,7 +22,7 @@ MAX_ROWS_PER_TABLE = 1_000_000
 FORECAST_FIELDS = (
     "id", "forecast_key", "fixture_id", "kickoff_at", "forecast_at",
     "model_version", "home_team", "away_team", "league",
-    "probabilities_json", "entry_odds_json", "odds_source",
+    "probabilities_json", "entry_odds_json", "odds_source", "challenger_json",
     "xg_used", "timing_verified", "odds_received_at", "result", "home_score", "away_score",
     "closing_odds_json", "closing_odds_source", "settled_at", "created_at",
 )
@@ -197,7 +197,7 @@ def restore_audit_export_bytes(
         forecast_rows = []
         for row in forecasts:
             clean = dict(row)
-            for field in ("probabilities", "entry_odds", "closing_odds"):
+            for field in ("probabilities", "entry_odds", "closing_odds", "challenger"):
                 json_column = field + "_json"
                 if field in clean:
                     clean[json_column] = clean.pop(field)
@@ -212,7 +212,7 @@ def restore_audit_export_bytes(
             with conn:
                 forecast_count = _insert_rows(
                     conn, "forecasts", FORECAST_FIELDS, forecast_rows,
-                    json_fields=("probabilities_json", "entry_odds_json", "closing_odds_json"),
+                    json_fields=("probabilities_json", "entry_odds_json", "closing_odds_json", "challenger_json"),
                 )
                 snapshot_count = _insert_rows(
                     conn, "forecast_market_snapshots", MARKET_SNAPSHOT_FIELDS, market_snapshots,

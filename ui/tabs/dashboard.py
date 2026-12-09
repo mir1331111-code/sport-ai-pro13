@@ -34,7 +34,10 @@ from betting.risk import MIN_BET_ODDS
 from ui import theme
 from ui.cards import _LEAGUE_FLAGS
 from model.forecast_ledger import ForecastLedger
-from model.independent_forecasts import compare_forecast_rows, structured_ai_probabilities
+from model.independent_forecasts import (
+    _main_probabilities, _market_snapshot_line, _observed_time, compare_forecast_rows, structured_ai_probabilities,
+)
+from model.prematch_challenger import display_model_weight
 from model.historical_match_stats import poisson_over_probability
 
 
@@ -1916,9 +1919,20 @@ def _focus_fixtures(cards, now):
         if model is None and market is None:
             continue
         use_market = market is not None and (model is None or card.get("model_support_status") == "prior_only")
+        forecast = market if use_market else model
+        weight = None
+        if market and model and card.get("model_support_status") == "team_supported":
+            validated_weight = display_model_weight(card.get("div"), card.get("model_matrix_n"))
+            if validated_weight is not None:
+                model_at = _observed_time(card.get("model_forecast_at"))
+                raw_model = _main_probabilities(card)
+                if raw_model and model_at and model_at <= now and _market_snapshot_line(card, model_at, now):
+                    model = {OUTCOME_LABELS[key]: raw_model[key] for key in OUTCOMES}
+                    weight = validated_weight
+                    forecast = {pick: blend_probability(model[pick], market[pick], weight) for pick in picks}
         fixture = {
             "card": card, "kickoff": kickoff, "model": model, "quotes": quotes, "market": market,
-            "forecast": market if use_market else model, "market_only": use_market,
+            "forecast": forecast, "market_only": use_market, "forecast_model_weight": weight,
         }
         fixtures.setdefault(_dashboard_fixture_identity(card), fixture)
 
@@ -2083,9 +2097,12 @@ def _overview_context(card):
 
 def _overview_market(fixture):
     market, model, quotes = (fixture[key] for key in ("market", "model", "quotes"))
+    shown_weight = fixture.get("forecast_model_weight")
     blend = None
     if market and model and not fixture["market_only"]:
-        blend = {pick: blend_probability(model[pick], market[pick]) for pick in market}
+        blend = fixture["forecast"] if shown_weight is not None else {
+            pick: blend_probability(model[pick], market[pick]) for pick in market
+        }
     bookmaker = quotes["П1"]["bookmaker"] if market else ""
     comparison_header = "<th title='Вероятность без маржи букмекера'>Рынок</th>" if market else ""
     if blend:
@@ -2101,7 +2118,8 @@ def _overview_market(fixture):
         rows.append(f"<tr><th scope='row'>{pick}</th><td>{odds}</td>{market_cell}{blend_cell}</tr>")
     note = f"<p class='mc-muted'>Линия {esc(bookmaker)} · SStats</p>" if bookmaker else ""
     if blend:
-        note += f"<p class='mc-muted'>Смесь · модель {PRODUCTION_MODEL_WEIGHT:.0%} / рынок {1 - PRODUCTION_MODEL_WEIGHT:.0%}</p>"
+        weight = shown_weight if shown_weight is not None else PRODUCTION_MODEL_WEIGHT
+        note += f"<p class='mc-muted'>Смесь · модель {weight:.0%} / рынок {1 - weight:.0%}</p>"
     body = (
         "<table class='mc-market-table'><thead><tr><th>Исход</th><th>Коэф.</th>"
         f"{comparison_header}</tr></thead><tbody>{''.join(rows)}</tbody></table>{note}"
@@ -2152,6 +2170,7 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
     prices = fixture["quotes"]
     kind = (
         "Оценка по рынку" if fixture["market_only"] else
+        "С учётом линии букмекера" if fixture.get("forecast_model_weight") is not None else
         "Оценка по общим средним" if card.get("model_support_status") == "prior_only" else
         "Модельный прогноз"
     )
@@ -2175,6 +2194,9 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
         f"<h2>Прогноз 1X2 <small>{kind}</small></h2><div class='mc-picks'>{featured}</div>"
         f"<div class='mc-verdict'><span>Наиболее вероятный исход</span><b>{picks[leader]}</b></div>"
     )
+    if fixture.get("forecast_model_weight") is not None:
+        independent = " · ".join(f"{pick} {fixture['model'][pick]:.1%}" for pick in picks)
+        hero += f"<div class='mc-verdict'><span>Прогноз модели без рынка</span><b>{independent}</b></div>"
     ai_pick = _board_ai_pick(card)
     if ai_pick:
         label, probability = ai_pick
