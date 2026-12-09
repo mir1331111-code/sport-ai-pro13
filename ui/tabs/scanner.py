@@ -35,10 +35,11 @@ from model.scan_ledger import ScanLedger
 from data.sources import (load_seasonal, season_str, fdorg_matches, fdorg_match_result,
                           parse_date, tsdb_matches, espn_matches,
                           sstats_upcoming_matches, sstats_historical_matches_for_fixtures,
-                          sstats_context_enrich, sstats_odds_fixture,
+                          sstats_odds_fixture,
                           footballapi_xg_history, team_badge_url_by_id)
 from data.fixture_merge import enforce_sstats_market_card, is_sstats_market_source
 from data.scan_schedule import ScheduleUnavailable, load_scan_schedule
+from data.prematch_context import context_fixture_row, enrich_match_context, has_match_context
 from data.team_names import normalize_team
 from data.fixture_time import app_timezone, fixture_kickoff_local
 from data.context_data import (
@@ -474,15 +475,16 @@ def _render_context_comparison(card: dict) -> None:
         )
 
     # Show the source records, not just the yes/no confirmation flags.
-    home_players = (lineup.get("home") or {}).get("starting_xi") or []
-    away_players = (lineup.get("away") or {}).get("starting_xi") or []
+    predicted = api_context.get("predicted_lineup") or {}
+    home_players = ((lineup if home_xi else predicted).get("home") or {}).get("starting_xi") or []
+    away_players = ((lineup if away_xi else predicted).get("away") or {}).get("starting_xi") or []
     injuries = api_context.get("injuries") or []
     if home_players or away_players or injuries:
         with st.expander("Составы и сведения о травмах", expanded=False):
             if home_players or away_players:
                 col_home, col_away = st.columns(2)
                 with col_home:
-                    st.markdown("**Стартовый состав хозяев**")
+                    st.markdown("**Подтверждённый состав хозяев**" if home_xi else "**Ожидаемый состав хозяев**")
                     if home_players:
                         st.write(", ".join(
                             str(
@@ -494,7 +496,7 @@ def _render_context_comparison(card: dict) -> None:
                     else:
                         st.caption("Стартовый состав не опубликован.")
                 with col_away:
-                    st.markdown("**Стартовый состав гостей**")
+                    st.markdown("**Подтверждённый состав гостей**" if away_xi else "**Ожидаемый состав гостей**")
                     if away_players:
                         st.write(", ".join(
                             str(
@@ -1627,6 +1629,46 @@ def _attach_top_analysis(card, analysis, fixture_id, ai_status, received_at):
         card["deep_analysis_browser_search"] = False
 
 
+def refresh_prematch_card(card, kickoff, now):
+    """Recheck the open match card without rescanning or retraining."""
+    if not timedelta(seconds=20) < kickoff - now <= timedelta(minutes=90):
+        return
+    old = card.get("api_context") or {}
+    if (old.get("lineup") or {}).get("is_confirmed") and (old.get("referee") or {}).get("is_confirmed"):
+        return
+
+    sstats_key = _runtime_secret("sstats_api_key_input", "SSTATS_API_KEY", "sstats_api_key")
+    fdorg_token = _runtime_secret("fdorg_token_input", "FDORG_TOKEN", "fdorg_token")
+    if not ((sstats_key and card.get("sstats_game_id")) or (fdorg_token and card.get("fdorg_match_id"))):
+        return
+    key = fixture_row_key(card.get("home_team"), card.get("away_team"), card.get("date_iso"))
+    attempts = st.session_state.setdefault("_prematch_context_attempts", {})
+    previous = attempts.get(key)
+    if previous and now - previous < timedelta(minutes=4):
+        return
+    attempts[key] = now
+
+    try:
+        contexts, _ = enrich_match_context(
+            [context_fixture_row(card)], sstats_key, fdorg_token,
+            now=now, max_injury_checks=1, max_lineup_checks=1,
+        )
+        fresh = contexts.get(key) or {}
+        if not has_match_context(fresh):
+            return
+        merged = merge_context_snapshots(old, fresh)
+        card["api_context"] = merged
+        card["context_quality"] = assess_context_quality(merged)
+        card["sstats_event_id"] = merged.get("sstats_event_id") or card.get("sstats_event_id")
+        ContextStore(DB_FILE).record_snapshot(
+            fixture_id="|".join(key), kickoff_at=kickoff.isoformat(),
+            observed_at=merged["timestamp"], context=merged, data_source=merged["provider"],
+        )
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        # Optional context does not interrupt the displayed pre-match forecast.
+        return
+
+
 def render_ai_refresh(data, candidates, *, button_key):
     """Refresh selected AI dossiers and append their real pre-match probabilities."""
     now = datetime.now(app_timezone())
@@ -1647,21 +1689,15 @@ def render_ai_refresh(data, candidates, *, button_key):
     model = str(meta.get("llm_model") or "")
     api_key = _provider_api_key(provider)
     sstats_key = _runtime_secret("sstats_api_key_input", "SSTATS_API_KEY", "sstats_api_key")
-    context_rows = [{
-        "Date": f"{card.get('date_iso', '')} {card.get('time', '')}".strip(),
-        "date_iso": card.get("date_iso"), "kickoff_utc": card.get("kickoff_utc"),
-        "HomeTeam": card.get("home_team"), "AwayTeam": card.get("away_team"),
-        "sstats_game_id": card["sstats_game_id"],
-    } for card in selected if card.get("sstats_game_id")]
+    fdorg_token = _runtime_secret("fdorg_token_input", "FDORG_TOKEN", "fdorg_token")
+    context_rows = [context_fixture_row(card) for card in selected]
     contexts = {}
     with st.spinner("Проверяю доступные сведения и запрашиваю независимый разбор…"):
-        if api_key and sstats_key and context_rows:
+        if api_key and (sstats_key or fdorg_token) and context_rows:
             try:
-                contexts, _ = sstats_context_enrich(
-                    context_rows, sstats_key, date_from=now.date().isoformat(),
-                    date_to=max((row.get("date_iso") or now.date().isoformat()) for row in context_rows),
+                contexts, _ = enrich_match_context(
+                    context_rows, sstats_key, fdorg_token,
                     now=now, max_injury_checks=MAX_TOP_MATCHES, max_lineup_checks=MAX_TOP_MATCHES,
-                    timezone_offset=round(now.utcoffset().total_seconds() / 3600),
                 )
             except Exception:
                 contexts = {}
@@ -1672,8 +1708,11 @@ def render_ai_refresh(data, candidates, *, button_key):
             if kickoff <= datetime.now(now.tzinfo):
                 continue
             fixture_key = fixture_row_key(card.get("home_team"), card.get("away_team"), card.get("date_iso"))
+            current_context = merge_context_snapshots(
+                card.get("deep_analysis_context"), card.get("api_context"),
+            )
             card["deep_analysis_context"] = merge_context_snapshots(
-                card.get("deep_analysis_context") or card.get("api_context") or {},
+                current_context,
                 contexts.get(fixture_key) or {},
             )
             dossier = build_match_dossier(card)
@@ -3721,25 +3760,21 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         )
         context_by_fixture = {}
         context_store = None
-        if sstats_key:
+        if sstats_key or token:
             try:
                 context_store = ContextStore(DB_FILE)
             except Exception as exc:
                 logs.append(f"⚠️ Context DB недоступна ({type(exc).__name__}); live-скан продолжается.")
             try:
-                context_by_fixture, context_logs = sstats_context_enrich(
-                    rows, sstats_key,
-                    date_from=today_date.isoformat(),
-                    date_to=(today_date + timedelta(days=days - 1)).isoformat(),
-                    now=datetime.now(scan_timezone),
-                    timezone_offset=int(round(scan_now.utcoffset().total_seconds() / 3600)) if scan_now.utcoffset() else 0,
+                context_by_fixture, context_logs = enrich_match_context(
+                    rows, sstats_key, token, now=datetime.now(scan_timezone),
                 )
                 logs.extend(context_logs)
             except Exception as exc:
                 logs.append(f"⚠️ SStats context: {type(exc).__name__}; Base-прогнозы сохраняются.")
         else:
             logs.append(
-                "🔒 SStats не настроен: контекст недоступен; Strong/Value остаются заблокированы."
+                "🔒 Источники предматчевого контекста не настроены; доступен базовый прогноз."
             )
 
         from model.holdout import load_fixed_holdout_gate_status
@@ -3909,7 +3944,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             api_context = context_by_fixture.get(
                 fixture_row_key(h_en, a_en, d.strftime("%Y-%m-%d")), {}
             )
-            if context_store is not None and api_context:
+            if context_store is not None and has_match_context(api_context):
                 try:
                     stable_context_key = fixture_row_key(
                         h_en, a_en, d.strftime("%Y-%m-%d")
@@ -3922,9 +3957,9 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                         ),
                         observed_at=str(api_context.get("timestamp") or ""),
                         context=api_context,
-                        data_source="sstats",
+                        data_source=api_context["provider"],
                     )
-                except (TypeError, ValueError, OSError) as exc:
+                except (TypeError, ValueError, OSError, sqlite3.Error) as exc:
                     logs.append(f"⚠️ Context snapshot не сохранён: {type(exc).__name__}")
             context_quality = assess_context_quality(api_context)
             context_forecasts = context_probabilities(
@@ -4503,7 +4538,8 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 "asian_handicap_forecasts": asian_handicap_forecasts,
                 "api_football_fixture_id": None,
                 "sstats_game_id": r.get("sstats_game_id"),
-                "sstats_event_id": api_context.get("sstats_event_id"),
+                "sstats_event_id": api_context.get("sstats_event_id") or r.get("sstats_event_id"),
+                "fdorg_match_id": r.get("fdorg_match_id"),
                 "api_context": api_context,
                 "context_quality": context_quality,
                 "context_forecasts": context_forecasts,
@@ -4707,37 +4743,18 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             # Re-check SStats context specifically for the seven selected matches.
             # This gives priority candidates their own injury/lineup/referee lookups
             # even when the general scan hit its broader provider-call caps.
-            priority_rows = []
-            for item in top_match_items:
-                card = item["card"]
-                if card.get("sstats_game_id") in (None, ""):
-                    continue
-                priority_rows.append({
-                    "Date": f"{card.get('date_iso') or ''} {card.get('time') or ''}".strip(),
-                    "date_iso": card.get("date_iso"),
-                    "kickoff_utc": card.get("kickoff_utc") or "",
-                    "HomeTeam": card.get("home_team") or "",
-                    "AwayTeam": card.get("away_team") or "",
-                    "sstats_game_id": card.get("sstats_game_id"),
-                })
+            priority_rows = [context_fixture_row(item["card"]) for item in top_match_items]
 
             priority_contexts = {}
-            if sstats_key and priority_rows:
+            if (sstats_key or token) and priority_rows:
                 try:
-                    priority_contexts, priority_logs = sstats_context_enrich(
-                        priority_rows,
-                        sstats_key,
-                        date_from=today_date.isoformat(),
-                        date_to=(today_date + timedelta(days=days - 1)).isoformat(),
+                    priority_contexts, priority_logs = enrich_match_context(
+                        priority_rows, sstats_key, token,
                         # Stamp the priority re-fetch at its actual request time,
                         # not at scan start; ContextStore deduplicates fixture + observed_at.
                         now=datetime.now(scan_now.tzinfo) if scan_now.tzinfo else datetime.now(),
                         max_injury_checks=MAX_TOP_MATCHES,
                         max_lineup_checks=MAX_TOP_MATCHES,
-                        timezone_offset=(
-                            int(round(scan_now.utcoffset().total_seconds() / 3600))
-                            if scan_now.utcoffset() else 0
-                        ),
                     )
                     logs.extend(
                         "🏆 TOP SStats: " + str(line) for line in priority_logs

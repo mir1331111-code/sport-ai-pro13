@@ -149,7 +149,7 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     patch.object(scanner, "ScanLedger") as ledger,
                     patch.object(scanner, "_runtime_secret", side_effect=lambda _, key, *a: "mock" if key == "SSTATS_API_KEY" else ""),
                     patch.object(scanner, "sstats_upcoming_matches", return_value=rows) as schedule,
-                    patch.object(scanner, "sstats_context_enrich", return_value=({}, [])) as enrich,
+                    patch.object(scanner, "enrich_match_context", return_value=({}, [])) as enrich,
                     patch.object(scanner, "tsdb_matches", return_value=[]),
                     patch.object(scanner, "espn_matches", return_value=[]),
                     patch.object(scanner, "sstats_historical_matches_for_fixtures", return_value=[]) as history,
@@ -184,8 +184,9 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     self.assertEqual([row["HomeTeam"] for row in enrich.call_args.args[0]], expected)
                     self.assertEqual([call.args[0] for call in engine.predict.call_args_list], expected)
                     self.assertEqual(app.session_state["data"]["scan_meta"]["status"], "completed")
-                    start = datetime.fromisoformat(enrich.call_args.kwargs["date_from"]).date()
-                    end = datetime.fromisoformat(enrich.call_args.kwargs["date_to"]).date()
+                    scan_meta = app.session_state["data"]["scan_meta"]
+                    start = datetime.fromisoformat(scan_meta["date_from"]).date()
+                    end = datetime.fromisoformat(scan_meta["date_to_inclusive"]).date()
                     self.assertEqual((end - start).days + 1, days)
 
     def test_current_schedule_remains_visible_when_training_fails(self):

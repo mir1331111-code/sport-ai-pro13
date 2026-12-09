@@ -350,7 +350,9 @@ def _injury_rows(values: object, limit: int = 8) -> list[dict]:
             continue
         result.append({
             "player": name[:80],
-            "team": str(item.get("team_name") or "").strip()[:80] or "Команда не указана",
+            "team": str(item.get("team_name") or "").strip()[:80] or {
+                "home": "Хозяева", "away": "Гости",
+            }.get(item.get("side"), "Команда не указана"),
             "status": str(item.get("type") or "").strip()[:60],
             "reason": str(item.get("reason") or "").strip()[:100],
         })
@@ -438,6 +440,17 @@ def build_match_dossier(card: dict, favorite: dict | None = None) -> dict:
     away_confirmed = bool(away_lineup.get("confirmed"))
     referee_confirmed = bool(referee.get("is_confirmed") and referee.get("name"))
     injury_feed_confirmed = bool(context.get("injuries_is_confirmed"))
+    predicted = context.get("predicted_lineup") or {}
+    expected = {}
+    for side, confirmed in (("home", home_confirmed), ("away", away_confirmed)):
+        tentative = predicted.get(side) or {}
+        names = _player_names(tentative.get("starting_xi"))
+        if names and not confirmed:
+            expected[side] = {
+                "players": names, "source": tentative.get("source"),
+                "updated_at": tentative.get("source_updated_at"),
+                "formation": tentative.get("formation"),
+            }
 
     home_sample = int(_number(features.get("home_home_sample")) or 0)
     away_sample = int(_number(features.get("away_away_sample")) or 0)
@@ -512,14 +525,19 @@ def build_match_dossier(card: dict, favorite: dict | None = None) -> dict:
             "lineup": {
                 "home_confirmed": home_confirmed,
                 "home_players": home_names,
+                "home_source": home_lineup.get("source"),
                 "away_confirmed": away_confirmed,
                 "away_players": away_names,
+                "away_source": away_lineup.get("source"),
             },
+            "expected_lineup": expected,
+            "reported_absences": _injury_rows(context.get("lineup_absences")),
             "injury_feed_confirmed": injury_feed_confirmed,
             "injuries_listed": injuries,
             "referee": {
                 "confirmed": referee_confirmed,
                 "name": str(referee.get("name") or "")[:100] if referee_confirmed else None,
+                "source": referee.get("source"),
                 "historical_cards": ref_stats_clean if referee_confirmed else {"available": False},
             },
         },
@@ -534,7 +552,7 @@ def build_match_dossier(card: dict, favorite: dict | None = None) -> dict:
 
 
 _DEEP_ANALYSIS_SYSTEM_PROMPT = """Ты — независимый предматчевый футбольный аналитик NEURO BET PRO.
-Тебе передают до семи матчей, фактическое досье SStats и, если доступно, свежие результаты Groq Browser Search: историю голов, venue-specific xG/xGA (если есть), историю угловых/карточек, составы, травмы и судей.
+Тебе передают до семи матчей, фактическое предматчевое досье и, если доступно, свежие результаты Groq Browser Search: историю голов, venue-specific xG/xGA (если есть), историю угловых/карточек, составы, травмы и судей.
 Для каждого матча дай самостоятельную оценку 1X2 и отдельные прогнозы рынков:
 - П1/X/П2: вероятности от 0 до 100, сумма ровно 100; independent_pick обязан совпадать с максимальной вероятностью.
 - Голы: ожидаемые голы хозяев/гостей, ТБ 1.5/2.5/3.5/4.5 и обе забьют. Используй goal history и доступную provider xG. Provider xG имеет приоритет; proxy — только отдельно помеченная оценка по агрегированным ударам, не настоящий shot-level xG.
@@ -544,6 +562,7 @@ _DEEP_ANALYSIS_SYSTEM_PROMPT = """Ты — независимый предмат
 Если для рынка нет достаточной фактической выборки, верни null для всей группы рынка. Не переноси средние одного рынка на другой. Вероятности Over должны быть монотонными: чем выше линия, тем ниже или равна вероятность.
 Если история команд неполная или отсутствует, всё равно дай осторожную оценку 1X2, но явно укажи, что статистической основы недостаточно и data_quality должно быть low. Не используй репутацию клуба, название лиги или догадки как замену истории; не создавай уверенный прогноз. Выбирай близкое к нейтральному распределение и перечисли недостающие показатели в risks.
 - составы: обязательно различай OFFICIAL XI, PREDICTED XI и NOT PUBLISHED/UNKNOWN. Только официальный стартовый XI можно называть подтверждённым; ожидаемый состав описывай как предварительный и указывай источник и дату. Не делай вид, что предполагаемый XI уже объявлен;
+- при оценке исходов учитывай изменения состава и подтверждённые потери, если их возможное влияние подтверждается переданными данными. Фамилии без данных о роли, форме или ожидаемой замене сами по себе не подтверждают ослабление команды;
 - травмы/дисквалификации: используй переданные записи SStats и найденные веб-источники, указывай источник и дату. Пустой фид или отсутствие результата поиска не доказывает отсутствие травм;
 - судья: анализируй только подтверждённое назначение и переданную статистику; имя из ненадёжной догадки не используй;
 - для сведений, найденных через Browser Search, сохраняй названия источников и URL в lineup_assessment, injury_assessment и referee_assessment;
@@ -650,7 +669,7 @@ def merge_context_snapshots(existing: object, refreshed: object) -> dict:
     merged = dict(old)
     merged.update({
         key: value for key, value in new.items()
-        if key not in {"lineup", "referee", "injuries", "injuries_is_confirmed"}
+        if key not in {"lineup", "predicted_lineup", "referee", "injuries", "injuries_is_confirmed"}
         and value not in (None, "")
     })
 
@@ -685,6 +704,11 @@ def merge_context_snapshots(existing: object, refreshed: object) -> dict:
         new_lineup.get("source_reliability") or old_lineup.get("source_reliability")
     )
     merged["lineup"] = merged_lineup
+
+    expected = dict(old.get("predicted_lineup") or {})
+    expected.update(new.get("predicted_lineup") or {})
+    if expected:
+        merged["predicted_lineup"] = expected
 
     if new.get("injuries_is_confirmed"):
         merged["injuries_is_confirmed"] = True
