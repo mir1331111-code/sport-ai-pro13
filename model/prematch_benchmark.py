@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from datetime import datetime
+from itertools import chain
 
 from betting.market_math import PRODUCTION_MODEL_WEIGHT, proportional_devig
 from model.forecast_ledger import OUTCOMES, _probabilities
@@ -19,6 +20,13 @@ LEAD_WINDOWS = (
 )
 MODEL_WEIGHTS = tuple(sorted({0.0, *MARKET_BLEND_WEIGHTS, 1.0}))
 RELIABILITY_MIN_MATCHES = 50
+ALL_LEAD_WINDOWS = "Все интервалы"
+
+
+def _keep_latest(fixtures: dict, row: dict) -> None:
+    fixture_id = row["fixture_id"]
+    if fixture_id not in fixtures or row["rank"] > fixtures[fixture_id]["rank"]:
+        fixtures[fixture_id] = row
 
 
 def prematch_cohorts(rows: list[dict]) -> dict[str, list[dict]]:
@@ -46,16 +54,21 @@ def prematch_cohorts(rows: list[dict]) -> dict[str, list[dict]]:
             continue
         hours = (kickoff - ready_at).total_seconds() / 3600
         label = next(label for bound, label in LEAD_WINDOWS if hours < bound)
-        fixtures = cohorts[label]
         fixture_id = row["fixture_id"]
-        rank = (ready_at, model_at, quote_at)
-        if fixture_id not in fixtures or rank > fixtures[fixture_id]["rank"]:
-            fixtures[fixture_id] = {
-                **row, "rank": rank, "model": model, "market": market,
-                "matchday": fixture_id.split(":", 2)[1] if fixture_id.startswith("ind:")
-                else kickoff.date().isoformat(),
-            }
+        _keep_latest(cohorts[label], {
+            **row, "rank": (ready_at, model_at, quote_at), "model": model, "market": market,
+            "matchday": fixture_id.split(":", 2)[1] if fixture_id.startswith("ind:")
+            else kickoff.date().isoformat(),
+        })
     return {label: list(fixtures.values()) for label, fixtures in cohorts.items()}
+
+
+def pooled_prematch_cohort(cohorts: dict[str, list[dict]]) -> list[dict]:
+    """Keep one latest observation per fixture across all lead windows."""
+    fixtures = {}
+    for row in chain.from_iterable(cohorts.values()):
+        _keep_latest(fixtures, row)
+    return list(fixtures.values())
 
 
 def evaluate_prematch_cohort(cohort: list[dict]) -> dict:
