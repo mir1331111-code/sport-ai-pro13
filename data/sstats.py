@@ -1501,6 +1501,7 @@ def sstats_upcoming_matches(
             ),
             "fixture_id": f"sstats:{game.get('id')}",
             "sstats_game_id": game.get("id"),
+            "sstats_event_id": str(game.get("flashId") or "").strip() or None,
             "source": "sstats",
             "odds_source": "sstats" if compact_1x2 else "no_market",
             "odds_received_at": quotes_received_at,
@@ -2935,7 +2936,7 @@ def sstats_context_enrich(
         away = str(row.get("AwayTeam") or "")
         fixture_key_value = fixture_keys[id(row)]
         ls_match = ls_by_key.get(fixture_key_value)
-        ls_id = ls_match[0] if ls_match else ""
+        ls_id = str(row.get("sstats_event_id") or "").strip() or (ls_match[0] if ls_match else "")
         linked_fixtures += int(bool(ls_id))
         referee = ls_match[1] if ls_match else ""
         context = {
@@ -3042,6 +3043,84 @@ def sstats_context_enrich(
             "составы и судьи оставлены неизвестными, без подстановки данных из другого матча."
         )
     return context_by_fixture, logs
+
+
+def _parse_sstats_timed_1x2(payload, event_id: str, received_at: datetime) -> dict | None:
+    data = _sstats_unwrap(payload)
+    if not isinstance(data, dict) or str(data.get("gameId") or "").strip() != event_id:
+        return None
+    try:
+        updated = datetime.fromisoformat(str(data.get("updated") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if updated.utcoffset() is None or updated > received_at:
+        return None
+    markets = data.get("markets")
+    if not isinstance(markets, list):
+        return None
+
+    labels = {"home": "1", "draw": "X", "away": "2", "1": "1", "x": "X", "2": "2"}
+    bookmaker_rows = []
+    for market in markets:
+        if not isinstance(market, dict) or str(market.get("bettingType") or "").upper() != "HOME_DRAW_AWAY":
+            continue
+        period = str(market.get("periodType") or "")
+        scope = str(market.get("bettingScope") or "").upper()
+        if (period, scope) not in {("3", "FULL_TIME"), ("3", ""), ("", "FULL_TIME")}:
+            continue
+        outcomes = market.get("outcomes")
+        if not isinstance(outcomes, list):
+            continue
+        selections = []
+        for outcome in outcomes:
+            if not isinstance(outcome, dict) or outcome.get("handicap") not in (None, ""):
+                continue
+            params = outcome.get("parameters")
+            params = params if isinstance(params, dict) else {}
+            raw_key = str(outcome.get("key") or "").strip().casefold()
+            keys = [
+                str(params.get(field) or "").strip().casefold()
+                for field in ("team", "winner", "selection", "position")
+            ]
+            if "=" in raw_key:
+                keys.extend(
+                    value.strip() for key, _, value in (part.partition("=") for part in raw_key.split(","))
+                    if key.strip() in {"team", "winner", "selection", "position"}
+                )
+            else:
+                keys.append(raw_key)
+            picked = {labels[key] for key in keys if key in labels}
+            if len(picked) == 1:
+                selections.append({"name": picked.pop(), "value": outcome.get("value")})
+        bookmaker_rows.append({
+            "marketName": "Full Time Result", "bookmakerName": market.get("bookmakerName"), "odds": selections,
+        })
+    result = _sstats_parse_markets(bookmaker_rows)
+    if result["one_x_two_diagnostics"]["status"] != "confirmed":
+        return None
+    result["odds_received_at"] = received_at.isoformat()
+    result["odds_provider_updated_at"] = updated.astimezone(timezone.utc).isoformat()
+    return result
+
+
+def sstats_timed_1x2(event_id, api_key: str) -> Optional[dict]:
+    """Fetch the provider's dated full-time 1X2 response for an exact Flashscore ID."""
+    event_id = str(event_id or "").strip()
+    key = str(api_key or "").strip()
+    if not key or not re.fullmatch(r"[a-zA-Z0-9]{8}", event_id):
+        return None
+    key_tag = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    cache_key = f"sstats_prematch_timed_v1_{event_id}_{key_tag}"
+    cached = cache_get(cache_key, 300)
+    if isinstance(cached, dict):
+        return cached.get("line")
+    try:
+        response = _sstats_request("Ls/GameOdds", key, params={"id": event_id}, timeout=(4, 8))
+        result = _parse_sstats_timed_1x2(response.json(), event_id, datetime.now(timezone.utc)) if response.status_code == 200 else None
+    except (requests.RequestException, ValueError, TypeError):
+        return None
+    cache_put(cache_key, {"line": result})
+    return result
 
 
 def sstats_odds_fixture(game_id, api_key: str, logs=None) -> Optional[dict]:

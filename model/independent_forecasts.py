@@ -538,6 +538,12 @@ def _market_snapshot_line(card: dict, model_at: datetime, recorded_at: datetime)
     quote_at = stamps.pop()
     if not timedelta(0) <= recorded_at - quote_at <= QUOTE_MAX_AGE or abs(model_at - quote_at) > QUOTE_MAX_AGE:
         return None
+    updated_raw = card.get("odds_provider_updated_at")
+    provider_at = _observed_time(updated_raw)
+    if updated_raw and (
+        provider_at is None or provider_at > quote_at or recorded_at - provider_at > QUOTE_MAX_AGE
+    ):
+        return None
     book = str(books["П1"]).strip()
     odds = {outcome: float(prices[pick]) for outcome, pick in zip(OUTCOMES, picks)}
     diagnostic_lines = diagnostics.get("complete_lines")
@@ -559,6 +565,7 @@ def _market_snapshot_line(card: dict, model_at: datetime, recorded_at: datetime)
         "market_context": {
             "division": str(card.get("div") or "").strip(),
             "lines": [{"bookmaker": item["bookmaker"], "odds": item["odds"]} for item in lines],
+            **({"provider_updated_at": provider_at.isoformat()} if provider_at else {}),
         } if same_response else None,
     }
 
@@ -868,7 +875,10 @@ def record_scan_forecasts(
     snapshots = [
         dict(record, recorded_at=recorded_at) for record in pending_snapshots
         if recorded_at < record["kickoff_at"]
-        and recorded_at - record["odds_received_at"] <= QUOTE_MAX_AGE
+        and recorded_at - (
+            _observed_time((record.get("market_context") or {}).get("provider_updated_at"))
+            or record["odds_received_at"]
+        ) <= QUOTE_MAX_AGE
     ]
     try:
         stats["market_snapshots_recorded"] = ledger.record_market_snapshots(snapshots)
