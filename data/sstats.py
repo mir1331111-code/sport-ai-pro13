@@ -3158,7 +3158,8 @@ def sstats_timed_1x2(event_id, api_key: str, *, reference_lines=()) -> tuple[dic
             response = _sstats_request("Ls/GameOdds", key, params={"id": event_id}, timeout=(4, 8))
             if response.status_code != 200:
                 return None, f"HTTP {response.status_code}"
-            cached = {"payload": response.json(), "received_at": datetime.now(timezone.utc).isoformat()}
+            snapshot = _sstats_unwrap(response.json())
+            cached = {"payload": {"data": snapshot}, "received_at": datetime.now(timezone.utc).isoformat()}
             cache_put(cache_key, cached)
         return _parse_sstats_timed_1x2(
             cached["payload"], event_id, datetime.fromisoformat(cached["received_at"]),
