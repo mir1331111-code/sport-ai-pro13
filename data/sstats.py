@@ -3045,19 +3045,21 @@ def sstats_context_enrich(
     return context_by_fixture, logs
 
 
-def _parse_sstats_timed_1x2(payload, event_id: str, received_at: datetime) -> dict | None:
+def _parse_sstats_timed_1x2(payload, event_id: str, received_at: datetime) -> tuple[dict | None, str]:
     data = _sstats_unwrap(payload)
-    if not isinstance(data, dict) or str(data.get("gameId") or "").strip() != event_id:
-        return None
+    if not isinstance(data, dict):
+        return None, "empty"
+    if str(data.get("gameId") or "").strip() != event_id:
+        return None, "wrong_fixture"
     try:
         updated = datetime.fromisoformat(str(data.get("updated") or "").replace("Z", "+00:00"))
     except ValueError:
-        return None
+        return None, "no_timestamp"
     if updated.utcoffset() is None or updated > received_at:
-        return None
+        return None, "invalid_timestamp"
     markets = data.get("markets")
     if not isinstance(markets, list):
-        return None
+        return None, "empty"
 
     labels = {"home": "1", "draw": "X", "away": "2", "1": "1", "x": "X", "2": "2"}
     bookmaker_rows = []
@@ -3097,30 +3099,35 @@ def _parse_sstats_timed_1x2(payload, event_id: str, received_at: datetime) -> di
         })
     result = _sstats_parse_markets(bookmaker_rows)
     if result["one_x_two_diagnostics"]["status"] != "confirmed":
-        return None
+        return None, "incomplete"
     result["odds_received_at"] = received_at.isoformat()
     result["odds_provider_updated_at"] = updated.astimezone(timezone.utc).isoformat()
-    return result
+    return result, "confirmed"
 
 
-def sstats_timed_1x2(event_id, api_key: str) -> Optional[dict]:
+def sstats_timed_1x2(event_id, api_key: str) -> tuple[dict | None, str]:
     """Fetch the provider's dated full-time 1X2 response for an exact Flashscore ID."""
     event_id = str(event_id or "").strip()
     key = str(api_key or "").strip()
     if not key or not re.fullmatch(r"[a-zA-Z0-9]{8}", event_id):
-        return None
+        return None, "no_fixture"
     key_tag = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    cache_key = f"sstats_prematch_timed_v1_{event_id}_{key_tag}"
+    cache_key = f"sstats_prematch_timed_v2_{event_id}_{key_tag}"
     cached = cache_get(cache_key, 300)
     if isinstance(cached, dict):
-        return cached.get("line")
+        return cached.get("line"), str(cached.get("status") or "empty")
     try:
         response = _sstats_request("Ls/GameOdds", key, params={"id": event_id}, timeout=(4, 8))
-        result = _parse_sstats_timed_1x2(response.json(), event_id, datetime.now(timezone.utc)) if response.status_code == 200 else None
-    except (requests.RequestException, ValueError, TypeError):
-        return None
-    cache_put(cache_key, {"line": result})
-    return result
+        status_code = response.status_code
+        if status_code != 200:
+            return None, f"HTTP {status_code}"
+        result, status = _parse_sstats_timed_1x2(response.json(), event_id, datetime.now(timezone.utc))
+    except requests.RequestException:
+        return None, "unavailable"
+    except (ValueError, TypeError):
+        return None, "provider_error"
+    cache_put(cache_key, {"line": result, "status": status})
+    return result, status
 
 
 def sstats_odds_fixture(game_id, api_key: str, logs=None) -> Optional[dict]:

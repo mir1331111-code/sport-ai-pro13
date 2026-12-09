@@ -10,6 +10,7 @@ import math
 import time
 import hashlib
 import copy
+from collections import Counter
 import threading
 import uuid
 import requests
@@ -3782,6 +3783,8 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         # (107-140 matches in recent scans), with an environment/Secrets override.
         sstats_detail_calls = 0
         timed_odds_calls = timed_odds_used = 0
+        timed_odds_status = Counter()
+        timed_odds_blocked = False
         timed_odds_limit = _runtime_int(
             "sstats_timed_odds_max_per_scan", "SSTATS_TIMED_ODDS_MAX_PER_SCAN",
             default=24, minimum=0,
@@ -4111,12 +4114,15 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
 
                     event_id = str(r.get("sstats_event_id") or api_context.get("sstats_event_id") or "").strip()
                     if (
-                        sstats_key and re.fullmatch(r"[a-zA-Z0-9]{8}", event_id) and kickoff_local
+                        sstats_key and not timed_odds_blocked and kickoff_local
+                        and model_support_status in {"team_supported", "partial_history"}
+                        and re.fullmatch(r"[a-zA-Z0-9]{8}", event_id)
                         and timedelta(0) < kickoff_local - model_forecast_at <= timedelta(hours=48)
                         and timed_odds_calls < timed_odds_limit
                     ):
                         timed_odds_calls += 1
-                        timed_line = sstats_timed_1x2(event_id, sstats_key)
+                        timed_line, timed_status = sstats_timed_1x2(event_id, sstats_key)
+                        timed_odds_blocked = timed_status in {"HTTP 401", "HTTP 403", "HTTP 429"}
                         if timed_line:
                             updated = _observed_time(timed_line.get("odds_provider_updated_at"))
                             received = _observed_time(timed_line.get("odds_received_at"))
@@ -4132,6 +4138,9 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                                 odds_provider_updated_at = updated.isoformat()
                                 odds_source = "sstats"
                                 timed_odds_used += 1
+                            else:
+                                timed_status = "stale" if updated and now_odds - updated > QUOTE_MAX_AGE else "timing"
+                        timed_odds_status[timed_status] += 1
 
                     # If no provider has a verified line, leave odds empty.
 
@@ -4580,6 +4589,16 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
 
         if sstats_key:
             logs.append(f"🕒 SStats 1X2: свежая линия со временем поставщика у {timed_odds_used} из {timed_odds_calls} проверенных матчей.")
+            if timed_odds_status:
+                labels = {
+                    "confirmed": "принято", "stale": "снимок старше 30 мин", "timing": "вне предматчевого окна",
+                    "empty": "нет снимка", "incomplete": "нет полной линии основного времени",
+                    "no_timestamp": "нет времени сохранения", "invalid_timestamp": "невалидное время сохранения",
+                    "wrong_fixture": "другой матч", "unavailable": "сбой соединения", "provider_error": "ошибка API",
+                }
+                logs.append("🕒 SStats GameOdds: " + " · ".join(
+                    f"{labels.get(status, status)}={count}" for status, count in timed_odds_status.items()
+                ))
             sstats_id_count = sum(
                 1 for row in rows
                 if isinstance(row, dict) and row.get("sstats_game_id") not in (None, "")
