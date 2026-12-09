@@ -23,6 +23,7 @@ from betting.gate_report import (
     render_near_misses_html, render_status_legend,
 )
 from betting.market_ranking import is_strong_model_1x2, market_forecast_summary, rank_market_forecasts
+from betting.market_consensus import QUOTE_MAX_AGE, bookmaker_lines, market_consensus
 from betting.market_math import PRODUCTION_MODEL_WEIGHT, blend_probability, proportional_devig
 from data.fixture_merge import is_sstats_market_source
 from data.fixture_time import app_timezone, fixture_kickoff_local
@@ -1921,18 +1922,24 @@ def _focus_fixtures(cards, now):
         use_market = market is not None and (model is None or card.get("model_support_status") == "prior_only")
         forecast = market if use_market else model
         weight = None
-        if market and model and card.get("model_support_status") == "team_supported":
+        quote_at = _observed_time((card.get("odds_received_at_by_pick") or {}).get("П1"))
+        quote_age = (now - quote_at) if quote_at and quote_at <= now else None
+        model_at = _observed_time(card.get("model_forecast_at"))
+        line = _market_snapshot_line(card, model_at, now) if market and model_at and model_at <= now else None
+        context = (line or {}).get("market_context")
+        consensus = market_consensus(bookmaker_lines(context["lines"])) if context else None
+        if market and model and line and card.get("model_support_status") == "team_supported":
             validated_weight = display_model_weight(card.get("div"), card.get("model_matrix_n"))
             if validated_weight is not None:
-                model_at = _observed_time(card.get("model_forecast_at"))
                 raw_model = _main_probabilities(card)
-                if raw_model and model_at and model_at <= now and _market_snapshot_line(card, model_at, now):
+                if raw_model:
                     model = {OUTCOME_LABELS[key]: raw_model[key] for key in OUTCOMES}
                     weight = validated_weight
                     forecast = {pick: blend_probability(model[pick], market[pick], weight) for pick in picks}
         fixture = {
             "card": card, "kickoff": kickoff, "model": model, "quotes": quotes, "market": market,
             "forecast": forecast, "market_only": use_market, "forecast_model_weight": weight,
+            "quote_age": quote_age, "consensus": consensus,
         }
         fixtures.setdefault(_dashboard_fixture_identity(card), fixture)
 
@@ -2098,8 +2105,10 @@ def _overview_context(card):
 def _overview_market(fixture):
     market, model, quotes = (fixture[key] for key in ("market", "model", "quotes"))
     shown_weight = fixture.get("forecast_model_weight")
+    consensus = fixture.get("consensus")
+    quote_age = fixture.get("quote_age")
     blend = None
-    if market and model and not fixture["market_only"]:
+    if market and model and not fixture["market_only"] and quote_age is not None and quote_age <= QUOTE_MAX_AGE:
         blend = fixture["forecast"] if shown_weight is not None else {
             pick: blend_probability(model[pick], market[pick]) for pick in market
         }
@@ -2107,16 +2116,31 @@ def _overview_market(fixture):
     comparison_header = "<th title='Вероятность без маржи букмекера'>Рынок</th>" if market else ""
     if blend:
         comparison_header += "<th>Смесь</th>"
+    if consensus:
+        comparison_header += "<th title='Медиана вероятностей без маржи'>Консенсус</th>"
     rows = []
-    for pick in OUTCOME_LABELS.values():
+    for key, pick in OUTCOME_LABELS.items():
         quote = quotes.get(pick)
         odds = f"{quote['odds']:.2f}" if quote else "—"
         if quote and quote["bookmaker"] and not bookmaker:
             odds += f"<small>{esc(quote['bookmaker'])}</small>"
         market_cell = f"<td>{market[pick]:.1%}</td>" if market else ""
         blend_cell = f"<td><strong>{blend[pick]:.1%}</strong></td>" if blend else ""
-        rows.append(f"<tr><th scope='row'>{pick}</th><td>{odds}</td>{market_cell}{blend_cell}</tr>")
+        consensus_cell = f"<td>{consensus['probabilities'][key]:.1%}</td>" if consensus else ""
+        rows.append(f"<tr><th scope='row'>{pick}</th><td>{odds}</td>{market_cell}{blend_cell}{consensus_cell}</tr>")
     note = f"<p class='mc-muted'>Линия {esc(bookmaker)} · SStats</p>" if bookmaker else ""
+    if market:
+        if quote_age is None:
+            age_label = "Время получения линии неизвестно"
+        else:
+            minutes = int(quote_age.total_seconds() // 60)
+            age_label = f"Получено {minutes} мин назад"
+            if quote_age > QUOTE_MAX_AGE:
+                age_label += " · снимок устарел"
+        note += f"<p class='mc-muted'>{age_label}</p>"
+    if consensus:
+        spread = 100 * consensus["spread"]
+        note += f"<p class='mc-muted'>Консенсус · букмекеров {consensus['books']} · разброс до {spread:.1f} п.п.</p>"
     if blend:
         weight = shown_weight if shown_weight is not None else PRODUCTION_MODEL_WEIGHT
         note += f"<p class='mc-muted'>Смесь · модель {weight:.0%} / рынок {1 - weight:.0%}</p>"

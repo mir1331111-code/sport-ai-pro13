@@ -84,7 +84,7 @@ from llm.deep_analysis import (
 from model.independent_forecasts import (
     historical_features, historical_xg_features, record_independent_ai_forecasts,
     record_scan_forecasts, parse_llm_probabilities, build_ai_crosscheck,
-    _fixture_identity as forecast_fixture_identity,
+    _fixture_identity as forecast_fixture_identity, _observed_time,
 )
 from ui.cards import (render_verdict_card, translate_team,
                       parse_card_date, day_label, render_fixture_header)
@@ -3997,11 +3997,18 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                             }
                             detailed_bookmakers = detailed.get("bookmaker_by_pick") or {}
                             detailed_diagnostic = detailed.get("one_x_two_diagnostics") or {}
+                            compact_at = _observed_time(quote_received_at.get("П1"))
+                            detailed_at = _observed_time(detailed.get("odds_received_at"))
+                            current_is_newer = (
+                                one_x_two_diagnostics.get("status") == "confirmed" and compact_at is not None
+                                and (detailed_at is None or compact_at > detailed_at)
+                            )
                             # Never maximize each outcome independently: that would
                             # stitch prices from different books into a fake 1X2 line.
                             # Replace compact quotes only with one confirmed named line.
                             if (
                                 detailed_diagnostic.get("status") == "confirmed"
+                                and not current_is_newer
                                 and all(key in detailed_1x2 for key in ("П1", "X", "П2"))
                                 and all(detailed_bookmakers.get(key) for key in ("П1", "X", "П2"))
                                 and len({

@@ -61,8 +61,12 @@ class PrematchChallengerTests(unittest.TestCase):
             "model_forecast_at": self.observed.isoformat(), "model_matrix_n": 12,
             "match": "Home — Away", "league": "English Premier League", "div": "E0",
             "p1": 0.5, "px": 0.3, "p2": 0.2, "model_support_status": "team_supported",
-            "odds_source": "SStats", "one_x_two_diagnostics": {"status": "confirmed"},
+            "odds_source": "SStats",
             "market_odds": {"П1": 1.7, "X": 4.0, "П2": 5.0},
+            "one_x_two_diagnostics": {"status": "confirmed", "complete_lines": [
+                {"bookmaker": "Book", "quotes": {"П1": 1.7, "X": 4.0, "П2": 5.0}},
+                {"bookmaker": "Second Book", "quotes": {"П1": 1.9, "X": 3.8, "П2": 4.5}},
+            ]},
             "bookmaker_by_pick": dict.fromkeys(("П1", "X", "П2"), "Book"),
             "odds_received_at_by_pick": dict.fromkeys(("П1", "X", "П2"), self.observed.isoformat()),
         }
@@ -70,7 +74,12 @@ class PrematchChallengerTests(unittest.TestCase):
         fixture = next(iter(_focus_fixtures([card], now).values()))
         self.assertEqual(fixture["forecast_model_weight"], 0.25)
         self.assertAlmostEqual(fixture["forecast"]["П1"], 0.25 * 0.5 + 0.75 * fixture["market"]["П1"])
-        self.assertIn("Прогноз модели без рынка", _overview_match(fixture, []))
+        html = _overview_match(fixture, [])
+        self.assertIn("Прогноз модели без рынка", html)
+        self.assertIn("Консенсус · букмекеров 2", html)
+        stale, = _focus_fixtures([card], now + timedelta(minutes=31)).values()
+        self.assertEqual(stale["forecast"], stale["model"])
+        self.assertIn("снимок устарел", _overview_match(stale, []))
         for changed in (
             {**card, "div": "E1"},
             {**card, "market_odds": {"П1": 1.7, "X": 4.0}},

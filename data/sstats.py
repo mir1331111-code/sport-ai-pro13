@@ -183,6 +183,7 @@ def _sstats_parse_markets(odds_payload):
     }
     bookmaker_by_pick = {}
     one_x_two_by_book = {}
+    complete_by_book = {}
 
     def _record(selection, odd, bookmaker, group=None):
         target = prices[group] if group else prices
@@ -225,6 +226,8 @@ def _sstats_parse_markets(odds_payload):
         if not isinstance(price_rows, list):
             continue
 
+        full_time_1x2 = _is_full_time_1x2(market_name)
+        market_quotes = {}
         for price_row in price_rows:
             if not isinstance(price_row, dict):
                 continue
@@ -244,7 +247,7 @@ def _sstats_parse_markets(odds_payload):
                 continue
 
             # Only a named full-time 1X2 market qualifies; plain "winner" is ambiguous.
-            if _is_full_time_1x2(market_name):
+            if full_time_1x2:
                 selection = None
                 label_key = _market_key(label)
                 if (
@@ -265,6 +268,7 @@ def _sstats_parse_markets(odds_payload):
                 if selection:
                     book_key = str(bookmaker or "").strip()
                     one_x_two_by_book.setdefault(book_key, {}).setdefault(selection, []).append(odd)
+                    market_quotes.setdefault(selection, set()).add(odd)
                 continue
 
             # Both teams to score.
@@ -375,6 +379,16 @@ def _sstats_parse_markets(odds_payload):
                     continue
                 _record(key, odd, bookmaker, "asian_handicap_market_odds")
 
+        # A consensus observation must be a complete market row from this response.
+        # Conflicting outcomes or alternate rows without update times are ambiguous.
+        book_name = str(bookmaker or "").strip()
+        picks = ("П1", "X", "П2")
+        if book_name and all(len(market_quotes.get(pick, ())) == 1 for pick in picks):
+            triplet = tuple(next(iter(market_quotes[pick])) for pick in picks)
+            if all(1.01 < odd <= 100 for odd in triplet) and 0.85 <= sum(1 / odd for odd in triplet) <= 1.35:
+                name, lines = complete_by_book.setdefault(_book_key(book_name), (book_name, set()))
+                lines.add(triplet)
+
     result = {
         "total_market_odds": {},
         "total_market_book_count": {},
@@ -390,7 +404,13 @@ def _sstats_parse_markets(odds_payload):
 
     # Preserve raw feed evidence for diagnostics, but publish a market line only
     # when all three outcomes belong to one named bookmaker and pass the sanity gate.
-    complete_lines = []
+    complete_lines = [
+        (sum(1 / odd for odd in triplet), name, dict(zip(("П1", "X", "П2"), triplet)))
+        for name, lines in complete_by_book.values()
+        if len(lines) == 1
+        for triplet in lines
+    ]
+    complete_lines.sort(key=lambda item: (item[0], _book_key(item[1])))
     diagnostic_books = []
     anonymous_complete = []
     invalid_complete = []
@@ -418,13 +438,9 @@ def _sstats_parse_markets(odds_payload):
             invalid_complete.append(diagnostic_books[-1])
         elif not str(book or "").strip():
             anonymous_complete.append(diagnostic_books[-1])
-        else:
-            complete_lines.append((implied_sum, str(book).strip(), line))
 
     if complete_lines:
-        _, selected_book, selected_line = min(
-            complete_lines, key=lambda item: (item[0], item[1].casefold())
-        )
+        _, selected_book, selected_line = complete_lines[0]
         result.update(selected_line)
         result["bookmaker_by_pick"] = {
             pick: selected_book for pick in ("П1", "X", "П2")
@@ -443,11 +459,10 @@ def _sstats_parse_markets(odds_payload):
             "Все три исхода присутствуют, но источник не указал букмекера. "
             "Линию нельзя надёжно подтвердить или использовать для de-vig."
         )
-    elif partial_books:
+    elif partial_books or one_x_two_by_book:
         status = "partial"
         reason = (
-            "SStats прислал только часть исходов 1X2; недостающие котировки "
-            "не заполняются ценами других букмекеров."
+            "SStats не прислал однозначную полную линию П1/X/П2 одного букмекера."
         )
     else:
         status = "missing"
@@ -458,6 +473,9 @@ def _sstats_parse_markets(odds_payload):
         "reason": reason,
         "quotes_by_bookmaker": diagnostic_books[:8],
         "complete_bookmaker_count": len(complete_lines),
+        "complete_lines": [
+            {"bookmaker": book, "quotes": line} for _, book, line in complete_lines[:12]
+        ],
         "available_market_names": [],
     }
 
@@ -1360,7 +1378,7 @@ def sstats_upcoming_matches(
     horizon = max(1, min(30, int(days or 3)))
     end_date = now.date() + timedelta(days=horizon)
     cache_key = (
-        f"sstats_upcoming_v8_{now.date().isoformat()}_{horizon}_"
+        f"sstats_upcoming_v9_{now.date().isoformat()}_{horizon}_"
         f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
     )
     cached = None if force_refresh else cache_get(cache_key, 900)
@@ -1535,6 +1553,8 @@ def sstats_upcoming_matches(
         incoming_confirmed = incoming_diag.get("status") == "confirmed"
         if incoming_confirmed and not current_confirmed:
             current["market_odds"] = dict(row.get("market_odds") or {})
+            current["odds_source"] = row["odds_source"]
+            current["odds_received_at"] = row["odds_received_at"]
             current["bookmaker_by_pick"] = dict(row.get("bookmaker_by_pick") or {})
             current["one_x_two_diagnostics"] = incoming_diag
         elif not current_confirmed and status_rank.get(incoming_diag.get("status"), 0) > status_rank.get(
@@ -3030,7 +3050,7 @@ def sstats_odds_fixture(game_id, api_key: str, logs=None) -> Optional[dict]:
     if not key or game_id in (None, ""):
         return None
     cache_key = (
-        f"sstats_full_odds_v7_{game_id}_"
+        f"sstats_full_odds_v8_{game_id}_"
         f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
     )
     cached = cache_get(cache_key, 1800)
