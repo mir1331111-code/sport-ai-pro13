@@ -132,7 +132,12 @@ class PlayerAuditTests(unittest.TestCase):
             })
         contexts.append({**contexts[-1], "observed_at": contexts[-1]["kickoff_at"]})
         with patch("model.player_context_audit.MIN_FIT_MATCHES", 12), patch("model.player_context_audit.MIN_OUTCOME_MATCHES", 2):
-            report = evaluate_player_context(forecasts, contexts)
+            # ContextStore.snapshots returns decoded payloads.
+            saved_contexts = [
+                {**{key: value for key, value in row.items() if key != "payload_json"},
+                 "payload": json.loads(row["payload_json"])} for row in contexts
+            ]
+            report = evaluate_player_context(forecasts, saved_contexts)
         self.assertEqual(report["lineups"], 36)
         self.assertEqual(report["pairs"], 33)
         self.assertGreater(report["test"], 0)

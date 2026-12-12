@@ -29,6 +29,7 @@ from model.prematch_calibration import (
     MIN_EVALUATION_DAYS, MIN_EVALUATION_MATCHES, MIN_FIT_MATCHES, evaluate_calibration_experiment,
 )
 from model.player_context_audit import evaluate_player_context
+from model.opponent_form import form_archive_report
 from storage import sqlite_store as db
 
 
@@ -1217,6 +1218,37 @@ def _render_player_ablation(forecasts, store):
         _render_paired_scores(report["scores"], names, "базовой модели")
 
 
+def _render_opponent_form():
+    with st.expander("Форма с учётом силы соперников · проверка"):
+        report = form_archive_report()
+        if not report:
+            st.info("Архив проверки временно недоступен.")
+            return
+        st.caption(
+            "Учитываются последние пять завершённых матчей. Победа над сильной командой даёт больший вклад, "
+            "поскольку результат сопоставляется с ожиданием по рейтингу Elo до матча."
+        )
+        comparison = []
+        for season, item in report["holdout"].items():
+            for arm, scores in item["scores"].items():
+                comparison.append({
+                    "Период": "Всего" if season == "total" else season,
+                    "Вариант": "Основная модель" if arm == "base" else "С поправкой на форму",
+                    "Матчи": item["matches"], "Точность 1X2": f"{scores['accuracy']:.1%}",
+                    "Brier": round(scores["brier"], 4), "Log Loss": round(scores["log_loss"], 4),
+                })
+        st.dataframe(comparison, hide_index=True, width="stretch")
+        paired = report["holdout"]["total"]["paired"]
+        log_loss = paired["differences"]["log_loss"]
+        brier = paired["differences"]["brier"]
+        bounds = paired["confidence_intervals_95"]["log_loss"]
+        st.caption(
+            f"Разница Log Loss к базе {log_loss:+.4f} · 95% интервал {bounds['low']:+.4f} … {bounds['high']:+.4f}. "
+            f"Разница Brier {brier:+.4f}. В карточке форма показана справочно."
+        )
+        st.markdown("[Архив Football-Data](https://www.football-data.co.uk/data.php)")
+
+
 def render_model_lab(matrix_n=12):
     from storage.context_store import ContextStore
 
@@ -1251,6 +1283,7 @@ def render_model_lab(matrix_n=12):
         return
     all_forecasts = ledger.rows(model_version=active_version)
     _render_league_reliability(all_forecasts)
+    _render_opponent_form()
     try:
         _render_player_ablation(all_forecasts, ContextStore(DB_FILE))
     except (OSError, sqlite3.Error, ValueError):

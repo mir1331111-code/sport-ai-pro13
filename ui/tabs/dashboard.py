@@ -26,6 +26,7 @@ from betting.gate_report import (
 from betting.market_ranking import is_strong_model_1x2, market_forecast_summary, rank_market_forecasts
 from betting.market_consensus import QUOTE_MAX_AGE, bookmaker_lines, market_consensus
 from betting.market_math import PRODUCTION_MODEL_WEIGHT, blend_probability, proportional_devig
+from data.context_data import fixture_row_key
 from data.fixture_merge import is_sstats_market_source
 from data.fixture_time import app_timezone, fixture_kickoff_local
 from config import (
@@ -36,13 +37,18 @@ from betting.risk import MIN_BET_ODDS
 from ui import theme
 from ui.cards import _LEAGUE_FLAGS
 from model.forecast_ledger import ForecastLedger
+from model.forecast_quality import FAVORITE_RELIABILITY_MIN, favorite_bucket, match_league_reliability
+from model.holdout import TOP_FIVE_LEAGUES
 from model.independent_forecasts import (
-    _main_probabilities, _market_snapshot_line, _observed_time, compare_forecast_rows, structured_ai_probabilities,
+    _main_probabilities, _market_snapshot_line, _observed_time, _valid_probabilities,
+    compare_forecast_rows, structured_ai_probabilities,
 )
+from model.opponent_form import live_opponent_form
 from model.prematch_challenger import display_model_weight
 from model.prematch_refresh import PICKS as MARKET_PICKS, PROVIDER_BLOCKS, recent_refreshes, refresh_market_lines
 from model.prematch_selection import SELECTION_LABEL, qualifying_favorite, verified_selection_line
 from model.historical_match_stats import poisson_over_probability
+from storage.context_store import ContextStore
 
 
 OUTCOMES = ("H", "D", "A")
@@ -1942,6 +1948,18 @@ def _focus_fixtures(cards, now, refreshes=None):
         age_stamp = provider_at if valid_provider_time else quote_at
         quote_age = now - age_stamp if age_stamp and age_stamp <= now else None
         model_at = update["model_at"] if use_refresh else _observed_time(card.get("model_forecast_at"))
+        raw_model = _main_probabilities(card)
+        current_calculated = quote_at if use_market else _observed_time(card.get("model_forecast_at"))
+        context_pair = card.get("context_forecasts") or {}
+        context_stamp = _observed_time((card.get("api_context") or {}).get("timestamp"))
+        adjusted = (
+            _valid_probabilities(context_pair.get("Context"))
+            if not use_market and raw_model and context_pair.get("adjustment_applied")
+            and context_stamp and context_stamp <= now < kickoff else None
+        )
+        if adjusted:
+            model = forecast = {OUTCOME_LABELS[key]: adjusted[key] for key in OUTCOMES}
+            current_calculated = max(filter(None, (current_calculated, context_stamp)))
         line = _market_snapshot_line(
             card, model_at, now, reuse_baseline=bool(use_refresh),
         ) if market and model_at and model_at <= now else None
@@ -1951,7 +1969,7 @@ def _focus_fixtures(cards, now, refreshes=None):
         verified_quotes = None
         selection_summary = None
         verified_until = None
-        if line and context and _main_probabilities(card) is not None:
+        if line and context and raw_model is not None:
             verified = verified_selection_line(
                 context=context, bookmaker=line["bookmaker"], odds=line["odds"],
                 kickoff=kickoff, observed_at=now, provider_updated_at=provider_at,
@@ -1967,16 +1985,17 @@ def _focus_fixtures(cards, now, refreshes=None):
                     selection_summary = _board_favorite(verified_forecast)
         if market and model and line and card.get("model_support_status") == "team_supported":
             validated_weight = display_model_weight(card.get("div"), card.get("model_matrix_n"))
-            if validated_weight is not None:
-                raw_model = _main_probabilities(card)
-                if raw_model:
-                    model = {OUTCOME_LABELS[key]: raw_model[key] for key in OUTCOMES}
-                    weight = validated_weight
-                    forecast = {pick: blend_probability(model[pick], market[pick], weight) for pick in picks}
+            if validated_weight is not None and raw_model:
+                model = {OUTCOME_LABELS[key]: (adjusted or raw_model)[key] for key in OUTCOMES}
+                weight = validated_weight
+                forecast = {pick: blend_probability(model[pick], market[pick], weight) for pick in picks}
+                current_calculated = max(filter(None, (current_calculated, quote_at)))
         fixture = {
             "card": original_card, "kickoff": kickoff, "model": model, "quotes": quotes, "market": market,
             "forecast": forecast, "market_only": use_market, "forecast_model_weight": weight,
             "quote_age": quote_age, "consensus": consensus, "provider_time_verified": valid_provider_time,
+            "model_for_audit": raw_model, "calculated_at": current_calculated, "quote_at": quote_at,
+            "context_adjusted": bool(adjusted), "context_model_used": adjusted,
             "verified_forecast": verified_forecast, "selection_summary": selection_summary,
             "verified_until": verified_until, "verified_quotes": verified_quotes,
         }
@@ -2019,6 +2038,8 @@ def _as_market_forecast(fixture):
     return {
         **fixture, "forecast": fixture["verified_forecast"], "market_only": True, "forecast_model_weight": None,
         "market": fixture["verified_forecast"], "quotes": fixture["verified_quotes"],
+        "context_adjusted": False, "calculated_at": fixture["quote_at"],
+        "context_model_used": None,
         "selected_market_forecast": bool(fixture["selection_summary"]),
     }
 
@@ -2255,36 +2276,95 @@ def _overview_market(fixture):
     return _overview_panel("market", "Рынок 1X2", body)
 
 
-def _overview_history(row_data, fixture):
-    fixture_id = fixture["card"].get("forecast_fixture_id")
-    history = [
-        row for row in row_data if fixture_id and row.get("fixture_id") == fixture_id
-    ][-6:]
-    if len(history) < 2:
-        return _overview_panel("history", "Динамика вероятностей 1X2",
-                               "<p class='mc-muted'>Для графика нужно два сохранённых прогноза по матчу.</p>")
-    width, height = 300, 84
-    paths = []
-    legend = []
-    for outcome, color in zip(OUTCOMES, ("#ffc168", "#a2dec2", "#83baff")):
-        values = [num((row.get("probabilities") or {}).get(outcome)) for row in history]
-        if any(value is None or not 0 <= value <= 1 for value in values):
+def _forecast_times(first_rows, fixture):
+    card, kickoff = fixture["card"], fixture["kickoff"]
+    fixture_id = card.get("forecast_fixture_id") or card.get("fixture_id")
+    for row in first_rows:
+        if not fixture_id or row.get("fixture_id") != fixture_id or not row.get("timing_verified"):
             continue
-        points = " ".join(
-            f"{7 + index * (width - 14) / (len(values) - 1):.1f},{height - 7 - value * (height - 14):.1f}"
-            for index, value in enumerate(values)
+        first = _observed_time(row.get("forecast_at"))
+        saved = _observed_time(row.get("created_at"))
+        probabilities = _valid_probabilities(row.get("probabilities"))
+        if probabilities and first and saved and first <= saved < kickoff == _observed_time(row.get("kickoff_at")):
+            return probabilities, first
+    return None, None
+
+
+def _overview_history(row_data, fixture):
+    current = fixture["forecast"]
+    first, first_at = _forecast_times(row_data, fixture)
+    current_at = fixture.get("calculated_at")
+    timezone = fixture["kickoff"].tzinfo
+    history = []
+    for outcome, pick in OUTCOME_LABELS.items():
+        opening = first[outcome] if first else None
+        delta = (current[pick] - opening) * 100 if opening is not None else None
+        history.append(
+            f"<tr><th scope='row'>{pick}</th><td>{f'{opening:.1%}' if opening is not None else '—'}</td>"
+            f"<td><strong>{current[pick]:.1%}</strong></td>"
+            f"<td>{f'{delta:+.1f} п.п.' if delta is not None else '—'}</td></tr>"
         )
-        paths.append(f"<polyline points='{points}' stroke='{color}' stroke-width='2' fill='none'/>")
-        legend.append(f"<span style='color:{color}'>{OUTCOME_LABELS[outcome]} · {values[-1]:.1%}</span>")
-    return _overview_panel(
-        "history", "Динамика вероятностей 1X2",
-        f"<svg class='mc-history-chart' viewBox='0 0 {width} {height}' "
-        "role='img' aria-label='Изменение вероятностей по сохранённым прогнозам'>"
-        + "".join(paths) + "</svg><div class='mc-legend'>" + "".join(legend) + "</div>",
+    markup = (
+        "<table class='mc-market-table'><thead><tr><th>Исход</th><th>Первый прогноз модели</th>"
+        f"<th>Текущая оценка</th><th>Изменение</th></tr></thead><tbody>{''.join(history)}</tbody></table>"
+    )
+    time_labels = []
+    for title, stamp in (("Первый", first_at), ("Текущий", current_at)):
+        if stamp:
+            time_labels.append(f"{title} · {stamp.astimezone(timezone):%d.%m %H:%M %Z}")
+    if time_labels:
+        markup += f"<p class='mc-muted'>{' · '.join(time_labels)}</p>"
+    if first is None:
+        markup += "<p class='mc-muted'>Первый прогноз появится после записи в журнал.</p>"
+
+    card = fixture["card"]
+    api = card.get("api_context") or {}
+    summary = context_summary(card)
+    updates = []
+    for title, stamp in (
+        ("Составы подтверждены", _observed_time((api.get("lineup") or {}).get("timestamp")) if summary["xi"] else None),
+        ("Получены сведения о травмах", _observed_time(api.get("injuries_timestamp")) if api.get("injuries_is_confirmed") else None),
+        ("Получены коэффициенты", fixture.get("quote_at") if fixture["quotes"] else None),
+    ):
+        if stamp and stamp < fixture["kickoff"] and (first_at is None or stamp > first_at):
+            updates.append((stamp, title))
+    if updates:
+        markup += "<dl class='mc-list'>" + "".join(
+            f"<div><dt>{title}</dt><dd>{stamp.astimezone(timezone):%d.%m %H:%M}</dd></div>"
+            for stamp, title in sorted(updates)
+        ) + "</dl>"
+        if not fixture["market_only"] and not fixture.get("context_adjusted") and (summary["xi"] or summary["injuries"]):
+            markup += "<p class='mc-muted'>Составы и травмы пока используются для проверки влияния на точность.</p>"
+    return _overview_panel("history", "Динамика вероятностей 1X2", markup)
+
+
+def _overview_reliability(fixture, ledger_rows, league):
+    model = fixture.get("model_for_audit")
+    if not model:
+        return ""
+    outcome = max(OUTCOMES, key=model.__getitem__)
+    probability = model[outcome]
+    low = favorite_bucket(probability)
+    lower = round(low * 100)
+    upper = 100 if lower == 90 else lower + 9
+    bucket = match_league_reliability(
+        ledger_rows, division=fixture["card"].get("div"), league=league, probability=probability,
+    )
+    estimate = f"{OUTCOME_LABELS[outcome]} · {probability:.1%}"
+    if bucket is None:
+        summary = "Пока нет подтверждённых исходов FT"
+    else:
+        summary = f"{bucket['hits']} из {bucket['settled']} · {bucket['accuracy']:.1%}"
+        if bucket["settled"] < FAVORITE_RELIABILITY_MIN:
+            summary += " · малая выборка"
+    return (
+        "<div class='mc-verdict mc-evidence'>"
+        f"<span>Попадания модели в лиге · {lower}–{upper}%<small>Оценка модели {estimate}</small></span>"
+        f"<b>{summary}</b></div>"
     )
 
 
-def _overview_match(fixture, ledger_rows, value_signal=None):
+def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
     card = fixture["card"]
     names = match_name(card).split(" — ", 1)
     home = names[0] if len(names) == 2 else str(card.get("home_team") or "Хозяева")
@@ -2298,6 +2378,8 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
     kind = (
         "Линия без маржи · отбор 75%" if fixture.get("selected_market_forecast") else
         "Оценка по рынку" if fixture["market_only"] else
+        "С составами и линией" if fixture.get("context_adjusted") and fixture.get("forecast_model_weight") is not None else
+        "С подтверждённым контекстом" if fixture.get("context_adjusted") else
         "С учётом линии букмекера" if fixture.get("forecast_model_weight") is not None else
         "Оценка по общим средним" if card.get("model_support_status") == "prior_only" else
         "Модельный прогноз"
@@ -2322,6 +2404,7 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
         f"<h2>Прогноз 1X2 <small>{kind}</small></h2><div class='mc-picks'>{featured}</div>"
         f"<div class='mc-verdict'><span>Наиболее вероятный исход</span><b>{picks[leader]}</b></div>"
     )
+    hero += _overview_reliability(fixture, ledger_rows, league)
     if fixture.get("selection_summary"):
         book = fixture["verified_quotes"]["П1"]["bookmaker"]
         hero += (
@@ -2330,7 +2413,8 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
         )
     if fixture.get("forecast_model_weight") is not None:
         independent = " · ".join(f"{pick} {fixture['model'][pick]:.1%}" for pick in picks)
-        hero += f"<div class='mc-verdict'><span>Прогноз модели без рынка</span><b>{independent}</b></div>"
+        label = "Прогноз с контекстом без рынка" if fixture.get("context_adjusted") else "Прогноз модели без рынка"
+        hero += f"<div class='mc-verdict'><span>{label}</span><b>{independent}</b></div>"
     ai_pick = _board_ai_pick(card)
     if ai_pick:
         label, probability = ai_pick
@@ -2375,13 +2459,21 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
         ("Хозяева дома", num(card.get("home_venue_history_matches", features.get("home_home_sample")))),
         ("Гости на выезде", num(card.get("away_venue_history_matches", features.get("away_away_sample")))),
     )
-    history = _overview_panel(
-        "sample", "История команд",
-        "<dl class='mc-list'>" + "".join(
-            f"<div><dt>{label}</dt><dd>{int(value) if value is not None else '—'}</dd></div>"
-            for label, value in samples
-        ) + "</dl>",
-    )
+    history_text = "<dl class='mc-list'>" + "".join(
+        f"<div><dt>{label}</dt><dd>{int(value) if value is not None else '—'}</dd></div>"
+        for label, value in samples
+    ) + "</dl>"
+    if form:
+        form_rows = "".join(
+            f"<div><dt>{esc(team)}</dt><dd>{form[side]['residual'] * 100:+.1f} п.п. · {form[side]['n']} игр</dd></div>"
+            for side, team in (("home", home), ("away", away))
+        )
+        history_text += (
+            "<h3 class='mc-form-title'>Форма с учётом соперников</h3>"
+            f"<dl class='mc-list'>{form_rows}</dl>"
+            "<p class='mc-muted'>Результат относительно ожиданий Elo · справочно</p>"
+        )
+    history = _overview_panel("sample", "История команд", history_text)
     return (
         "<div class='mc-grid'>" + hero + goals + _overview_context(card)
         + _overview_market(fixture) + history + _overview_history(ledger_rows, fixture)
@@ -2391,14 +2483,40 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
 
 @st.fragment(run_every="5m")
 def _render_live_match(fixture, ledger_rows, value_signal, board_refresh_at):
-    from ui.tabs.scanner import refresh_prematch_card
+    from llm.deep_analysis import merge_context_snapshots
+    from ui.tabs.scanner import apply_prematch_context, refresh_prematch_card
 
     now = datetime.now(app_timezone())
     kickoff = fixture["kickoff"]
     if kickoff <= now or (board_refresh_at is not None and board_refresh_at < now):
         st.rerun()
-    refresh_prematch_card(fixture["card"], kickoff, now)
-    st.html(_overview_match(fixture, ledger_rows, value_signal))
+    card = fixture["card"]
+    key = fixture_row_key(card.get("home_team"), card.get("away_team"), card.get("date_iso"))
+    if all(key):
+        try:
+            old = card.get("api_context") or {}
+            existing = _observed_time(old.get("timestamp"))
+            for row in reversed(ContextStore(DB_FILE).snapshots("|".join(key))):
+                stamp = _observed_time(row["observed_at"])
+                if (stamp and stamp <= now and (existing is None or stamp > existing)
+                        and _observed_time(row["kickoff_at"]) == kickoff):
+                    apply_prematch_context(card, merge_context_snapshots(old, row["payload"]))
+                    break
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            pass
+    refresh_prematch_card(card, kickoff, now)
+    context_pair = card.get("context_forecasts") or {}
+    actual_context = _valid_probabilities(context_pair.get("Context")) if context_pair.get("adjustment_applied") else None
+    if not fixture["market_only"] and fixture.get("model_for_audit") and actual_context != fixture.get("context_model_used"):
+        # A newly validated adjustment needs to reach the table as well as the card.
+        context_at = _observed_time((card.get("api_context") or {}).get("timestamp"))
+        if context_at and context_at <= datetime.now(app_timezone()) < kickoff:
+            st.rerun()
+    form = None
+    if card.get("div") in TOP_FIVE_LEAGUES and card.get("home_team") and card.get("away_team"):
+        form_state = live_opponent_form(ledger_rows, now)
+        form = form_state.matchup(card["home_team"], card["away_team"], card["div"], kickoff.date())
+    st.html(_overview_match(fixture, ledger_rows, value_signal, form=form))
 
 
 @st.cache_resource

@@ -88,7 +88,7 @@ from llm.deep_analysis import (
 from model.independent_forecasts import (
     historical_features, historical_xg_features, record_independent_ai_forecasts,
     record_scan_forecasts, parse_llm_probabilities, build_ai_crosscheck,
-    _fixture_identity as forecast_fixture_identity, _observed_time,
+    _fixture_identity as forecast_fixture_identity, _main_probabilities, _observed_time,
 )
 from ui.cards import (render_verdict_card, translate_team,
                       parse_card_date, day_label, render_fixture_header)
@@ -1629,6 +1629,19 @@ def _attach_top_analysis(card, analysis, fixture_id, ai_status, received_at):
         card["deep_analysis_browser_search"] = False
 
 
+def apply_prematch_context(card, context):
+    """Keep the original forecast and refresh its separately validated context variant."""
+    card["api_context"] = context
+    card["context_quality"] = assess_context_quality(context)
+    if context.get("sstats_event_id"):
+        card["sstats_event_id"] = context["sstats_event_id"]
+    base = _main_probabilities(card)
+    if base is not None:
+        card["context_forecasts"] = context_probabilities(
+            base, context, model=st.session_state.get("_context_blender"),
+        )
+
+
 def refresh_prematch_card(card, kickoff, now):
     """Recheck pre-match context without rescanning or retraining."""
     if not timedelta(seconds=20) < kickoff - now <= timedelta(minutes=90):
@@ -1662,9 +1675,7 @@ def refresh_prematch_card(card, kickoff, now):
         if observed_at is None or observed_at >= kickoff:
             return
         merged = merge_context_snapshots(old, fresh)
-        card["api_context"] = merged
-        card["context_quality"] = assess_context_quality(merged)
-        card["sstats_event_id"] = merged.get("sstats_event_id") or card.get("sstats_event_id")
+        apply_prematch_context(card, merged)
         ContextStore(DB_FILE).record_snapshot(
             fixture_id="|".join(key), kickoff_at=kickoff.isoformat(),
             observed_at=merged["timestamp"], context=merged, data_source=merged["provider"],

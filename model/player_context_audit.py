@@ -82,7 +82,9 @@ def _observations(forecasts, snapshots):
         if len(by_match.get(key, ())) != 1 or not (observed and kickoff and observed < kickoff):
             continue
         try:
-            payload = json.loads(row["payload_json"])
+            payload = row.get("payload")
+            if payload is None:
+                payload = json.loads(row["payload_json"])
             squads = _starting_xi(payload)
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
