@@ -69,9 +69,9 @@ class PrematchSelectionTests(unittest.TestCase):
         }
         fixture = next(iter(_focus_fixtures([card], NOW).values()))
         self.assertAlmostEqual(fixture["forecast"]["П1"], .62)
-        self.assertGreater(fixture["selective_forecast"]["П1"], .75)
+        self.assertGreater(fixture["verified_forecast"]["П1"], .75)
         stale = next(iter(_focus_fixtures([card], NOW + timedelta(minutes=31)).values()))
-        self.assertIsNone(stale["selective_forecast"])
+        self.assertIsNone(stale["verified_forecast"])
 
         model_top = {
             "fixture_id": "model-top", "kickoff_utc": (KICKOFF - timedelta(minutes=15)).isoformat(),
@@ -96,8 +96,24 @@ class PrematchSelectionTests(unittest.TestCase):
             app.run()
             self.assertTrue(any(f"{SELECTION_LABEL} · линия без маржи" in block.proto.body for block in app.get("html")))
             app.button_group(key="mc_match_filter").set_value(SELECTION_LABEL).run()
-            self.assertAlmostEqual(app.dataframe[0].value.iloc[0]["П1"], fixture["selective_forecast"]["П1"])
+            self.assertAlmostEqual(app.dataframe[0].value.iloc[0]["П1"], fixture["verified_forecast"]["П1"])
             clock.now.return_value = NOW + timedelta(minutes=31)
             app.button_group(key="mc_match_filter").set_value("Топ").run()
             self.assertFalse(app.exception)
             self.assertEqual(app.dataframe[0].value[SELECTION_LABEL].tolist(), ["—"])
+            app.button_group(key="mc_match_filter").set_value(SELECTION_LABEL).run()
+            self.assertFalse(app.exception)
+            self.assertIn("лучшие прогнозы с историей команд", app.caption[-1].value)
+            self.assertEqual(app.dataframe[0].value["Фаворит"].tolist(), ["П1 · 70,0%"])
+
+            near = {"П1": 1.50, "X": 4.0, "П2": 7.0}
+            near_card = dict(card, market_odds=near, one_x_two_diagnostics={
+                "status": "confirmed", "complete_lines": [{"bookmaker": book, "quotes": near}],
+            })
+            app.session_state["data"] = {"cards": [near_card, model_top]}
+            clock.now.return_value = NOW
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertIn("Отбор 75% · 0", app.caption[-1].value)
+            self.assertIn("по свежим линиям без маржи", app.caption[-1].value)
+            self.assertEqual(app.dataframe[0].value["Фаворит"].tolist(), ["П1 · 62,9%"])
