@@ -151,3 +151,29 @@
   }
   .st-key-mc_scan_controls [data-testid="stColumn"] { width: 100%; }
 }
+
+.block-container:has(.st-key-mc_nav) { padding-top: 3.5rem !important; }
+.st-key-mc_nav { padding-bottom: .35rem; border-bottom: 1px solid var(--line); }
+.mc-brand { color: var(--text); font-size: 1.5rem; font-weight: 850; letter-spacing: -.06em; white-space: nowrap; padding-inline-end: .65rem; }
+.mc-brand b { color: #6be2c4; }
+.mc-nav-clock { color: var(--muted); font: 600 .72rem 'IBM Plex Mono', monospace; white-space: nowrap; }
+.st-key-mc_nav .stElementContainer:has(.mc-nav-clock) { margin-inline-start: auto; }
+.st-key-mc_nav .stButton > button, .st-key-mc_nav .stPopover > button {
+  min-height: 2.15rem !important;
+  padding: .15rem .65rem !important;
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  border-radius: .42rem !important;
+}
+.st-key-mc_nav :is(.stButton, .stPopover) > button:hover,
+.st-key-mc_nav .stButton > button[kind="primary"] {
+  background: #19322f !important;
+  border-color: #367768 !important;
+  color: #6be2c4 !important;
+}
+.st-key-mc_nav .stButton > button[kind="primary"] p { color: inherit; }
+@media (max-width: 760px) {
+  .block-container:has(.st-key-mc_nav) { padding-inline: .75rem !important; }
+  .st-key-mc_nav .stElementContainer:has(.mc-nav-clock) { display: none; }
+  .st-key-mc_nav :is(.stButton, .stPopover) > button { padding-inline: .45rem !important; }
+}

@@ -523,7 +523,7 @@ div[data-testid="stMetric"] { min-height:91px; }
   max-width: 1780px !important;
   padding: .9rem 1.35rem 2.2rem !important;
 }
-section[data-testid="stSidebar"] {
+section[data-testid="stSidebar"][data-collapsed="false"] {
   min-width: 224px !important;
   max-width: 224px !important;
 }
@@ -1033,10 +1033,8 @@ def inject() -> None:
     st.html(Path(__file__).with_name("workspace.css"))
 
 
-def workspace_heading(title: str, subtitle: str, *, timestamp: str = "", stadium: bool = False) -> str:
-    timestamp_html = f"<span>{escape(timestamp)}</span>" if timestamp else ""
-    heading_class = "mc-heading mc-stadium-banner" if stadium else "mc-heading"
+def workspace_heading(title: str, subtitle: str) -> str:
     return (
-        f"<header class='{heading_class}'><div><h1>{escape(title)}</h1>"
-        f"<p>{escape(subtitle)}</p></div>{timestamp_html}</header>"
+        f"<header class='mc-heading'><div><h1>{escape(title)}</h1>"
+        f"<p>{escape(subtitle)}</p></div></header>"
     )

@@ -132,6 +132,8 @@ class ScanUIRecoveryTests(unittest.TestCase):
             clock.now.return_value = now
             app.run()
             self.assertFalse(app.exception)
+            self.assertEqual(app.dataframe[0].value["Матч"].tolist(), ["Сегодня вечером"])
+            app.button_group(key="mc_match_filter").set_value("Все").run()
             self.assertEqual(app.dataframe[0].value["Матч"].tolist(), ["Сегодня вечером", "Завтра ночью"])
             app.button_group(key="mc_match_filter").set_value("Сегодня").run()
             self.assertFalse(app.exception)

@@ -1,14 +1,14 @@
 [theme]
 base = "dark"
-primaryColor = "#ffc168"
-backgroundColor = "#10141c"
-secondaryBackgroundColor = "#171d29"
+primaryColor = "#6be2c4"
+backgroundColor = "#0c131c"
+secondaryBackgroundColor = "#151f2b"
 textColor = "#f3f5f8"
 font = "Golos Text, sans-serif"
 codeFont = "IBM Plex Mono, monospace"
-borderColor = "#2c3546"
-dataframeBorderColor = "#2c3546"
-dataframeHeaderBackgroundColor = "#1d2534"
+borderColor = "#293748"
+dataframeBorderColor = "#293748"
+dataframeHeaderBackgroundColor = "#172330"
 chartCategoricalColors = ["#ffc168", "#a2dec2", "#83baff", "#b2a1ff", "#ff8d91"]
 
 [[theme.fontFaces]]
