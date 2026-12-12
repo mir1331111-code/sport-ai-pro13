@@ -1,0 +1,71 @@
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from model.prematch_selection import (
+    evaluate_live_selection, qualifying_favorite, verified_market_probabilities,
+)
+from ui.tabs.dashboard import _focus_fixtures
+
+
+NOW = datetime(2026, 12, 12, 14, tzinfo=timezone.utc)
+KICKOFF = NOW + timedelta(hours=2)
+ODDS = {"H": 1.15, "D": 7.5, "A": 14.0}
+
+
+class PrematchSelectionTests(unittest.TestCase):
+    def test_selects_verified_favorite_only_on_supported_recent_lines(self):
+        source = {
+            "division": "E0", "bookmaker": "Pinnacle", "odds": ODDS,
+            "kickoff": KICKOFF, "observed_at": NOW,
+            "provider_updated_at": NOW - timedelta(minutes=5),
+        }
+        self.assertEqual(qualifying_favorite(verified_market_probabilities(**source)), "H")
+        for change in (
+            {"division": "unvalidated"}, {"bookmaker": "unvalidated"},
+            {"provider_updated_at": None}, {"provider_updated_at": NOW + timedelta(seconds=1)},
+            {"provider_updated_at": NOW - timedelta(minutes=31)}, {"kickoff": NOW},
+            {"odds": {"H": 1.15}}, {"odds": {"H": 1.50, "D": 4.0, "A": 7.0}},
+        ):
+            with self.subTest(change=change):
+                self.assertIsNone(qualifying_favorite(verified_market_probabilities(**{**source, **change})))
+
+    def test_live_audit_freezes_first_pick_and_requires_a_later_final_score(self):
+        def row(fixture_id, *, minutes=0, odds=ODDS, result="H", final=True):
+            at = NOW + timedelta(minutes=minutes)
+            return {
+                "fixture_id": fixture_id, "kickoff_at": KICKOFF.isoformat(),
+                "recorded_at": at.isoformat(), "odds_received_at": at.isoformat(),
+                "market_context_json": json.dumps({"division": "E0", "provider_updated_at": at.isoformat()}),
+                "odds_json": json.dumps(odds), "bookmaker": "bet365", "result": result,
+                "home_score": 1 if final else None, "away_score": 0 if final else None,
+                "settled_at": (KICKOFF + timedelta(hours=3)).isoformat() if final else None,
+            }
+
+        report = evaluate_live_selection([
+            row("same", minutes=20, odds={"H": 14.0, "D": 7.5, "A": 1.15}),
+            row("same"), row("pending", final=False),
+            row("weak", odds={"H": 2.0, "D": 3.0, "A": 4.0}),
+            row("after-start", minutes=120),
+        ])
+        self.assertEqual(report, {"eligible": 3, "selected": 2, "settled": 1, "hits": 1})
+
+    def test_dashboard_keeps_original_forecast_and_adds_fresh_market_selection(self):
+        book = "Bet365"
+        quotes = dict(zip(("П1", "X", "П2"), ODDS.values()))
+        stamp = NOW.isoformat()
+        card = {
+            "fixture_id": "test", "date_iso": "2026-12-12", "kickoff_utc": KICKOFF.isoformat(),
+            "home_team": "Arsenal", "away_team": "Liverpool", "div": "E0",
+            "model_support_status": "team_supported", "model_forecast_at": stamp,
+            "p1": .62, "px": .20, "p2": .18,
+            "odds_source": "sstats", "odds_provider_updated_at": stamp,
+            "odds_received_at_by_pick": dict.fromkeys(quotes, stamp),
+            "market_odds": quotes, "bookmaker_by_pick": dict.fromkeys(quotes, book),
+            "one_x_two_diagnostics": {"status": "confirmed", "complete_lines": [{"bookmaker": book, "quotes": quotes}]},
+        }
+        fixture = next(iter(_focus_fixtures([card], NOW).values()))
+        self.assertAlmostEqual(fixture["forecast"]["П1"], .62)
+        self.assertGreater(fixture["selective_forecast"]["П1"], .75)
+        stale = next(iter(_focus_fixtures([card], NOW + timedelta(minutes=31)).values()))
+        self.assertIsNone(stale["selective_forecast"])

@@ -22,6 +22,7 @@ from model.prematch_benchmark import (
     ALL_LEAD_WINDOWS, RELIABILITY_MIN_MATCHES, evaluate_prematch_cohort, pooled_prematch_cohort, prematch_cohorts,
 )
 from model.prematch_challenger import archive_report, evaluate_live_challenger
+from model.prematch_selection import ARCHIVE_RESULTS, evaluate_live_selection
 from model.prematch_calibration import (
     MIN_EVALUATION_DAYS, MIN_EVALUATION_MATCHES, MIN_FIT_MATCHES, evaluate_calibration_experiment,
 )
@@ -946,13 +947,44 @@ def _render_adaptive_market(cohorts, selected):
             )
 
 
+def _render_accuracy_selection(snapshots):
+    with st.expander("Отбор 75% · попадания и охват"):
+        st.caption("Пять ведущих лиг. Учитывается фаворит, которому свежая линия одного букмекера даёт от 75% после снятия маржи.")
+        st.markdown("**Архивная проверка**")
+        st.dataframe([
+            {
+                "Букмекер": row["book"], "Период": row["period"],
+                "Попадания": f'{row["hits"]}/{row["selected"]}',
+                "Точность": f'{row["hits"] / row["selected"]:.1%}',
+                "Охват": f'{row["selected"] / row["matches"]:.1%}',
+                "Нижняя граница 95%": f'{row["lower"]:.1%}',
+            }
+            for row in ARCHIVE_RESULTS
+        ], hide_index=True, width="stretch")
+        st.caption("Граница рассчитана с повторной выборкой по игровым дням. Источник — доматчевые линии Football-Data.co.uk.")
+        st.markdown("**Рабочая проверка по сохранённым снимкам с 12 декабря**")
+        st.caption("Для каждого матча оценивается первый подходящий снимок, сохранённый до стартового свистка.")
+        report = evaluate_live_selection(snapshots)
+        coverage = report["selected"] / report["eligible"] if report["eligible"] else None
+        accuracy = report["hits"] / report["settled"] if report["settled"] else None
+        cols = st.columns(3)
+        cols[0].metric("Матчей в отборе", report["selected"])
+        cols[1].metric("Охват матчей с проверенной линией", f"{coverage:.1%}" if coverage is not None else "—")
+        cols[2].metric("Попадания по FT", f'{report["hits"]}/{report["settled"]}')
+        if accuracy is not None:
+            st.caption(f"Наблюдаемая точность {accuracy:.1%} · выборка {report['settled']} матчей.")
+        else:
+            st.caption("Рабочая точность появится после первых подтверждённых результатов.")
+
+
 def _render_prematch_benchmark(ledger, model_version):
+    snapshots = ledger.market_snapshot_rows(model_version=model_version)
+    _render_accuracy_selection(snapshots)
     st.subheader("Предматчевая проверка 1X2")
     st.caption(
         "Модель, рынок без маржи и их смеси сравниваются на одних и тех же сыгранных матчах. "
         "Для каждого матча берётся один последний снимок полной линии одного букмекера в выбранном интервале."
     )
-    snapshots = ledger.market_snapshot_rows(model_version=model_version)
     cohorts = {label: rows for label, rows in prematch_cohorts(snapshots).items() if rows}
     if not cohorts:
         st.info("Первый подходящий снимок появится после скана будущих матчей с подтверждённой линией П1/X/П2.")
