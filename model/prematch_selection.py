@@ -11,8 +11,10 @@ from model.holdout import TOP_FIVE_LEAGUES
 
 
 MIN_FAVORITE_PROBABILITY = 0.75
+TOP_MARKET_PROBABILITY = 0.70
 LIVE_EVALUATION_START = datetime(2026, 12, 12, tzinfo=timezone.utc)
 SELECTION_LABEL = "Отбор 75%"
+TOP_MARKET_LABEL = "Рынок от 70%"
 
 # Football-Data.co.uk pre-match B365H/D/A, BWH/D/A and PSH/D/A,
 # five divisions, 2025–26 through December 7, 2026. Bounds are one-sided
@@ -21,6 +23,13 @@ ARCHIVE_RESULTS = (
     {"book": "Bet365", "period": "15.08.2025–07.12.2026", "matches": 2408, "selected": 127, "hits": 107, "lower": 0.7879},
     {"book": "Bwin", "period": "15.08.2025–07.12.2026", "matches": 2407, "selected": 128, "hits": 110, "lower": 0.8103},
     {"book": "Pinnacle", "period": "2025/26", "matches": 902, "selected": 54, "hits": 47, "lower": 0.7778},
+)
+
+# The same leagues, dates and bookmaker triplets as the archive above.
+TOP_MARKET_ARCHIVE = (
+    {"book": "Bet365", "matches": 2408, "selected": 235, "hits": 191},
+    {"book": "Bwin", "matches": 2407, "selected": 225, "hits": 183},
+    {"book": "Pinnacle", "matches": 902, "selected": 91, "hits": 75},
 )
 
 
@@ -56,11 +65,11 @@ def verified_selection_line(*, context, bookmaker, odds, kickoff, observed_at, p
     return None
 
 
-def qualifying_favorite(probabilities):
+def qualifying_favorite(probabilities, *, minimum=MIN_FAVORITE_PROBABILITY):
     if not probabilities:
         return None
     favorite = max(OUTCOMES, key=probabilities.__getitem__)
-    return favorite if probabilities[favorite] >= MIN_FAVORITE_PROBABILITY else None
+    return favorite if probabilities[favorite] >= minimum else None
 
 
 def verified_snapshot_line(row):

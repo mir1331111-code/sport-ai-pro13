@@ -1,5 +1,5 @@
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from data.fixture_time import app_timezone
@@ -23,6 +23,41 @@ from config import MIN_FAVORITE_HISTORY, DEFAULT_SCAN_HORIZON_DAYS
 
 
 class DashboardHelperTests(unittest.TestCase):
+    def test_selected_fixture_fetches_sstats_odds_without_changing_the_forecast(self):
+        from unittest.mock import patch
+        from streamlit.testing.v1 import AppTest
+
+        now = datetime(2026, 12, 13, 12, tzinfo=timezone.utc)
+        quotes = {"П1": 1.84, "X": 3.60, "П2": 4.20}
+        payload = {
+            **quotes, "odds_received_at": now.isoformat(),
+            "bookmaker_by_pick": dict.fromkeys(quotes, "Pinnacle"),
+            "one_x_two_diagnostics": {"status": "confirmed"},
+        }
+        card = {
+            "fixture_id": "test-board-odds", "sstats_game_id": 9231,
+            "kickoff_utc": (now + timedelta(hours=2)).isoformat(),
+            "home_team": "Home", "away_team": "Away", "p1": .62, "px": .23, "p2": .15,
+        }
+        app = AppTest.from_string("from ui.tabs.dashboard import render\nrender()")
+        app.session_state["data"] = {"cards": [card]}
+        with (
+            patch("ui.tabs.dashboard.datetime", wraps=datetime) as clock,
+            patch("ui.tabs.scanner._runtime_secret", return_value="fixture-test"),
+            patch("data.sstats.sstats_odds_fixture", return_value=payload) as fetch,
+        ):
+            clock.now.return_value = now
+            app.run()
+            app.button_group(key="mc_match_filter").set_value("С коэффициентами").run()
+
+        self.assertFalse(app.exception)
+        fetch.assert_called_once()
+        row = app.dataframe[0].value.iloc[0]
+        self.assertAlmostEqual(row["П1"], .62)
+        self.assertAlmostEqual(row["Коэф."], 1.84)
+        self.assertEqual(row["Линия 1X2"], "1.84 / 3.60 / 4.20")
+        self.assertNotIn("market_odds", app.session_state["data"]["cards"][0])
+
     def test_dashboard_prompts_for_a_fresh_scan_when_every_saved_fixture_has_started(self):
         self.assertTrue(dashboard_needs_fresh_schedule({
             "total": 204,

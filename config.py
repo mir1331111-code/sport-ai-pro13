@@ -4,7 +4,7 @@ import os
 
 APP_VERSION = "14.4.19"
 # Display-only deployment marker; deliberately excluded from model cache fingerprints.
-APP_BUILD_ID = "2026.12.12-verified-daily-quality-r2"
+APP_BUILD_ID = "2026.12.13-visible-odds-and-market-top"
 DATA_VERSION = 18
 
 # The favorites panel targets seven forecasts when the schedule contains them.

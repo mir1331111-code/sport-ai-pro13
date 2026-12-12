@@ -7,7 +7,8 @@ from streamlit.testing.v1 import AppTest
 
 from model.prematch_challenger import VERSION
 from model.prematch_selection import (
-    SELECTION_LABEL, evaluate_live_selection, qualifying_favorite, verified_market_probabilities,
+    SELECTION_LABEL, TOP_MARKET_PROBABILITY, evaluate_live_selection, qualifying_favorite,
+    verified_market_probabilities,
 )
 from ui.tabs.dashboard import _focus_fixtures, _preferred_board_forecast
 
@@ -50,6 +51,9 @@ class PrematchSelectionTests(unittest.TestCase):
         ):
             with self.subTest(change=change):
                 self.assertIsNone(qualifying_favorite(verified_market_probabilities(**{**source, **change})))
+        line = verified_market_probabilities(**{**source, "odds": {"H": 1.32, "D": 5.40, "A": 10.00}})
+        self.assertIsNone(qualifying_favorite(line))
+        self.assertEqual(qualifying_favorite(line, minimum=TOP_MARKET_PROBABILITY), "H")
 
     def test_live_audit_freezes_first_pick_and_requires_a_later_final_score(self):
         def row(fixture_id, *, minutes=0, odds=ODDS, result="H", final=True):

@@ -3337,7 +3337,7 @@ def sstats_timed_1x2(event_id, api_key: str, *, reference_lines=()) -> tuple[dic
         return None, "provider_error"
 
 
-def sstats_odds_fixture(game_id, api_key: str, logs=None) -> Optional[dict]:
+def sstats_odds_fixture(game_id, api_key: str, logs=None, *, timeout=(5, 25)) -> Optional[dict]:
     """Fetch full prematch bookmaker markets for one SStats fixture."""
     key = str(api_key or "").strip()
     if not key or game_id in (None, ""):
@@ -3351,7 +3351,7 @@ def sstats_odds_fixture(game_id, api_key: str, logs=None) -> Optional[dict]:
         return cached if isinstance(cached, dict) else None
     try:
         response = _sstats_request(
-            f"Odds/{game_id}", key, params={"opening": "false"}, timeout=(5, 25)
+            f"Odds/{game_id}", key, params={"opening": "false"}, timeout=timeout
         )
         if response.status_code != 200:
             if logs is not None:
