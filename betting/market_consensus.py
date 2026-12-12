@@ -12,6 +12,9 @@ from betting.market_math import proportional_devig
 PICKS = ("H", "D", "A")
 QUOTE_MAX_AGE = timedelta(minutes=30)
 MAX_BOOKMAKERS = 12
+# Prefer the provider with the widest independent archive coverage.
+VALIDATED_1X2_BOOKMAKERS = ("bet365", "bwin", "pinnacle")
+VALIDATED_BOOK_RULE = "validated-book-priority"
 
 
 def bookmaker_lines(entries) -> list[dict]:

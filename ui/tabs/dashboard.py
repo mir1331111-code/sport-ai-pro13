@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import sqlite3
+from threading import Lock
 
 import streamlit as st
 
@@ -39,7 +40,8 @@ from model.independent_forecasts import (
     _main_probabilities, _market_snapshot_line, _observed_time, compare_forecast_rows, structured_ai_probabilities,
 )
 from model.prematch_challenger import display_model_weight
-from model.prematch_selection import SELECTION_LABEL, qualifying_favorite, verified_market_probabilities
+from model.prematch_refresh import PICKS as MARKET_PICKS, PROVIDER_BLOCKS, recent_refreshes, refresh_market_lines
+from model.prematch_selection import SELECTION_LABEL, qualifying_favorite, verified_selection_line
 from model.historical_match_stats import poisson_over_probability
 
 
@@ -1900,7 +1902,7 @@ def dashboard_model_coverage_diagnostics(cards):
     return result
 
 
-def _focus_fixtures(cards, now):
+def _focus_fixtures(cards, now, refreshes=None):
     """Prepare upcoming 1X2 forecasts independently of match context and Value."""
     picks = tuple(OUTCOME_LABELS.values())
     fixtures = {}
@@ -1908,6 +1910,15 @@ def _focus_fixtures(cards, now):
         kickoff = fixture_kickoff_local(card, timezone_name=getattr(now.tzinfo, "key", None))
         if kickoff is None or kickoff <= now:
             continue
+        original_card = card
+        update = (refreshes or {}).get(card.get("forecast_fixture_id") or card.get("fixture_id"))
+        scan_timestamp = _observed_time(card.get("odds_provider_updated_at"))
+        scan_receipt = _observed_time((card.get("odds_received_at_by_pick") or {}).get("П1"))
+        use_refresh = update and update["kickoff"] == kickoff and (
+            scan_timestamp is None or update["rank"] > (scan_timestamp, scan_receipt or scan_timestamp)
+        )
+        if use_refresh:
+            card = {**card, **update["fields"]}
         model = None
         if model_favorite(card):
             values = [float(card[key]) for key in ("p1", "px", "p2")]
@@ -1930,20 +1941,27 @@ def _focus_fixtures(cards, now):
         valid_provider_time = provider_at is not None and quote_at is not None and provider_at <= quote_at <= now
         age_stamp = provider_at if valid_provider_time else quote_at
         quote_age = now - age_stamp if age_stamp and age_stamp <= now else None
-        model_at = _observed_time(card.get("model_forecast_at"))
-        line = _market_snapshot_line(card, model_at, now) if market and model_at and model_at <= now else None
+        model_at = update["model_at"] if use_refresh else _observed_time(card.get("model_forecast_at"))
+        line = _market_snapshot_line(
+            card, model_at, now, reuse_baseline=bool(use_refresh),
+        ) if market and model_at and model_at <= now else None
         context = (line or {}).get("market_context")
         consensus = market_consensus(bookmaker_lines(context["lines"])) if context else None
         verified_forecast = None
+        verified_quotes = None
         selection_summary = None
         verified_until = None
         if line and context and _main_probabilities(card) is not None:
-            eligible_market = verified_market_probabilities(
-                division=context.get("division"), bookmaker=line["bookmaker"], odds=line["odds"],
+            verified = verified_selection_line(
+                context=context, bookmaker=line["bookmaker"], odds=line["odds"],
                 kickoff=kickoff, observed_at=now, provider_updated_at=provider_at,
             )
-            if eligible_market:
+            if verified:
+                eligible_market = verified["probabilities"]
                 verified_forecast = {OUTCOME_LABELS[key]: value for key, value in eligible_market.items()}
+                verified_quotes = {pick: {
+                    "odds": verified["odds"][outcome], "bookmaker": verified["bookmaker"], "source": "sstats",
+                } for pick, outcome in zip(MARKET_PICKS, OUTCOMES)}
                 verified_until = min(kickoff, provider_at + QUOTE_MAX_AGE)
                 if qualifying_favorite(eligible_market):
                     selection_summary = _board_favorite(verified_forecast)
@@ -1956,11 +1974,11 @@ def _focus_fixtures(cards, now):
                     weight = validated_weight
                     forecast = {pick: blend_probability(model[pick], market[pick], weight) for pick in picks}
         fixture = {
-            "card": card, "kickoff": kickoff, "model": model, "quotes": quotes, "market": market,
+            "card": original_card, "kickoff": kickoff, "model": model, "quotes": quotes, "market": market,
             "forecast": forecast, "market_only": use_market, "forecast_model_weight": weight,
             "quote_age": quote_age, "consensus": consensus, "provider_time_verified": valid_provider_time,
             "verified_forecast": verified_forecast, "selection_summary": selection_summary,
-            "verified_until": verified_until,
+            "verified_until": verified_until, "verified_quotes": verified_quotes,
         }
         fixtures.setdefault(_dashboard_fixture_identity(card), fixture)
 
@@ -2000,6 +2018,7 @@ def _best_available(fixtures, today):
 def _as_market_forecast(fixture):
     return {
         **fixture, "forecast": fixture["verified_forecast"], "market_only": True, "forecast_model_weight": None,
+        "market": fixture["verified_forecast"], "quotes": fixture["verified_quotes"],
         "selected_market_forecast": bool(fixture["selection_summary"]),
     }
 
@@ -2304,8 +2323,9 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
         f"<div class='mc-verdict'><span>Наиболее вероятный исход</span><b>{picks[leader]}</b></div>"
     )
     if fixture.get("selection_summary"):
+        book = fixture["verified_quotes"]["П1"]["bookmaker"]
         hero += (
-            f"<div class='mc-verdict'><span>{SELECTION_LABEL} · линия без маржи</span>"
+            f"<div class='mc-verdict'><span>{SELECTION_LABEL} · линия без маржи · {esc(book)}</span>"
             f"<b>{fixture['selection_summary']}</b></div>"
         )
     if fixture.get("forecast_model_weight") is not None:
@@ -2381,19 +2401,92 @@ def _render_live_match(fixture, ledger_rows, value_signal, board_refresh_at):
     st.html(_overview_match(fixture, ledger_rows, value_signal))
 
 
+@st.cache_resource
+def _market_refresh_state():
+    return Lock(), {}
+
+
+@st.fragment(run_every="5m")
+def refresh_live_data():
+    from ui.tabs.scanner import _runtime_secret, refresh_prematch_card
+
+    now = datetime.now(app_timezone())
+    key = _runtime_secret("sstats_api_key_input", "SSTATS_API_KEY", "sstats_api_key")
+    if not key:
+        st.session_state["_prematch_refresh_report"] = {"status": {"not_configured": 1}, "at": now.isoformat()}
+        return
+    lock, states = _market_refresh_state()
+    if not lock.acquire(blocking=False):
+        return
+    refresh_board = False
+    try:
+        state = states.setdefault(sha256(key.encode()).hexdigest(), {"attempts": {}, "context_attempts": {}})
+        if state.get("next_at", now) > now:
+            if state.get("report"):
+                st.session_state["_prematch_refresh_report"] = state["report"]
+            revision = state.get("revision")
+            if revision and revision != st.session_state.get("_prematch_board_revision"):
+                st.session_state["_prematch_board_revision"] = revision
+                st.rerun()
+            return
+        state["next_at"] = now + timedelta(minutes=5)
+        cards = [card for card in (st.session_state.get("data") or {}).get("cards", []) if isinstance(card, dict)]
+        for attempts_key in ("attempts", "context_attempts"):
+            state[attempts_key] = {event: stamp for event, stamp in state[attempts_key].items()
+                                   if now - stamp < timedelta(hours=4)}
+        report = refresh_market_lines(ForecastLedger(DB_FILE), cards, key, state["attempts"], now=now)
+        if PROVIDER_BLOCKS.intersection(report["status"]):
+            state["next_at"] = now + timedelta(minutes=30)
+        else:
+            # Collect one extra team's match context per wave, even when the
+            # user has another match open. Per-match backoff also applies here.
+            due = []
+            for card in cards:
+                kickoff = fixture_kickoff_local(card)
+                event_id = card.get("sstats_event_id") or card.get("sstats_game_id")
+                if not kickoff or not event_id or not timedelta(0) < kickoff - now <= timedelta(minutes=75):
+                    continue
+                context = card.get("api_context") or {}
+                if (context.get("lineup") or {}).get("is_confirmed") and context.get("injuries_is_confirmed"):
+                    continue
+                attempted = state["context_attempts"].get(str(event_id), now - timedelta(minutes=20))
+                if now - attempted >= timedelta(minutes=20):
+                    due.append((attempted, kickoff, str(event_id), card))
+            if due:
+                _, kickoff, event_id, card = min(due, key=lambda match: match[:3])
+                state["context_attempts"][event_id] = now
+                refresh_board = bool(refresh_prematch_card(card, kickoff, datetime.now(app_timezone())))
+        state["report"] = st.session_state["_prematch_refresh_report"] = {**report, "at": now.isoformat()}
+        if report["stored"]:
+            state["revision"] = now
+            st.session_state["_prematch_board_revision"] = now
+            refresh_board = True
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        st.session_state["_prematch_refresh_report"] = {"status": {"storage_error": 1}, "at": now.isoformat()}
+        return
+    finally:
+        lock.release()
+    if refresh_board:
+        st.rerun()
+
+
 def render(matrix_n=12):
     data = st.session_state.get("data") or {}
     cards = [card for card in (data.get("cards") or []) if isinstance(card, dict)]
     now = datetime.now(app_timezone())
-    fixtures = _focus_fixtures(cards, now)
+    ledger_rows, updates = [], {}
+    try:
+        ledger = ForecastLedger(DB_FILE)
+        ledger_rows = ledger.rows(model_version=f"main-model-v{APP_VERSION}")
+        updates = recent_refreshes(ledger, now)
+    except (OSError, TypeError, ValueError, sqlite3.Error):
+        pass
+    fixtures = _focus_fixtures(cards, now, updates)
+    refresh_quote_expires = min((item["rank"][0] + QUOTE_MAX_AGE for item in updates.values()), default=None)
     today = {
         key: fixture for key, fixture in fixtures.items()
         if fixture["kickoff"].astimezone(now.tzinfo).date() == now.date()
     }
-    try:
-        ledger_rows = ForecastLedger(DB_FILE).rows(model_version=f"main-model-v{APP_VERSION}")
-    except (OSError, ValueError, sqlite3.Error):
-        ledger_rows = []
 
     st.html(Path(__file__).with_name("dashboard_overview.css"))
     st.html(
@@ -2478,5 +2571,7 @@ def render(matrix_n=12):
             selected = _select_board_match(visible, shown_signals, show_favorite=show_favorite)
         with details:
             first_today_kickoff = next(iter(today.values()))["kickoff"] if today else None
-            board_refresh_at = min(filter(None, (first_today_kickoff, selection_expires_at)), default=None)
+            board_refresh_at = min(filter(None, (
+                first_today_kickoff, selection_expires_at, refresh_quote_expires,
+            )), default=None)
             _render_live_match(visible[selected], ledger_rows, shown_signals.get(selected), board_refresh_at)

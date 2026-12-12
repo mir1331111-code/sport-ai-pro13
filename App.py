@@ -1522,6 +1522,7 @@ with st.sidebar:
 # ==================== ACTIVE WORKSPACE ====================
 if active_section == "🏠 Дашборд":
     dashboard.render(matrix_n)
+    dashboard.refresh_live_data()
 else:
     with st.container(key="mc_section"):
         st.html(theme.workspace_heading(*TERMINAL_SECTIONS[active_section]))

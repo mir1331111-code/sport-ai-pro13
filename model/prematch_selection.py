@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 
-from betting.market_consensus import QUOTE_MAX_AGE
+from betting.market_consensus import QUOTE_MAX_AGE, VALIDATED_1X2_BOOKMAKERS, VALIDATED_BOOK_RULE, bookmaker_lines
 from betting.market_math import proportional_devig
 from model.forecast_ledger import OUTCOMES
 from model.holdout import TOP_FIVE_LEAGUES
@@ -13,7 +13,6 @@ from model.holdout import TOP_FIVE_LEAGUES
 MIN_FAVORITE_PROBABILITY = 0.75
 LIVE_EVALUATION_START = datetime(2026, 12, 12, tzinfo=timezone.utc)
 SELECTION_LABEL = "Отбор 75%"
-SUPPORTED_BOOKMAKERS = {"bet365", "bwin", "pinnacle"}
 
 # Football-Data.co.uk pre-match B365H/D/A, BWH/D/A and PSH/D/A,
 # five divisions, 2025–26 through December 7, 2026. Bounds are one-sided
@@ -28,7 +27,7 @@ ARCHIVE_RESULTS = (
 def verified_market_probabilities(
     *, division, bookmaker, odds, kickoff, observed_at, provider_updated_at,
 ) -> dict[str, float] | None:
-    if division not in TOP_FIVE_LEAGUES or str(bookmaker or "").strip().casefold() not in SUPPORTED_BOOKMAKERS:
+    if division not in TOP_FIVE_LEAGUES or str(bookmaker or "").strip().casefold() not in VALIDATED_1X2_BOOKMAKERS:
         return None
     stamps = (kickoff, observed_at, provider_updated_at)
     if any(not isinstance(stamp, datetime) or stamp.utcoffset() is None for stamp in stamps):
@@ -36,6 +35,25 @@ def verified_market_probabilities(
     if not provider_updated_at <= observed_at < kickoff or observed_at - provider_updated_at > QUOTE_MAX_AGE:
         return None
     return proportional_devig(odds, OUTCOMES, bookmaker_by_pick=dict.fromkeys(OUTCOMES, bookmaker))
+
+
+def verified_selection_line(*, context, bookmaker, odds, kickoff, observed_at, provider_updated_at):
+    """Choose one complete validated book independently of its forecast."""
+    alternate_lines = context.get("lines")
+    if alternate_lines is None:
+        alternate_lines = [{"bookmaker": bookmaker, "odds": odds}]
+    available = {line["bookmaker"].casefold(): line for line in bookmaker_lines(alternate_lines)}
+    for book in VALIDATED_1X2_BOOKMAKERS:
+        line = available.get(book)
+        if line is None:
+            continue
+        probabilities = verified_market_probabilities(
+            division=context.get("division"), bookmaker=line["bookmaker"], odds=line["odds"],
+            kickoff=kickoff, observed_at=observed_at, provider_updated_at=provider_updated_at,
+        )
+        if probabilities is not None:
+            return {**line, "probabilities": probabilities}
+    return None
 
 
 def qualifying_favorite(probabilities):
@@ -59,16 +77,19 @@ def evaluate_live_selection(rows):
             provider_time = datetime.fromisoformat(context["provider_updated_at"])
             if not fixture_id or observed < LIVE_EVALUATION_START or not provider_time <= receipt <= observed:
                 continue
-            probs = verified_market_probabilities(
-                division=context["division"], bookmaker=row["bookmaker"], odds=json.loads(row["odds_json"]),
+            selection_context = context if context.get("selection_rule") == VALIDATED_BOOK_RULE else {
+                "division": context["division"],
+            }
+            line = verified_selection_line(
+                context=selection_context, bookmaker=row["bookmaker"], odds=json.loads(row["odds_json"]),
                 kickoff=kickoff, observed_at=observed, provider_updated_at=provider_time,
             )
-        except (KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, TypeError, ValueError):
             continue
-        if probs is None:
+        if line is None:
             continue
         eligible.add(fixture_id)
-        favorite = qualifying_favorite(probs)
+        favorite = qualifying_favorite(line["probabilities"])
         previous = selections.get(fixture_id)
         if favorite and (previous is None or observed < previous[0]):
             selections[fixture_id] = (observed, kickoff, favorite, row)

@@ -26,6 +26,7 @@ except Exception:
 
 from security import cache_get, cache_put, _cache_path
 from data.team_names import normalize_team
+from betting.market_consensus import MAX_BOOKMAKERS, VALIDATED_1X2_BOOKMAKERS
 
 
 def _norm_name(value: str) -> str:
@@ -59,9 +60,9 @@ def _parse_provider_date(value) -> Optional[datetime]:
     return None
 
 
-def _session() -> requests.Session:
+def _session(*, retries=True) -> requests.Session:
     session = requests.Session()
-    if _HAS_RETRY:
+    if _HAS_RETRY and retries:
         retry = Retry(
             total=3, connect=3, read=3, backoff_factor=1.5,
             status_forcelist=[429, 500, 502, 503, 504],
@@ -80,6 +81,7 @@ def _session() -> requests.Session:
 
 
 _sess = _session()
+_timed_odds_session = _session(retries=False)
 NO_PROXY = {"http": None, "https": None, "all": None}
 
 
@@ -169,7 +171,7 @@ def _sstats_flat_bets(odds_payload):
                     yield bet, bookmaker
 
 
-def _sstats_parse_markets(odds_payload):
+def _sstats_parse_markets(odds_payload, *, keep_books=()):
     """Normalize SStats markets while keeping 1X2 odds from one coherent book.
 
     Only explicit full-time result markets are accepted as 1X2. A complete
@@ -469,13 +471,18 @@ def _sstats_parse_markets(odds_payload):
         status = "missing"
         reason = "В ответе SStats не найден отдельный рынок полного времени 1X2."
 
+    # Keep the displayed line as well as validated books in the bounded
+    # diagnostics, even if other bookmakers have lower overround.
+    diagnostic_lines = complete_lines[:1] + sorted(
+        complete_lines[1:], key=lambda item: _book_key(item[1]) not in keep_books,
+    )
     result["one_x_two_diagnostics"] = {
         "status": status,
         "reason": reason,
         "quotes_by_bookmaker": diagnostic_books[:8],
         "complete_bookmaker_count": len(complete_lines),
         "complete_lines": [
-            {"bookmaker": book, "quotes": line} for _, book, line in complete_lines[:12]
+            {"bookmaker": book, "quotes": line} for _, book, line in diagnostic_lines[:MAX_BOOKMAKERS]
         ],
         "available_market_names": [],
     }
@@ -618,7 +625,7 @@ def _sstats_parse_markets(odds_payload):
     return result
 
 
-def _sstats_request(path: str, api_key: str, params=None, timeout=(5, 25)):
+def _sstats_request(path: str, api_key: str, params=None, timeout=(5, 25), *, session=None):
     """GET SStats API using its documented ?apikey= authentication.
 
     Never include request URLs or exception strings in logs: both can expose
@@ -626,7 +633,7 @@ def _sstats_request(path: str, api_key: str, params=None, timeout=(5, 25)):
     """
     query = dict(params or {})
     query["apikey"] = str(api_key or "").strip()
-    return _sess.get(
+    return (session or _sess).get(
         f"{SSTATS_API_BASE}/{str(path).lstrip('/')}",
         params=query,
         headers={"Accept": "application/json"},
@@ -3293,7 +3300,7 @@ def _parse_sstats_timed_1x2(
                 "marketName": "Full Time Result", "bookmakerName": bookmaker,
                 "odds": [{"name": name, "value": price} for name, price in selections.items()],
             })
-    result = _sstats_parse_markets(bookmaker_rows)
+    result = _sstats_parse_markets(bookmaker_rows, keep_books=VALIDATED_1X2_BOOKMAKERS)
     if result["one_x_two_diagnostics"]["status"] != "confirmed":
         return None, "incomplete" if eligible_markets else "no_full_time_market"
     result["odds_received_at"] = received_at.isoformat()
@@ -3312,7 +3319,9 @@ def sstats_timed_1x2(event_id, api_key: str, *, reference_lines=()) -> tuple[dic
     cached = cache_get(cache_key, 300)
     try:
         if not isinstance(cached, dict):
-            response = _sstats_request("Ls/GameOdds", key, params={"id": event_id}, timeout=(4, 8))
+            response = _sstats_request(
+                "Ls/GameOdds", key, params={"id": event_id}, timeout=(3, 5), session=_timed_odds_session,
+            )
             if response.status_code != 200:
                 return None, f"HTTP {response.status_code}"
             snapshot = _sstats_unwrap(response.json())

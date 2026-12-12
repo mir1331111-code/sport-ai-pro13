@@ -1630,16 +1630,18 @@ def _attach_top_analysis(card, analysis, fixture_id, ai_status, received_at):
 
 
 def refresh_prematch_card(card, kickoff, now):
-    """Recheck the open match card without rescanning or retraining."""
+    """Recheck pre-match context without rescanning or retraining."""
     if not timedelta(seconds=20) < kickoff - now <= timedelta(minutes=90):
         return
     old = card.get("api_context") or {}
-    if (old.get("lineup") or {}).get("is_confirmed") and (old.get("referee") or {}).get("is_confirmed"):
+    if ((old.get("lineup") or {}).get("is_confirmed") and (old.get("referee") or {}).get("is_confirmed")
+            and old.get("injuries_is_confirmed")):
         return
 
     sstats_key = _runtime_secret("sstats_api_key_input", "SSTATS_API_KEY", "sstats_api_key")
     fdorg_token = _runtime_secret("fdorg_token_input", "FDORG_TOKEN", "fdorg_token")
-    if not ((sstats_key and card.get("sstats_game_id")) or (fdorg_token and card.get("fdorg_match_id"))):
+    if not ((sstats_key and (card.get("sstats_game_id") or card.get("sstats_event_id")))
+            or (fdorg_token and card.get("fdorg_match_id"))):
         return
     key = fixture_row_key(card.get("home_team"), card.get("away_team"), card.get("date_iso"))
     attempts = st.session_state.setdefault("_prematch_context_attempts", {})
@@ -1656,6 +1658,9 @@ def refresh_prematch_card(card, kickoff, now):
         fresh = contexts.get(key) or {}
         if not has_match_context(fresh):
             return
+        observed_at = _observed_time(fresh.get("timestamp"))
+        if observed_at is None or observed_at >= kickoff:
+            return
         merged = merge_context_snapshots(old, fresh)
         card["api_context"] = merged
         card["context_quality"] = assess_context_quality(merged)
@@ -1664,6 +1669,7 @@ def refresh_prematch_card(card, kickoff, now):
             fixture_id="|".join(key), kickoff_at=kickoff.isoformat(),
             observed_at=merged["timestamp"], context=merged, data_source=merged["provider"],
         )
+        return True
     except (OSError, sqlite3.Error, TypeError, ValueError):
         # Optional context does not interrupt the displayed pre-match forecast.
         return

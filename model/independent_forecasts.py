@@ -11,7 +11,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from betting.market_consensus import QUOTE_MAX_AGE, bookmaker_lines
+from betting.market_consensus import QUOTE_MAX_AGE, VALIDATED_BOOK_RULE, bookmaker_lines
 from betting.market_math import proportional_devig
 from config import APP_VERSION, DB_FILE, LLM_PROVIDERS, normalize_llm_provider
 from data.fixture_merge import is_sstats_market_source
@@ -519,7 +519,9 @@ def _observed_time(value: object) -> datetime | None:
         return None
 
 
-def _market_snapshot_line(card: dict, model_at: datetime, recorded_at: datetime) -> dict | None:
+def _market_snapshot_line(
+    card: dict, model_at: datetime, recorded_at: datetime, *, reuse_baseline=False,
+) -> dict | None:
     diagnostics = card.get("one_x_two_diagnostics")
     if not (
         isinstance(diagnostics, dict) and diagnostics.get("status") == "confirmed"
@@ -536,7 +538,9 @@ def _market_snapshot_line(card: dict, model_at: datetime, recorded_at: datetime)
     if len(stamps) != 1 or None in stamps:
         return None
     quote_at = stamps.pop()
-    if not timedelta(0) <= recorded_at - quote_at <= QUOTE_MAX_AGE or abs(model_at - quote_at) > QUOTE_MAX_AGE:
+    if not timedelta(0) <= recorded_at - quote_at <= QUOTE_MAX_AGE:
+        return None
+    if (model_at > quote_at if reuse_baseline else abs(model_at - quote_at) > QUOTE_MAX_AGE):
         return None
     updated_raw = card.get("odds_provider_updated_at")
     provider_at = _observed_time(updated_raw)
@@ -564,6 +568,7 @@ def _market_snapshot_line(card: dict, model_at: datetime, recorded_at: datetime)
         "bookmaker": book, "odds": odds, "odds_received_at": quote_at,
         "market_context": {
             "division": str(card.get("div") or "").strip(),
+            "selection_rule": VALIDATED_BOOK_RULE,
             "lines": [{"bookmaker": item["bookmaker"], "odds": item["odds"]} for item in lines],
             **({"provider_updated_at": provider_at.isoformat()} if provider_at else {}),
         } if same_response else None,

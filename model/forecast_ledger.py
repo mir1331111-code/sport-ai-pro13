@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS forecast_market_snapshots (
  market_context_json TEXT,
  PRIMARY KEY(forecast_key, model_at, odds_received_at)
 );
+CREATE INDEX IF NOT EXISTS idx_market_snapshot_recorded ON forecast_market_snapshots(recorded_at);
 """
 
 MARKET_SNAPSHOT_FIELDS = (
@@ -183,15 +184,24 @@ class ForecastLedger:
             )
             return cursor.rowcount
 
-    def market_snapshot_rows(self, *, model_version: str | None = None) -> list[dict]:
+    def market_snapshot_rows(
+        self, *, model_version: str | None = None, recorded_since: datetime | None = None,
+    ) -> list[dict]:
         """Read observations alongside the verified score from their fixture forecast."""
         query = """SELECT s.*, f.fixture_id, f.home_team, f.away_team, f.league, f.model_version, f.result,
-                   f.home_score, f.away_score, f.settled_at
+                   f.home_score, f.away_score, f.settled_at, f.challenger_json,
+                   f.forecast_at AS baseline_at, f.created_at AS baseline_created_at,
+                   f.timing_verified AS baseline_timing_verified
                    FROM forecast_market_snapshots s JOIN forecasts f USING(forecast_key)"""
-        params = ()
+        conditions, params = [], []
         if model_version is not None:
-            query += " WHERE f.model_version=?"
-            params = (model_version,)
+            conditions.append("f.model_version=?")
+            params.append(model_version)
+        if recorded_since is not None:
+            conditions.append("s.recorded_at>=?")
+            params.append(_timestamp(recorded_since))
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
         query += " ORDER BY s.model_at, s.odds_received_at, s.forecast_key"
         with self._connect() as conn:
             return [dict(row) for row in conn.execute(query, params)]
@@ -393,6 +403,7 @@ class ForecastLedger:
 
     def rows(
         self, *, settled_only: bool = False, model_version: str | None = None, challenger_only: bool = False,
+        kickoff_after: datetime | None = None,
     ) -> list[dict]:
         query = "SELECT * FROM forecasts"
         clauses, params = [], []
@@ -403,6 +414,9 @@ class ForecastLedger:
         if model_version is not None:
             clauses.append("model_version=?")
             params.append(model_version)
+        if kickoff_after is not None:
+            clauses.append("kickoff_at>?")
+            params.append(_timestamp(kickoff_after))
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY forecast_at, id"
