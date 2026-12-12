@@ -32,7 +32,7 @@ if os.environ.get("NEURO_KEEP_PROXY") != "1":
 
 st.set_page_config(page_title="NEURO BET PRO",
                    page_icon="🏟", layout="wide",
-                   initial_sidebar_state="auto")
+                   initial_sidebar_state="collapsed")
 
 from config import (APP_VERSION, APP_BUILD_ID, LLM_PROVIDERS, DATA_VERSION,  # noqa: E402
                     AUTO_SETTLE_THROTTLE_SEC, DB_FILE, normalize_llm_provider)
@@ -171,6 +171,7 @@ except ImportError as exc:
     settlement_ready = _settlement_ready_compat
     _SETTLEMENT_READY_FALLBACK = True
 from model.independent_forecasts import settle_due_forecasts  # noqa: E402
+from data.fixture_time import app_timezone  # noqa: E402
 from ui import theme  # noqa: E402
 from ui.tabs import scanner, portfolio, stats, calculator, backtest, analytics, dashboard, ai_analysis  # noqa: E402
 
@@ -1520,6 +1521,41 @@ with st.sidebar:
     # API keys, risk settings, settlement and backup controls remain available here.
 
 # ==================== ACTIVE WORKSPACE ====================
+_primary_navigation = {
+    "🏠 Дашборд": "Матчи",
+    "🏟 Сканер матчей": "Сканер",
+    "📊 Прогнозы": "Прогнозы",
+    "🧭 Качество данных": "Качество данных",
+    "🧪 Model Lab": "Model Lab",
+}
+
+
+def _navigate_workspace(section):
+    st.session_state["_pending_terminal_navigation_v16"] = section
+
+
+def _workspace_link(section, title):
+    st.button(
+        title, key=f"mc_nav_{section}",
+        type="primary" if active_section == section else "tertiary",
+        width="content", on_click=_navigate_workspace, args=(section,),
+    )
+
+
+with st.container(key="mc_nav", horizontal=True, vertical_alignment="center", gap="xsmall"):
+    st.html("<span class='mc-brand'>Sport<b>AI</b></span>", width="content")
+    for section, title in _primary_navigation.items():
+        _workspace_link(section, title)
+    with st.popover("Ещё", type="tertiary", key=f"mc_nav_more_{active_section}"):
+        for section, (title, _) in TERMINAL_SECTIONS.items():
+            if section not in _primary_navigation:
+                _workspace_link(section, title)
+    _nav_now = datetime.now(app_timezone())
+    st.html(
+        f"<time class='mc-nav-clock' datetime='{_nav_now.isoformat()}'>{_nav_now:%d.%m.%Y · %H:%M %Z}</time>",
+        width="content",
+    )
+
 if active_section == "🏠 Дашборд":
     dashboard.render(matrix_n)
     dashboard.refresh_live_data()
