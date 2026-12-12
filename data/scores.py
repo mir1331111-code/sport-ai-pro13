@@ -217,6 +217,7 @@ def _espn_day(date_iso: str) -> list:
                 "hs": int(home[1]), "as": int(away[1]),
                 "status": "AET" if extra else "FT",
                 "date": event_day,
+                "kickoff_at": e.get("date"),
                 "league": str(league_meta.get("name") or "ESPN Soccer"),
                 "fixture_id": str(e.get("id") or ""),
                 "source": "ESPN",
@@ -420,6 +421,7 @@ def _fdorg_range(date_iso: str, token: str | None = None) -> list:
                 "duration": duration,
                 "regulation_time": bool(regulation_time_available),
                 "date": _source_local_day(m.get("utcDate")) or "",
+                "kickoff_at": m.get("utcDate"),
                 "league": str(competition.get("name") or "football-data.org"),
                 "fixture_id": str(m.get("id") or ""),
                 "source": "football-data.org",
@@ -504,13 +506,17 @@ def _olb_league(league: str, season: int) -> list:
             hs, ags = final_result.get("pointsTeam1"), final_result.get("pointsTeam2")
             if not h or not a or hs is None or ags is None:
                 continue
+            regulation = next((result for result in results if result.get("resultTypeID") in (2, "2")), None)
             out.append({
                 "home": h, "away": a, "hs": int(hs), "as": int(ags),
                 "status": "AET" if duration != "REGULAR" else "FT",
                 "duration": duration,
+                "score_90_minutes": [int(regulation["pointsTeam1"]), int(regulation["pointsTeam2"])]
+                if regulation else None,
                 "date": _source_local_day(
                     m.get("matchDateTimeUTC") or m.get("matchDateTime")
                 ) or "",
+                "kickoff_at": m.get("matchDateTimeUTC"),
                 "league": {"bl1": "Bundesliga", "bl2": "2. Bundesliga",
                            "bl3": "3. Liga"}.get(league, league.upper()),
                 "fixture_id": str(m.get("matchID") or ""),
@@ -584,6 +590,37 @@ def find_match_score(
     return None
 
 
+def _calendar_kickoff(value):
+    try:
+        stamp = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+        return stamp if stamp.utcoffset() is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _score_90_minutes(row, *, source_row=False):
+    # Old archive entries store the official score only. Full-time results
+    # can be reused, but an extra-time result needs explicit regulation data.
+    score = row.get("score_90_minutes")
+    if score is None:
+        if row.get("status") != "FT" and not (source_row and row.get("regulation_time")):
+            return None
+        fields = ("hs", "as") if source_row else ("home_score", "away_score")
+        score = [row.get(field) for field in fields]
+    if not isinstance(score, (list, tuple)) or len(score) != 2:
+        return None
+    try:
+        home, away = map(int, score)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return [home, away] if min(home, away) >= 0 else None
+
+
+def archive_1x2_score(row):
+    """Return a regulation-time score suitable for evaluating a 1X2 pick."""
+    return None if row.get("score_conflict") else _score_90_minutes(row)
+
+
 def completed_matches_for_day(
     date_iso: str, *, token: str | None = None,
     sstats_api_key: str | None = None,
@@ -638,6 +675,7 @@ def completed_matches_for_day(
             if unique_key in source_seen[source]:
                 continue
             source_seen[source].add(unique_key)
+            kickoff = _calendar_kickoff(original.get("kickoff_at") or original.get("date"))
             item = {
                 "date": day,
                 "home": home,
@@ -646,6 +684,8 @@ def completed_matches_for_day(
                 "away_score": away_score,
                 "score": f"{home_score}:{away_score}",
                 "status": status,
+                "kickoff_at": kickoff.isoformat() if kickoff else None,
+                "score_90_minutes": _score_90_minutes({**original, "status": status}, source_row=True),
                 "duration": str(original.get("duration") or ""),
                 "league": str(original.get("league") or source),
                 "fixture_id": str(original.get("fixture_id") or ""),
@@ -739,6 +779,7 @@ def completed_matches_for_day(
                         "official_as": away_score,
                         "status": "FT",
                         "date": _source_local_day(game.get("date")) or day,
+                        "kickoff_at": game.get("date"),
                         "league": str(league_name),
                         "fixture_id": str(game.get("id") or ""),
                         "source": "SStats",
@@ -768,9 +809,16 @@ def completed_matches_for_day(
         for source in item["sources"]:
             if source not in existing["sources"]:
                 existing["sources"].append(source)
+        if not existing["kickoff_at"]:
+            existing["kickoff_at"] = item["kickoff_at"]
+        score_90 = item["score_90_minutes"]
+        old_score_90 = existing["score_90_minutes"]
+        if old_score_90 is None:
+            existing["score_90_minutes"] = score_90
         if (
             existing["home_score"] != item["home_score"]
             or existing["away_score"] != item["away_score"]
+            or (old_score_90 is not None and score_90 is not None and old_score_90 != score_90)
         ):
             existing["score_conflict"] = True
             alternative = {

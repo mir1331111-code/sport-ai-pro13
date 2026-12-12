@@ -6,17 +6,19 @@ import os
 
 import streamlit as st
 
-from data.scores import completed_matches_for_day
+from data.scores import archive_1x2_score, completed_matches_for_day
 from data.fixture_time import app_timezone
 from storage import sqlite_store as db
 from storage.user_datasets import export_user_datasets
 from betting.event_shortlist import build_market_coverage
 from config import DB_FILE
-from model.independent_forecasts import comparison_report, parse_llm_probabilities
+from model.independent_forecasts import _observed_time, comparison_report, parse_llm_probabilities
 from model.forecast_ledger import ForecastLedger
 from model.forecast_ledger import MarketForecastLedger
 from model.audit_export import build_audit_export
 from model.independent_forecasts import compare_forecast_rows
+from model.prematch_challenger import archived_challenger_probabilities
+from model.prematch_selection import SELECTION_LABEL, qualifying_favorite, verified_snapshot_line
 from storage.secret_store import load_local_secrets
 from data.team_names import normalize_team
 
@@ -800,57 +802,50 @@ def _prediction_label(row):
 
 
 def _prediction_rows_for_day(day, matches):
-    """Join immutable pre-match model/LLM ledger rows to exact completed fixtures."""
-    result = {}
+    """Match one ledger fixture per archive event and check when it was saved."""
     try:
         rows = ForecastLedger(DB_FILE).rows()
     except Exception:
         rows = []
-    wanted = {
-        (normalize_team(item.get("home") or ""), normalize_team(item.get("away") or "")): item
-        for item in matches if isinstance(item, dict)
-    }
-    if not wanted:
-        return result
+    wanted = defaultdict(list)
+    for index, item in enumerate(matches):
+        names = (normalize_team(item.get("home") or ""), normalize_team(item.get("away") or ""))
+        if all(names):
+            wanted[names].append((index, _observed_time(item.get("kickoff_at"))))
+
+    candidates = defaultdict(lambda: defaultdict(dict))
     for row in rows:
-        if not isinstance(row, dict):
+        fixture_id = row.get("fixture_id")
+        if not fixture_id or not row.get("timing_verified"):
             continue
-        kickoff_raw = str(row.get("kickoff_at") or "").strip()
-        forecast_raw = str(row.get("forecast_at") or "").strip()
-        try:
-            kickoff = datetime.fromisoformat(kickoff_raw.replace("Z", "+00:00"))
-            kickoff_day = kickoff.astimezone(app_timezone()).date() if kickoff.tzinfo else kickoff.date()
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if kickoff_day.isoformat() != day:
+        kickoff, predicted, saved = (
+            _observed_time(row.get(key)) for key in ("kickoff_at", "forecast_at", "created_at")
+        )
+        if not (kickoff and predicted and saved and predicted <= saved < kickoff
+                and kickoff.astimezone(app_timezone()).date().isoformat() == day):
             continue
         home_key = normalize_team(row.get("home_team") or "")
         away_key = normalize_team(row.get("away_team") or "")
-        identity = (home_key, away_key)
-        if identity not in wanted:
+        targets = wanted.get((home_key, away_key), ())
+        exact = [index for index, stamp in targets if stamp == kickoff]
+        if len(exact) != 1 and not (not exact and len(targets) == 1 and targets[0][1] is None):
             continue
-        try:
-            forecast_at = datetime.fromisoformat(forecast_raw.replace("Z", "+00:00"))
-            if kickoff.tzinfo and forecast_at.tzinfo:
-                if forecast_at >= kickoff:
-                    continue
-            elif forecast_at.replace(tzinfo=None) >= kickoff.replace(tzinfo=None):
-                continue
-        except (TypeError, ValueError, OverflowError):
-            continue
+        index = exact[0] if exact else targets[0][0]
         version = str(row.get("model_version") or "")
         family = (
             "ai" if version.startswith("independent-llm-")
             else "model" if version.startswith("main-model-")
             else ""
         )
-        if not family:
+        if not family or _prediction_label(row) == "—":
             continue
-        target = result.setdefault(identity, {})
+        target = candidates[index][fixture_id]
         previous = target.get(family)
-        if previous is None or str(row.get("forecast_at") or "") > str(previous.get("forecast_at") or ""):
+        if previous is None or predicted > _observed_time(previous["forecast_at"]):
             target[family] = row
-    return result
+    return {
+        index: next(iter(fixtures.values())) for index, fixtures in candidates.items() if len(fixtures) == 1
+    }
 
 
 def _format_entry_odds(row):
@@ -869,6 +864,61 @@ def _format_entry_odds(row):
     return " / ".join(labels) + (f" · {source}" if source else "")
 
 
+def _daily_market_lines(prediction_index):
+    models = {
+        (row["fixture_id"], _observed_time(row["kickoff_at"]))
+        for forecasts in prediction_index.values() if (row := forecasts.get("model"))
+    }
+    if not models:
+        return {}, {}
+    try:
+        snapshots = ForecastLedger(DB_FILE).market_snapshot_rows()
+    except Exception:
+        return {}, {}
+    latest, first_selected = {}, {}
+    fixture_ids = {key[0] for key in models}
+    for row in snapshots:
+        if row["fixture_id"] not in fixture_ids:
+            continue
+        line = verified_snapshot_line(row)
+        if line is None:
+            continue
+        key = (row["fixture_id"], line["kickoff_at"])
+        if key not in models:
+            continue
+        if key not in latest or line["observed_at"] > latest[key]["observed_at"]:
+            latest[key] = line
+        if qualifying_favorite(line["probabilities"]) and (
+            key not in first_selected or line["observed_at"] < first_selected[key]["observed_at"]
+        ):
+            first_selected[key] = line
+    return latest, first_selected
+
+
+def _record_daily_pair(scores, label, candidate, base, actual):
+    if candidate:
+        scores[label].append((max(candidate, key=candidate.get) == actual, base == actual))
+
+
+def _render_daily_pairs(scores, eligible):
+    st.markdown("**Проверка точности на тех же матчах**")
+    if not scores:
+        st.caption("Пары с CatBoost или проверенной линией появятся после завершения матчей.")
+        return
+    rows = []
+    for label, pairs in scores.items():
+        count = len(pairs)
+        hits = sum(hit for hit, _ in pairs)
+        base_hits = sum(hit for _, hit in pairs)
+        rows.append({
+            "Вариант": label, "Попадания": f"{hits}/{count}", "Точность": f"{hits/count:.1%}",
+            "Базовая модель на тех же матчах": f"{base_hits}/{count} · {base_hits/count:.1%}",
+            "Охват результатов за день": f"{count/eligible:.1%}",
+        })
+    st.dataframe(rows, hide_index=True, width="stretch")
+    st.caption("Для линии берётся последний проверенный снимок до старта, для отбора 75% — первый подходящий.")
+
+
 def _render_results_archive():
     """Daily results archive with durable storage and pre-match prediction comparison."""
     st.subheader("⚽ История вчерашних и завершённых матчей")
@@ -878,10 +928,10 @@ def _render_results_archive():
         "реально записаны до начала матча; отсутствующие данные не подставляются."
     )
 
-    today = datetime.now(app_timezone()).date()
-    default_day = today - timedelta(days=1)
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(app_timezone()).date()
     selected_day = st.date_input(
-        "Дата матчей", value=default_day,
+        "Дата матчей", value=today,
         min_value=today - timedelta(days=365), max_value=today,
         key="stats_results_selected_day",
     )
@@ -901,7 +951,7 @@ def _render_results_archive():
         st.session_state[force_key] = True
 
     result_data = st.session_state.get(result_state_key)
-    if not isinstance(result_data, dict) and not st.session_state.get(force_key):
+    if not isinstance(result_data, dict):
         try:
             result_data = db.fetch_completed_results(date_key)
         except Exception as exc:
@@ -910,15 +960,17 @@ def _render_results_archive():
         if isinstance(result_data, dict):
             st.session_state[result_state_key] = result_data
 
-    should_fetch = (
-        bool(st.session_state.get(force_key))
-        or (
-            not isinstance(result_data, dict)
-            and not st.session_state.get(attempted_key)
-        )
+    last_attempt = st.session_state.get(attempted_key)
+    archived_at = _observed_time((result_data or {}).get("archive_updated_at"))
+    recent = now - timedelta(minutes=15)
+    due_today = selected_day == today and not any(
+        stamp and stamp > recent for stamp in (last_attempt, archived_at)
     )
+    should_fetch = (bool(st.session_state.get(force_key)) or due_today
+                    or (not isinstance(result_data, dict) and not last_attempt))
     if should_fetch:
-        st.session_state[attempted_key] = True
+        previous_archive = result_data
+        st.session_state[attempted_key] = now
         fdorg_token = _results_api_secret(
             "fdorg_token_input", ("FDORG_TOKEN",),
             ("FDORG_TOKEN", "fdorg_token"), "fdorg_token",
@@ -933,18 +985,23 @@ def _render_results_archive():
                     date_key, token=fdorg_token or None,
                     sstats_api_key=sstats_key or None,
                 )
-            st.session_state[result_state_key] = result_data
-            try:
-                saved_at = db.save_completed_results(result_data)
-                result_data["archive_updated_at"] = saved_at
-            except Exception as save_exc:
-                result_data["archive_save_error"] = (
-                    f"{type(save_exc).__name__}: {str(save_exc)[:140]}"
-                )
+            previous_matches = (previous_archive or {}).get("matches") or []
+            if not result_data["matches"] and previous_matches:
+                st.warning("Источники вернули пустой ответ. Показаны последние сохранённые результаты.")
+                result_data = previous_archive
+            else:
+                try:
+                    saved_at = db.save_completed_results(result_data)
+                    result_data["archive_updated_at"] = saved_at
+                except Exception as save_exc:
+                    result_data["archive_save_error"] = (
+                        f"{type(save_exc).__name__}: {str(save_exc)[:140]}"
+                    )
             st.session_state[result_state_key] = result_data
             st.session_state.pop(force_key, None)
         except Exception as exc:
-            st.session_state[result_state_key] = {
+            st.warning(f"Не удалось обновить результаты: {type(exc).__name__}.")
+            st.session_state[result_state_key] = previous_archive or {
                 "date": date_key, "matches": [], "source_counts": {},
                 "source_errors": {"archive": f"{type(exc).__name__}: {str(exc)[:180]}"},
                 "total": 0, "goals": 0, "home_wins": 0, "draws": 0,
@@ -972,47 +1029,54 @@ def _render_results_archive():
         import pandas as pd
 
         table = []
+        latest_market, first_selected = _daily_market_lines(prediction_index)
+        pairs = defaultdict(list)
         compared = {"model": 0, "model_correct": 0, "ai": 0, "ai_correct": 0}
-        for item in matches:
-            identity = (
-                normalize_team(item.get("home") or ""),
-                normalize_team(item.get("away") or ""),
-            )
-            forecasts = prediction_index.get(identity, {})
+        eligible = 0
+        for index, item in enumerate(matches):
+            forecasts = prediction_index.get(index, {})
             model_row = forecasts.get("model") or {}
             ai_row = forecasts.get("ai") or {}
-            actual = _result_outcome(item.get("home_score"), item.get("away_score"))
-            model_label = _prediction_label(model_row) if model_row else "Прогноза не было"
+            score = archive_1x2_score(item)
+            actual = _result_outcome(*score) if score is not None else ""
+            eligible += int(bool(actual))
+            model_label = _prediction_label(model_row) if model_row else "Нет подтверждённого прогноза"
             ai_label = _prediction_label(ai_row) if ai_row else "ИИ не анализировал"
-            model_pick = ""
-            ai_pick = ""
-            if model_row:
-                text = _prediction_label(model_row).split(" ", 1)[0]
-                model_pick = {"П1": "H", "X": "D", "П2": "A"}.get(text, "")
+            if model_row and actual:
+                model_pick = {"П1": "H", "X": "D", "П2": "A"}[model_label.split(" ", 1)[0]]
                 compared["model"] += 1
-                compared["model_correct"] += int(bool(actual) and model_pick == actual)
-            if ai_row:
-                text = _prediction_label(ai_row).split(" ", 1)[0]
-                ai_pick = {"П1": "H", "X": "D", "П2": "A"}.get(text, "")
+                compared["model_correct"] += int(model_pick == actual)
+                market_key = (model_row["fixture_id"], _observed_time(model_row["kickoff_at"]))
+                for label, probabilities in (
+                    ("CatBoost", archived_challenger_probabilities(model_row.get("challenger"))),
+                    ("Проверенная линия", latest_market.get(market_key, {}).get("probabilities")),
+                    (SELECTION_LABEL, first_selected.get(market_key, {}).get("probabilities")),
+                ):
+                    _record_daily_pair(pairs, label, probabilities, model_pick, actual)
+            if ai_row and actual:
+                ai_pick = {"П1": "H", "X": "D", "П2": "A"}[ai_label.split(" ", 1)[0]]
                 compared["ai"] += 1
-                compared["ai_correct"] += int(bool(actual) and ai_pick == actual)
+                compared["ai_correct"] += int(ai_pick == actual)
+                if model_row:
+                    _record_daily_pair(pairs, "Независимый ИИ", ai_row["probabilities"], model_pick, actual)
+            check = "OK" if actual else "Нет подтверждённого счёта 90 мин"
+            if item.get("score_conflict"):
+                check = "Расхождение: " + "; ".join(
+                    f"{x.get('score')} ({x.get('source')})" for x in item.get("alternate_scores") or []
+                )
             quote_row = model_row or ai_row
             odds_text = _format_entry_odds(quote_row) if quote_row else "Нет сохранённой линии"
             table.append({
                 "Лига": item.get("league") or "—",
                 "Матч": f"{item.get('home')} — {item.get('away')}",
                 "Счёт": item.get("score") or "—",
+                "Счёт 90 мин": ":".join(map(str, score)) if score is not None else "—",
                 "Факт": {"H": "П1", "D": "X", "A": "П2"}.get(actual, "—"),
                 "Прогноз модели": model_label,
                 "ИИ": ai_label,
                 "Предматчевые кэфы 1X2": odds_text,
                 "Источник счёта": ", ".join(item.get("sources") or []),
-                "Проверка": (
-                    "Расхождение: " + "; ".join(
-                        f"{x.get('score')} ({x.get('source')})"
-                        for x in item.get("alternate_scores") or []
-                    ) if item.get("score_conflict") else "OK"
-                ),
+                "Проверка": check,
             })
             joined_rows.append({
                 "home": item.get("home"), "away": item.get("away"),
@@ -1027,18 +1091,19 @@ def _render_results_archive():
         )
         summary_cols[1].metric(
             "Совпало с фактом · модель",
-            f"{compared['model_correct']}/{compared['model']}" if compared["model"] else "—",
+            f"{compared['model_correct']}/{compared['model']} · {compared['model_correct']/compared['model']:.1%}"
+            if compared["model"] else "—",
         )
         summary_cols[2].metric("Разборов ИИ", compared["ai"])
         summary_cols[3].metric(
             "Совпало с фактом · ИИ",
-            f"{compared['ai_correct']}/{compared['ai']}" if compared["ai"] else "—",
+            f"{compared['ai_correct']}/{compared['ai']} · {compared['ai_correct']/compared['ai']:.1%}"
+            if compared["ai"] else "—",
         )
-        st.caption(
-            "Если написано «Прогноза не было», система не сохраняла для этого матча "
-            "предматчевый прогноз. Текущие вероятности не переносятся задним числом "
-            "на вчерашнюю игру — это предотвратит утечку будущей информации."
-        )
+        st.caption(f"Счёт за 90 минут подтверждён у {eligible} из {len(matches)} матчей. "
+                   f"С моделью сопоставлено {compared['model']} · без подтверждённого прогноза "
+                   f"{eligible - compared['model']}.")
+        _render_daily_pairs(pairs, eligible)
     else:
         st.warning(
             "Завершённые матчи за эту дату не найдены в подключённых источниках. "

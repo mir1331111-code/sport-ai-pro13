@@ -1,7 +1,9 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
-from data.scores import completed_matches_for_day, _source_local_day
+from data.scores import archive_1x2_score, completed_matches_for_day, _source_local_day
+from data.fixture_time import app_timezone
 
 
 class CompletedMatchArchiveTests(unittest.TestCase):
@@ -59,6 +61,7 @@ class CompletedMatchArchiveTests(unittest.TestCase):
             result["matches"][0]["alternate_scores"],
             [{"score": "1:1", "source": "football-data.org"}],
         )
+        self.assertIsNone(archive_1x2_score(result["matches"][0]))
 
     def test_filters_out_results_from_other_dates(self):
         with (
@@ -166,7 +169,7 @@ class CompletedMatchArchiveTests(unittest.TestCase):
             patch("data.scores._fdorg_range", return_value=[
                 {"home": "Cup Home", "away": "Cup Away",
                  "hs": 1, "as": 1, "official_hs": 2, "official_as": 1,
-                 "status": "AET", "duration": "EXTRA_TIME",
+                 "status": "AET", "duration": "EXTRA_TIME", "regulation_time": True,
                  "date": "2026-11-06"}
             ]),
             patch("data.scores._olb_season", return_value=2026),
@@ -175,6 +178,8 @@ class CompletedMatchArchiveTests(unittest.TestCase):
             result = completed_matches_for_day("2026-11-06", token="test-token")
         self.assertEqual(result["matches"][0]["score"], "2:1")
         self.assertEqual(result["matches"][0]["duration"], "EXTRA_TIME")
+        self.assertEqual(archive_1x2_score(result["matches"][0]), [1, 1])
+        self.assertIsNone(archive_1x2_score({"status": "AET", "home_score": 2, "away_score": 1}))
 
     def test_openligadb_selects_final_result_stage_not_only_90_minutes(self):
         payload = [{
@@ -202,6 +207,7 @@ class CompletedMatchArchiveTests(unittest.TestCase):
         self.assertEqual((rows[0]["hs"], rows[0]["as"]), (2, 1))
         self.assertEqual(rows[0]["status"], "AET")
         self.assertEqual(rows[0]["duration"], "EXTRA_TIME")
+        self.assertEqual(rows[0]["score_90_minutes"], [1, 1])
 
     def test_archive_includes_verified_sstats_full_time_results(self):
         from unittest.mock import patch
@@ -275,6 +281,48 @@ class CompletedMatchArchiveTests(unittest.TestCase):
             result["source_errors"]["football-data.org"],
             "API token not configured",
         )
+
+
+class DailyForecastAccuracyTests(unittest.TestCase):
+    def test_statistics_use_verified_timing_and_only_regulation_scores(self):
+        from streamlit.testing.v1 import AppTest
+
+        now = datetime.now(app_timezone())
+        day = now.date().isoformat()
+        kickoff = now.replace(hour=17, minute=0, second=0, microsecond=0)
+        matches = [
+            {"home": "Cup Home", "away": "Cup Away", "status": "AET",
+             "score": "2:1", "score_90_minutes": [1, 1], "kickoff_at": kickoff.isoformat()},
+            {"home": "Other Home", "away": "Other Away", "status": "FT",
+             "score": "1:0", "score_90_minutes": [1, 0], "score_conflict": True},
+            {"home": "Late Home", "away": "Late Away", "status": "FT",
+             "score": "1:0", "score_90_minutes": [1, 0]},
+        ]
+        forecasts = [
+            {"fixture_id": str(index), "home_team": item["home"], "away_team": item["away"],
+             "model_version": "main-model-test", "timing_verified": True,
+             "probabilities": {"H": .3, "D": .5, "A": .2},
+             "kickoff_at": kickoff.isoformat(),
+             "forecast_at": (kickoff - timedelta(hours=2)).isoformat(),
+             "created_at": (kickoff + timedelta(minutes=1) if index == 2 else kickoff - timedelta(hours=1)).isoformat()}
+            for index, item in enumerate(matches)
+        ]
+        archive = {"date": day, "matches": matches, "total": len(matches),
+                   "score_conflicts": 1, "archive_updated_at": now.astimezone(timezone.utc).isoformat()}
+        with (
+            patch("ui.tabs.stats.ForecastLedger") as ledger,
+            patch("ui.tabs.stats.db.fetch_completed_results", return_value=archive),
+        ):
+            ledger.return_value.rows.return_value = forecasts
+            ledger.return_value.market_snapshot_rows.return_value = []
+            app = AppTest.from_string("from ui.tabs.stats import _render_results_archive\n_render_results_archive()").run()
+
+        self.assertFalse(app.exception)
+        totals = {metric.label: metric.value for metric in app.metric}
+        self.assertEqual(totals["Матчей найдено"], "3")
+        self.assertEqual(totals["Совпало с фактом · модель"], "1/1 · 100.0%")
+        self.assertEqual(app.dataframe[0].value["Факт"].tolist(), ["X", "—", "П1"])
+        self.assertEqual(app.dataframe[0].value.iloc[2]["Прогноз модели"], "Нет подтверждённого прогноза")
 
 
 if __name__ == "__main__":

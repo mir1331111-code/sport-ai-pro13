@@ -138,6 +138,9 @@ class ScanUIRecoveryTests(unittest.TestCase):
             app.button_group(key="mc_match_filter").set_value("Сегодня").run()
             self.assertFalse(app.exception)
             self.assertEqual(app.dataframe[0].value["Матч"].tolist(), ["Сегодня вечером"])
+            app.button_group(key="mc_match_filter").set_value("Завтра").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.dataframe[0].value["Матч"].tolist(), ["Завтра ночью"])
 
     def test_scanner_slider_horizon_is_used_for_schedule_context_and_prediction(self):
         from ui.tabs import scanner
