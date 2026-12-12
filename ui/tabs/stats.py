@@ -13,8 +13,7 @@ from storage.user_datasets import export_user_datasets
 from betting.event_shortlist import build_market_coverage
 from config import DB_FILE
 from model.independent_forecasts import _observed_time, comparison_report, parse_llm_probabilities
-from model.forecast_ledger import ForecastLedger
-from model.forecast_ledger import MarketForecastLedger
+from model.forecast_ledger import ForecastLedger, MarketForecastLedger, OUTCOMES
 from model.audit_export import build_audit_export
 from model.independent_forecasts import compare_forecast_rows
 from model.prematch_challenger import archived_challenger_probabilities
@@ -788,7 +787,7 @@ def _prediction_label(row):
     if not isinstance(probabilities, dict):
         return "—"
     values = {}
-    for key in ("H", "D", "A"):
+    for key in OUTCOMES:
         try:
             value = float(probabilities.get(key))
         except (TypeError, ValueError, OverflowError):
@@ -797,7 +796,7 @@ def _prediction_label(row):
             values[key] = value
     if len(values) != 3:
         return "—"
-    code = max(values, key=values.get)
+    code = max(OUTCOMES, key=values.get)
     return f"{ {'H': 'П1', 'D': 'X', 'A': 'П2'}[code] } {values[code]:.0%}"
 
 
@@ -897,7 +896,8 @@ def _daily_market_lines(prediction_index):
 
 def _record_daily_pair(scores, label, candidate, base, actual):
     if candidate:
-        scores[label].append((max(candidate, key=candidate.get) == actual, base == actual))
+        pick = max(OUTCOMES, key=candidate.__getitem__)
+        scores[label].append((pick == actual, base == actual))
 
 
 def _render_daily_pairs(scores, eligible):
