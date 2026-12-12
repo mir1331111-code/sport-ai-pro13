@@ -24,7 +24,7 @@ from model.prematch_benchmark import (
     pooled_prematch_cohort, prematch_cohorts,
 )
 from model.prematch_challenger import archive_report, evaluate_live_challenger
-from model.prematch_selection import ARCHIVE_RESULTS, evaluate_live_selection
+from model.prematch_selection import ARCHIVE_RESULTS, TOP_MARKET_ARCHIVE, evaluate_live_selection
 from model.prematch_calibration import (
     MIN_EVALUATION_DAYS, MIN_EVALUATION_MATCHES, MIN_FIT_MATCHES, evaluate_calibration_experiment,
 )
@@ -987,14 +987,18 @@ def _render_adaptive_market(cohorts, selected):
 
 def _render_accuracy_selection(snapshots):
     with st.expander("Отбор 75% · попадания и охват"):
-        st.caption("Пять ведущих лиг. Учитывается фаворит, которому свежая линия одного букмекера даёт от 75% после снятия маржи.")
+        st.caption("Пять ведущих лиг. В «Топ» попадают фавориты от 70% по свежей линии без маржи. Для «Отбора 75%» действует порог 75%.")
         st.markdown("**Архивная проверка**")
+        top = {row["book"]: row for row in TOP_MARKET_ARCHIVE}
         st.dataframe([
             {
                 "Букмекер": row["book"], "Период": row["period"],
-                "Попадания": f'{row["hits"]}/{row["selected"]}',
-                "Точность": f'{row["hits"] / row["selected"]:.1%}',
-                "Охват": f'{row["selected"] / row["matches"]:.1%}',
+                "Попадания от 70%": f'{top[row["book"]]["hits"]}/{top[row["book"]]["selected"]}',
+                "Точность от 70%": f'{top[row["book"]]["hits"] / top[row["book"]]["selected"]:.1%}',
+                "Охват от 70%": f'{top[row["book"]]["selected"] / top[row["book"]]["matches"]:.1%}',
+                "Попадания от 75%": f'{row["hits"]}/{row["selected"]}',
+                "Точность от 75%": f'{row["hits"] / row["selected"]:.1%}',
+                "Охват от 75%": f'{row["selected"] / row["matches"]:.1%}',
                 "Нижняя граница 95%": f'{row["lower"]:.1%}',
             }
             for row in ARCHIVE_RESULTS

@@ -17,7 +17,10 @@ from model.forecast_ledger import ForecastLedger, MarketForecastLedger, OUTCOMES
 from model.audit_export import build_audit_export
 from model.independent_forecasts import compare_forecast_rows
 from model.prematch_challenger import archived_challenger_probabilities
-from model.prematch_selection import SELECTION_LABEL, qualifying_favorite, verified_snapshot_line
+from model.prematch_selection import (
+    MIN_FAVORITE_PROBABILITY, SELECTION_LABEL, TOP_MARKET_LABEL, TOP_MARKET_PROBABILITY,
+    qualifying_favorite, verified_snapshot_line,
+)
 from storage.secret_store import load_local_secrets
 from data.team_names import normalize_team
 
@@ -868,13 +871,15 @@ def _daily_market_lines(prediction_index):
         (row["fixture_id"], _observed_time(row["kickoff_at"]))
         for forecasts in prediction_index.values() if (row := forecasts.get("model"))
     }
+    thresholds = {TOP_MARKET_LABEL: TOP_MARKET_PROBABILITY, SELECTION_LABEL: MIN_FAVORITE_PROBABILITY}
+    first_selected = {label: {} for label in thresholds}
     if not models:
-        return {}, {}
+        return {}, first_selected
     try:
         snapshots = ForecastLedger(DB_FILE).market_snapshot_rows()
     except Exception:
-        return {}, {}
-    latest, first_selected = {}, {}
+        return {}, first_selected
+    latest = {}
     fixture_ids = {key[0] for key in models}
     for row in snapshots:
         if row["fixture_id"] not in fixture_ids:
@@ -887,10 +892,12 @@ def _daily_market_lines(prediction_index):
             continue
         if key not in latest or line["observed_at"] > latest[key]["observed_at"]:
             latest[key] = line
-        if qualifying_favorite(line["probabilities"]) and (
-            key not in first_selected or line["observed_at"] < first_selected[key]["observed_at"]
-        ):
-            first_selected[key] = line
+        for label, threshold in thresholds.items():
+            selected = first_selected[label]
+            if qualifying_favorite(line["probabilities"], minimum=threshold) and (
+                key not in selected or line["observed_at"] < selected[key]["observed_at"]
+            ):
+                selected[key] = line
     return latest, first_selected
 
 
@@ -916,7 +923,7 @@ def _render_daily_pairs(scores, eligible):
             "Охват результатов за день": f"{count/eligible:.1%}",
         })
     st.dataframe(rows, hide_index=True, width="stretch")
-    st.caption("Для линии берётся последний проверенный снимок до старта, для отбора 75% — первый подходящий.")
+    st.caption("Для линии берётся последний проверенный снимок до старта, для порогов 70% и 75% — первый подходящий.")
 
 
 def _render_results_archive():
@@ -1050,7 +1057,8 @@ def _render_results_archive():
                 for label, probabilities in (
                     ("CatBoost", archived_challenger_probabilities(model_row.get("challenger"))),
                     ("Проверенная линия", latest_market.get(market_key, {}).get("probabilities")),
-                    (SELECTION_LABEL, first_selected.get(market_key, {}).get("probabilities")),
+                    *((label, selected.get(market_key, {}).get("probabilities"))
+                      for label, selected in first_selected.items()),
                 ):
                     _record_daily_pair(pairs, label, probabilities, model_pick, actual)
             if ai_row and actual:
