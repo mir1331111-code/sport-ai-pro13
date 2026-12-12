@@ -994,7 +994,7 @@ with st.sidebar:
             )
         ).strip()
 
-        st.caption("SStats — единственный источник списка матчей и букмекерских коэффициентов. Контекст (составы, травмы и судьи) запрашивается у SStats там, где API подтверждает эти данные.")
+        st.caption("SStats предоставляет линии букмекеров и контекст Flashscore: составы, травмы и судей в пределах покрытия турниров.")
 
         if st.button("🔎 Проверить подключение xG Football API", key="check_footballapi_xg",
                      width="stretch"):
@@ -1021,6 +1021,14 @@ with st.sidebar:
                 st.warning(_sstats_check.get("message", "Ключ SStats подтверждён, но данные матчей недоступны."))
             else:
                 st.error(_sstats_check.get("message", "Не удалось подключиться к SStats.net."))
+            _quota = _sstats_check.get("quotas") or {}
+            _quota_labels = [
+                f"{label} {_quota[period]['remaining']}/{_quota[period]['limit']}"
+                for period, label in (("perMinute", "минута"), ("perDay", "сутки по IP сервера"))
+                if period in _quota
+            ]
+            if _quota_labels:
+                st.caption("Остаток квоты SStats на момент проверки · " + " · ".join(_quota_labels))
 
         st.markdown(
             "<div style='font-size:.72rem;color:#8b93a7;margin-top:14px;"

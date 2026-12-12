@@ -1247,7 +1247,7 @@ def render_api_center():
 
     providers = [
         ("API-Football", "api_football_key_input", "API_FOOTBALL_KEY", "Составы, травмы, судьи"),
-        ("SStats.net", "sstats_api_key_input", "SSTATS_API_KEY", "Расписание и коэффициенты"),
+        ("SStats.net", "sstats_api_key_input", "SSTATS_API_KEY", "Расписание, коэффициенты и контекст Flashscore"),
         ("football-data.org", "fdorg_token_input", "FDORG_TOKEN", "Результаты и архив"),
         ("Football API xG", "footballapi_key_input", "FOOTBALLAPI_KEY", "xG в пределах покрытия провайдера"),
         ("LLM", "llm_api_key_input", "LLM_API_KEY", "Независимый текстовый анализ"),
