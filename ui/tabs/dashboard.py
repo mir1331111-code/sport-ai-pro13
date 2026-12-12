@@ -39,6 +39,7 @@ from model.independent_forecasts import (
     _main_probabilities, _market_snapshot_line, _observed_time, compare_forecast_rows, structured_ai_probabilities,
 )
 from model.prematch_challenger import display_model_weight
+from model.prematch_selection import SELECTION_LABEL, qualifying_favorite, verified_market_probabilities
 from model.historical_match_stats import poisson_over_probability
 
 
@@ -1931,6 +1932,15 @@ def _focus_fixtures(cards, now):
         line = _market_snapshot_line(card, model_at, now) if market and model_at and model_at <= now else None
         context = (line or {}).get("market_context")
         consensus = market_consensus(bookmaker_lines(context["lines"])) if context else None
+        selective_forecast = None
+        if line and context and _main_probabilities(card) is not None:
+            eligible_market = verified_market_probabilities(
+                division=context.get("division"), bookmaker=line["bookmaker"], odds=line["odds"],
+                kickoff=kickoff, observed_at=now,
+                provider_updated_at=_observed_time(context.get("provider_updated_at")),
+            )
+            if qualifying_favorite(eligible_market):
+                selective_forecast = {OUTCOME_LABELS[key]: value for key, value in eligible_market.items()}
         if market and model and line and card.get("model_support_status") == "team_supported":
             validated_weight = display_model_weight(card.get("div"), card.get("model_matrix_n"))
             if validated_weight is not None:
@@ -1943,6 +1953,7 @@ def _focus_fixtures(cards, now):
             "card": card, "kickoff": kickoff, "model": model, "quotes": quotes, "market": market,
             "forecast": forecast, "market_only": use_market, "forecast_model_weight": weight,
             "quote_age": quote_age, "consensus": consensus, "provider_time_verified": valid_provider_time,
+            "selective_forecast": selective_forecast,
         }
         fixtures.setdefault(_dashboard_fixture_identity(card), fixture)
 
@@ -2033,7 +2044,7 @@ def _overview_metrics(rows):
         ("✓", "С результатом FT", f'{metrics["n"]:,}'.replace(",", " "), ""),
         ("▥", "Brier", f"{brier:.3f}" if brier is not None else "—", ""),
         ("◫", "Log Loss", f"{loss:.3f}" if loss is not None else "—", ""),
-        ("◎", "Точность 1X2", f"{accuracy:.1%}" if accuracy is not None else "—", ""),
+        ("◎", "Точность модели 1X2", f"{accuracy:.1%}" if accuracy is not None else "—", ""),
         ("⇄", "Δ Brier к рынку", f"{delta:+.3f}" if delta is not None else "—",
          "mc-positive" if delta is not None and delta < 0 else ""),
     )
@@ -2230,6 +2241,7 @@ def _overview_match(fixture, ledger_rows, value_signal=None):
     picks = {"П1": "Победа хозяев", "X": "Ничья", "П2": "Победа гостей"}
     prices = fixture["quotes"]
     kind = (
+        "Линия без маржи · отбор 75%" if fixture.get("selected_market_forecast") else
         "Оценка по рынку" if fixture["market_only"] else
         "С учётом линии букмекера" if fixture.get("forecast_model_weight") is not None else
         "Оценка по общим средним" if card.get("model_support_status") == "prior_only" else
@@ -2322,7 +2334,11 @@ def _render_live_match(fixture, ledger_rows, value_signal):
 
     now = datetime.now(app_timezone())
     kickoff = fixture["kickoff"]
-    if kickoff <= now:
+    provider_time = _observed_time(fixture["card"].get("odds_provider_updated_at"))
+    expired_selection = fixture.get("selected_market_forecast") and (
+        provider_time is None or now - provider_time > QUOTE_MAX_AGE
+    )
+    if kickoff <= now or expired_selection:
         st.rerun()
     refresh_prematch_card(fixture["card"], kickoff, now)
     st.html(_overview_match(fixture, ledger_rows, value_signal))
@@ -2359,6 +2375,11 @@ def render(matrix_n=12):
     }
     categories = {
         "Все": fixtures,
+        SELECTION_LABEL: {
+            key: {**fixture, "forecast": fixture["selective_forecast"], "market_only": True,
+                  "forecast_model_weight": None, "selected_market_forecast": True}
+            for key, fixture in fixtures.items() if fixture["selective_forecast"]
+        },
         "Топ": top,
         "Value 1X2": {key: fixtures[key] for key in value_signals},
     }
@@ -2377,10 +2398,13 @@ def render(matrix_n=12):
                     width="content",
                 )
             visible = categories[category]
+            shown_signals = {} if category == SELECTION_LABEL else value_signals
+            if category == SELECTION_LABEL:
+                st.caption("Пять ведущих лиг · вероятность фаворита по свежей линии без маржи от 75%")
             if not visible:
                 st.info("В этой группе пока нет матчей.")
                 return
             st.html("<p class='mc-table-scroll-note'>Прокрутите таблицу вправо, чтобы увидеть прогноз ИИ.</p>")
-            selected = _select_board_match(visible, value_signals)
+            selected = _select_board_match(visible, shown_signals)
         with details:
-            _render_live_match(visible[selected], ledger_rows, value_signals.get(selected))
+            _render_live_match(visible[selected], ledger_rows, shown_signals.get(selected))

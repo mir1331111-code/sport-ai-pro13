@@ -3781,7 +3781,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 "🔒 Источники предматчевого контекста не настроены; доступен базовый прогноз."
             )
 
-        from model.holdout import load_fixed_holdout_gate_status
+        from model.holdout import TOP_FIVE_LEAGUES, load_fixed_holdout_gate_status
         fixed_holdout_gate = load_fixed_holdout_gate_status(engine=engine)
         if fixed_holdout_gate["passed"]:
             logs.append(
@@ -3846,6 +3846,11 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             "🎯 Источник букмекерских коэффициентов: SStats Games/list, Odds/{gameId} и Ls/GameOdds."
         )
 
+        # Reserve early positions in the existing quote budget for validated leagues.
+        scan_fixtures = sorted(scan_fixtures, key=lambda fixture: not (
+            fixture[0].get("Div") in TOP_FIVE_LEAGUES and fixture[2] is not None
+            and timedelta(0) < fixture[2] - scan_now <= timedelta(hours=48)
+        ))
         for match_idx, (r, d, kickoff_local, kickoff_time_text) in enumerate(scan_fixtures, 1):
             if match_idx == 1 or match_idx % 5 == 0:
                 update_loader(
