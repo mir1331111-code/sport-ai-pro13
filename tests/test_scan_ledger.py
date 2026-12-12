@@ -1,10 +1,61 @@
 import tempfile
 import unittest
+from pathlib import Path
 
+from model.forecast_ledger import ForecastLedger
+from model.independent_forecasts import _sstats_fixture_ids
 from model.scan_ledger import ScanLedger
 
 
 class ScanLedgerTests(unittest.TestCase):
+    def test_completed_scans_rotate_by_completion_and_keep_result_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scan.sqlite"
+            ledger, forecasts = ScanLedger(path), ForecastLedger(path)
+            forecasts.record_prediction(
+                forecast_key="old-forecast", fixture_id="old-fixture", model_version="test",
+                home_team="Home", away_team="Away", probabilities={"H": .55, "D": .25, "A": .20},
+                forecast_at="2026-11-02T12:00:00Z",
+                scan_run_id="old",
+            )
+            forecasts.settle("old-forecast", "H", home_score=2, away_score=1)
+            card = {
+                "fixture_id": "old-fixture", "provider_fixture_id": "sstats:42",
+                "main_forecast_key": "old-forecast",
+            }
+
+            def finish(run_id, day):
+                ledger.record_run(run_id, metadata={
+                    "horizon_days": 1, "scan_started_at": "2026-11-01T10:00:00Z",
+                    "scan_completed_at": f"2026-11-{day:02d}T12:00:00Z", "forecast_cards": 1,
+                }, cards=[card], report=["details"])
+
+            finish("old", 2)
+            for day in range(3, 12):
+                finish(f"run-{day}", day)
+            self.assertEqual(len(ledger.recoverable_runs()), 10)
+            self.assertTrue(ledger.cards_for_run("old"))
+
+            ledger.start_run("partial", started_at="2026-11-12T13:00:00Z",
+                             timezone_name="UTC", horizon_days=1,
+                             date_from="2026-11-12", date_to_inclusive="2026-11-12")
+            ledger.save_fixture_snapshot("partial", card)
+            ledger.mark_run_failed("partial", "interrupted")
+            finish("new", 12)
+            finish("old", 13)  # A retry cannot reintroduce an evicted scan.
+            ledger.mark_run_failed("new", "dashboard publishing interrupted")
+            self.assertEqual(ledger.get_run("new")["status"], "completed")
+            self.assertEqual(ledger.get_run("old")["forecast_cards"], 1)
+            self.assertEqual(ledger.get_run("old")["report"], [])
+            self.assertFalse(ledger.cards_for_run("old"))
+            self.assertFalse(ledger.decisions("old"))
+            self.assertTrue(ledger.cards_for_run("partial"))
+            self.assertEqual(len([r for r in ledger.recoverable_runs() if r["status"] == "completed"]), 10)
+            self.assertEqual(_sstats_fixture_ids(path)["old-fixture"], "42")
+            self.assertEqual(ledger.forecast_links("old")[0]["forecast_key"], "old-forecast")
+            saved = forecasts.rows(settled_only=True)[0]
+            self.assertEqual((saved["result"], saved["home_score"], saved["away_score"]), ("H", 2, 1))
+
     def test_fixture_snapshots_survive_an_interrupted_scan_and_are_recoverable(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -1366,6 +1366,8 @@ with st.sidebar:
             if _checked_remote:
                 if _checked_remote.get("ok"):
                     st.success(str(_checked_remote.get("message") or "Удалённая копия доступна."))
+                    if _checked_remote.get("backup_at"):
+                        st.caption("Дата проверенной копии в Gist · " + str(_checked_remote["backup_at"]))
                 else:
                     st.warning(str(_checked_remote.get("message") or "Удалённая копия не настроена."))
 

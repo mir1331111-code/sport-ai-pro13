@@ -31,7 +31,7 @@ from storage.secret_store import load_local_secrets
 from storage.scan_state import (
     load_scan_schedule_snapshot, publish_scan_results, save_scan_schedule, schedule_preview_rows,
 )
-from model.scan_ledger import ScanLedger
+from model.scan_ledger import COMPLETED_SCAN_DETAILS_LIMIT, ScanLedger
 from data.sources import (load_seasonal, season_str, fdorg_matches, fdorg_match_result,
                           parse_date, tsdb_matches, espn_matches,
                           sstats_upcoming_matches, sstats_historical_matches_for_fixtures,
@@ -1949,9 +1949,13 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             "Коэффициенты автоматического сканирования поступают только из SStats. "
             "Резервные расписания не поставляют котировки."
         )
-        st.markdown("**Постоянная история сканирований**")
+        st.markdown("**Сохранённые сканы**")
+        st.caption(
+            f"Подробности хранятся для {COMPLETED_SCAN_DETAILS_LIMIT} последних завершённых сканов. "
+            "Прогнозы и результаты доступны в журнале."
+        )
         try:
-            recent_runs = ScanLedger(DB_FILE).runs(limit=10)
+            recent_runs = ScanLedger(DB_FILE).recoverable_runs()
             if recent_runs:
                 run_choices = {
                     str(run["scan_run_id"]): run

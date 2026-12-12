@@ -14,6 +14,19 @@ from typing import Any, Mapping
 
 from config import DB_FILE
 
+COMPLETED_SCAN_DETAILS_LIMIT = 10
+SCAN_DETAIL_KEYS = {
+    "scan_run_cards": ("scan_run_id", "fixture_id"),
+    "scan_run_decisions": ("scan_run_id", "fixture_id", "market_family"),
+}
+_COMPLETION_ORDER = "julianday(completed_at) DESC, julianday(started_at) DESC, scan_run_id DESC"
+EXPIRED_SCAN_RUN_IDS = f"""
+    SELECT scan_run_id FROM scan_runs
+    WHERE status='completed' AND julianday(completed_at) IS NOT NULL
+    ORDER BY {_COMPLETION_ORDER}
+    LIMIT -1 OFFSET ?
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scan_runs (
     scan_run_id TEXT PRIMARY KEY,
@@ -87,6 +100,33 @@ def _now() -> str:
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def prune_completed_scan_details(conn: sqlite3.Connection) -> None:
+    """Keep summary rows, score-provider IDs and forecast links for every scan."""
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "scan_runs" not in tables:
+        return
+    for table in SCAN_DETAIL_KEYS.keys() & tables:
+        conn.execute(
+            f"DELETE FROM {table} WHERE scan_run_id IN ({EXPIRED_SCAN_RUN_IDS})",
+            (COMPLETED_SCAN_DETAILS_LIMIT,),
+        )
+    conn.execute(
+        f"UPDATE scan_runs SET report_json='[]' WHERE report_json<>'[]' "
+        f"AND scan_run_id IN ({EXPIRED_SCAN_RUN_IDS})",
+        (COMPLETED_SCAN_DETAILS_LIMIT,),
+    )
+    if "scan_run_fixtures" in tables and any(
+        row[1] == "quality_json" for row in conn.execute("PRAGMA table_info(scan_run_fixtures)")
+    ):
+        conn.execute(
+            f"UPDATE scan_run_fixtures SET quality_json='{{}}' WHERE quality_json<>'{{}}' "
+            f"AND scan_run_id IN ({EXPIRED_SCAN_RUN_IDS})",
+            (COMPLETED_SCAN_DETAILS_LIMIT,),
+        )
 
 
 class ScanLedger:
@@ -182,11 +222,14 @@ class ScanLedger:
             parts = str(card.get("match_ru") or "").split(" — ", 1)
             home, away = (parts[0], parts[1]) if len(parts) == 2 else ("", "")
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             run = conn.execute(
-                "SELECT 1 FROM scan_runs WHERE scan_run_id=?", (run_id,)
+                "SELECT status FROM scan_runs WHERE scan_run_id=?", (run_id,)
             ).fetchone()
             if run is None:
                 raise KeyError(f"unknown scan_run_id: {run_id}")
+            if run["status"] == "completed":
+                return False
             conn.execute(
                 """
                 INSERT INTO scan_run_cards(scan_run_id,fixture_id,card_json,saved_at)
@@ -234,7 +277,7 @@ class ScanLedger:
             )
         return True
 
-    def cards_for_run(self, scan_run_id: str, limit: int = 1000) -> list[dict]:
+    def cards_for_run(self, scan_run_id: str, limit: int = 10000) -> list[dict]:
         """Load the complete saved card snapshots for one run."""
         cap = max(1, min(10000, int(limit)))
         with self._connect() as conn:
@@ -269,7 +312,8 @@ class ScanLedger:
                         SELECT 1 FROM scan_run_cards c
                         WHERE c.scan_run_id=r.scan_run_id
                       )
-                    ORDER BY r.started_at DESC LIMIT 1
+                    ORDER BY julianday(r.completed_at) DESC, julianday(r.started_at) DESC,
+                        r.scan_run_id DESC LIMIT 1
                     """
                 ).fetchone()
             if row is None:
@@ -309,7 +353,7 @@ class ScanLedger:
                     forecast_cards=(
                         SELECT COUNT(*) FROM scan_run_cards WHERE scan_run_id=?
                     )
-                WHERE scan_run_id=?
+                WHERE scan_run_id=? AND status <> 'completed'
                 """,
                 (_now(), _json(report[-200:]), run_id, run_id),
             )
@@ -461,7 +505,10 @@ class ScanLedger:
                     source_counts_json,funnel_json,report_json
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(scan_run_id) DO UPDATE SET
-                    status=excluded.status, completed_at=excluded.completed_at,
+                    status=CASE WHEN scan_runs.status='completed' THEN scan_runs.status
+                                ELSE excluded.status END,
+                    completed_at=CASE WHEN scan_runs.status='completed' THEN scan_runs.completed_at
+                                      ELSE excluded.completed_at END,
                     source_rows=excluded.source_rows, unique_fixtures=excluded.unique_fixtures,
                     analysed_matches=excluded.analysed_matches,
                     forecast_cards=excluded.forecast_cards,
@@ -519,6 +566,8 @@ class ScanLedger:
                     edge=excluded.edge,gates_json=excluded.gates_json""",
                 decision_rows,
             )
+            if status == "completed":
+                prune_completed_scan_details(conn)
             conn.commit()
 
         return {
@@ -553,6 +602,30 @@ class ScanLedger:
                 ORDER BY r.started_at DESC LIMIT ?
                 """,
                 (safe_limit,),
+            ).fetchall()
+        return [self._decode_run(row) for row in rows]
+
+    def recoverable_runs(self) -> list[dict]:
+        """List retained completed scans and recent interrupted scans with cards."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                WITH saved AS (
+                    SELECT r.*,
+                        (SELECT COUNT(*) FROM scan_run_cards c
+                         WHERE c.scan_run_id=r.scan_run_id) AS saved_card_count
+                    FROM scan_runs r
+                ),
+                ranked AS (
+                    SELECT saved.*, ROW_NUMBER() OVER (
+                        PARTITION BY status='completed' ORDER BY {_COMPLETION_ORDER}
+                    ) AS retention_rank
+                    FROM saved WHERE saved_card_count > 0
+                )
+                SELECT * FROM ranked WHERE retention_rank <= ?
+                ORDER BY {_COMPLETION_ORDER}
+                """,
+                (COMPLETED_SCAN_DETAILS_LIMIT,),
             ).fetchall()
         return [self._decode_run(row) for row in rows]
 

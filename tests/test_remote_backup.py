@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from model.scan_ledger import ScanLedger
 from storage import remote_backup
 
 
@@ -28,6 +29,40 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             with sqlite3.connect(restored) as conn:
                 value = conn.execute("SELECT value FROM sample").fetchone()[0]
             self.assertEqual(value, "model-history")
+
+    def test_backup_compacts_expired_scan_details_before_enforcing_size_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "legacy.sqlite"
+            target = Path(tmp) / "restore.sqlite"
+            ledger = ScanLedger(source)
+            with patch("model.scan_ledger.prune_completed_scan_details"):
+                for day in range(1, 13):
+                    stamp = f"2026-11-{day:02d}T12:00:00Z"
+                    ledger.record_run(f"scan-{day}", metadata={
+                        "scan_started_at": stamp, "scan_completed_at": stamp, "horizon_days": 1,
+                    }, cards=[{"fixture_id": f"fixture-{day}", "blob": "x" * 300_000 if day < 3 else ""}])
+            previous = source.read_bytes()
+            self.assertGreater(len(previous), 256 * 1024)
+            with patch.object(remote_backup, "MAX_SQLITE_BYTES", 256 * 1024):
+                payload = remote_backup.create_sqlite_backup_bytes(source)
+                restored = remote_backup.restore_sqlite_backup_bytes(payload, target)
+            self.assertEqual(restored["tables"]["scan_runs"], 12)
+            self.assertEqual(restored["tables"]["scan_run_cards"], 10)
+            self.assertEqual(len(source.read_bytes()), len(previous))
+            self.assertTrue(ledger.cards_for_run("scan-1"))
+            self.assertFalse(ScanLedger(target).cards_for_run("scan-1"))
+            self.assertTrue(ScanLedger(target).cards_for_run("scan-3"))
+
+            old_counts = remote_backup._validate_sqlite_bytes(previous)
+            remote_backup._assert_retained_scan_details(
+                previous, target.read_bytes(), old_counts, restored["tables"],
+            )
+            with sqlite3.connect(target) as conn:
+                conn.execute("DELETE FROM scan_run_cards WHERE scan_run_id='scan-3'")
+            with self.assertRaisesRegex(ValueError, "missing retained scan_run_cards"):
+                remote_backup._assert_retained_scan_details(
+                    previous, target.read_bytes(), old_counts, restored["tables"],
+                )
 
     def test_manual_restore_rejects_gzip_bomb_before_unbounded_expansion(self):
         with tempfile.TemporaryDirectory() as tmp:

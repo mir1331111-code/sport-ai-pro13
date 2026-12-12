@@ -15,14 +15,20 @@ import os
 import sqlite3
 import tempfile
 import zlib
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import requests
 from cryptography.fernet import Fernet, InvalidToken
 
 from config import DB_FILE
+from model.scan_ledger import (
+    COMPLETED_SCAN_DETAILS_LIMIT, EXPIRED_SCAN_RUN_IDS, SCAN_DETAIL_KEYS,
+    prune_completed_scan_details,
+)
 
 log = logging.getLogger("remote_backup")
 
@@ -40,6 +46,7 @@ MANAGED_GIST_MARKER_CONTENT = (
     "Managed automatically by Sport-AI-Pro13. Keep this Secret Gist non-public."
 )
 BACKUP_KEY_CONTEXT = b"Sport-AI-Pro13/remote-backup/v1:"
+_BACKUP_WRITE_LOCK = Lock()
 
 
 def _secret(name: str) -> str:
@@ -196,30 +203,56 @@ def _assert_backup_does_not_regress(
         )
 
 
+def _assert_retained_scan_details(previous_raw, raw, previous_counts, counts):
+    """Only expired completed runs may lose detail rows across backups."""
+    tables = [table for table in SCAN_DETAIL_KEYS if previous_counts.get(table)]
+    if not tables:
+        return
+    with tempfile.TemporaryDirectory(prefix="neuro-retention-") as directory:
+        current = Path(directory) / "current.sqlite"
+        previous = Path(directory) / "previous.sqlite"
+        current.write_bytes(raw)
+        previous.write_bytes(previous_raw)
+        with closing(sqlite3.connect(current.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("ATTACH DATABASE ? AS previous", (previous.as_uri() + "?mode=ro",))
+            for table in tables:
+                if table not in counts:
+                    raise ValueError(f"Local SQLite is missing {table}; remote data was preserved")
+                same_key = " AND ".join(f"new.{field}=old.{field}" for field in SCAN_DETAIL_KEYS[table])
+                missing = conn.execute(
+                    f"""
+                    WITH expired AS ({EXPIRED_SCAN_RUN_IDS})
+                    SELECT 1 FROM previous.{table} AS old
+                    WHERE old.scan_run_id NOT IN (SELECT scan_run_id FROM expired)
+                      AND NOT EXISTS (SELECT 1 FROM main.{table} AS new WHERE {same_key})
+                    LIMIT 1
+                    """,
+                    (COMPLETED_SCAN_DETAILS_LIMIT,),
+                ).fetchone()
+                if missing:
+                    raise ValueError(f"Local SQLite is missing retained {table} rows; remote data was preserved")
+
+
 def _snapshot_sqlite(db_path: str | os.PathLike) -> bytes:
     source = Path(db_path)
     if not source.is_file():
         raise FileNotFoundError(f"SQLite database does not exist: {source.name}")
-    if source.stat().st_size > MAX_SQLITE_BYTES:
-        raise ValueError("SQLite database exceeds the configured backup safety limit")
-
-    handle = tempfile.NamedTemporaryFile(prefix="neuro-db-", suffix=".sqlite", delete=False)
-    snapshot_path = Path(handle.name)
-    handle.close()
-    try:
-        with sqlite3.connect(str(source), timeout=15) as src:
-            with sqlite3.connect(str(snapshot_path), timeout=15) as dst:
+    with tempfile.TemporaryDirectory(prefix="neuro-db-") as directory:
+        snapshot_path = Path(directory) / "snapshot.sqlite"
+        source_uri = source.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(snapshot_path, timeout=15)) as dst:
+            with closing(sqlite3.connect(source_uri, uri=True, timeout=15)) as src:
                 src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")
+            with dst:
+                prune_completed_scan_details(dst)
+            if dst.execute("PRAGMA freelist_count").fetchone()[0]:
+                dst.execute("VACUUM")
+        if snapshot_path.stat().st_size > MAX_SQLITE_BYTES:
+            raise ValueError("Compacted SQLite snapshot exceeds the configured backup safety limit")
         raw = snapshot_path.read_bytes()
-        if len(raw) > MAX_SQLITE_BYTES:
-            raise ValueError("SQLite snapshot exceeds the configured backup safety limit")
         _validate_sqlite_bytes(raw)
         return raw
-    finally:
-        try:
-            snapshot_path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def _validate_sqlite_bytes(raw: bytes) -> dict[str, int]:
@@ -566,6 +599,11 @@ def backup_database_to_gist(
     db_path: str | os.PathLike = DB_FILE,
 ) -> dict[str, Any]:
     """Upload a compressed, encrypted, chunked SQLite snapshot to an unlisted Gist."""
+    with _BACKUP_WRITE_LOCK:
+        return _backup_database_to_gist(db_path)
+
+
+def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
     gist_id, token, key = _credentials()
     if not token or not key:
         return {
@@ -592,7 +630,11 @@ def backup_database_to_gist(
                     "bytes": len(raw),
                     "tables": counts,
                 }
-            _assert_backup_does_not_regress(previous_counts, counts)
+            _assert_backup_does_not_regress(
+                {table: count for table, count in previous_counts.items() if table not in SCAN_DETAIL_KEYS},
+                counts,
+            )
+            _assert_retained_scan_details(previous_raw, raw, previous_counts, counts)
             _assert_app_state_does_not_regress(previous_raw, raw)
 
         encrypted = _fernet(key).encrypt(gzip.compress(raw, compresslevel=6))
