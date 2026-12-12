@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -15,6 +16,7 @@ from typing import Any, Mapping
 from config import DB_FILE
 
 COMPLETED_SCAN_DETAILS_LIMIT = 10
+_BACKUP_CARD_LIMIT = 32 * 1024 * 1024
 SCAN_DETAIL_KEYS = {
     "scan_run_cards": ("scan_run_id", "fixture_id"),
     "scan_run_decisions": ("scan_run_id", "fixture_id", "market_family"),
@@ -100,6 +102,32 @@ def _now() -> str:
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def pack_backup_scan_cards(conn: sqlite3.Connection) -> bool:
+    """Reduce the backup copy's size while keeping every retained card."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_run_cards'"
+    ).fetchone()
+    if not exists:
+        return False
+    last_rowid, changed = 0, False
+    with conn:
+        while rows := conn.execute(
+            """SELECT rowid, card_json FROM scan_run_cards
+               WHERE rowid>? AND typeof(card_json)='text' ORDER BY rowid LIMIT 100""",
+            (last_rowid,),
+        ).fetchall():
+            for rowid, payload in rows:
+                raw = payload.encode("utf-8")
+                if len(raw) > _BACKUP_CARD_LIMIT:
+                    continue
+                packed = zlib.compress(raw, level=3)
+                if len(packed) < len(raw):
+                    conn.execute("UPDATE scan_run_cards SET card_json=? WHERE rowid=?", (packed, rowid))
+                    changed = True
+            last_rowid = rows[-1][0]
+    return changed
 
 
 def prune_completed_scan_details(conn: sqlite3.Connection) -> None:
@@ -292,8 +320,14 @@ class ScanLedger:
         result = []
         for row in rows:
             try:
-                card = json.loads(row["card_json"])
-            except (TypeError, ValueError):
+                payload = row["card_json"]
+                if isinstance(payload, bytes):
+                    decoder = zlib.decompressobj()
+                    payload = decoder.decompress(payload, _BACKUP_CARD_LIMIT + 1)
+                    if len(payload) > _BACKUP_CARD_LIMIT or not decoder.eof:
+                        continue
+                card = json.loads(payload)
+            except (TypeError, ValueError, zlib.error):
                 continue
             if isinstance(card, dict):
                 result.append(card)

@@ -17,8 +17,9 @@ from model.analytics_quality import card_quality, merge_bet_records, portfolio_r
 from model.forecast_ledger import ForecastLedger, MarketForecastLedger
 from model.forecast_quality import league_favorite_reliability
 from model.scan_ledger import ScanLedger
-from model.error_learner import OnlineErrorLearner
-from model.learning_service import ForecastLearningService
+from model.error_learner import verified_learning_times
+from model.independent_forecasts import compare_forecast_rows
+from model.learning_service import production_forecast_learning
 from model.prematch_benchmark import (
     ALL_LEAD_WINDOWS, RELIABILITY_MIN_MATCHES, evaluate_prematch_cohort, evaluate_shared_market_variants,
     pooled_prematch_cohort, prematch_cohorts,
@@ -299,8 +300,8 @@ def render_forecast_sync_status():
 def render_learning_center():
     st.caption(
         "Сканер использует готовую основную модель. Её история обновляется вручную в блоке «Данные контекста и исторические архивы». "
-        "Завершённые матчи автоматически пополняют журнал проверки прогнозов и выборку калибровки. "
-        "Независимый ИИ анализирует досье матчей, а его точность учитывается в отдельной вкладке «ИИ-анализ»."
+        "Завершённые матчи автоматически пополняют общую выборку калибровки. "
+        "Поправка для лиги учитывается сильнее по мере накопления её собственных результатов."
     )
     render_scan_history()
     render_forecast_sync_status()
@@ -310,20 +311,13 @@ def render_learning_center():
         metrics = ledger.metrics(model_version=active_version)
         rows = ledger.rows(settled_only=True, model_version=active_version)
         market = MarketForecastLedger(DB_FILE).metrics(model_version=active_version)
-        learning = ForecastLearningService(
-            ledger,
-            OnlineErrorLearner(ledger, model_version_prefix=active_version),
-            enabled=False,
-            min_history=100,
-            auto_promote=True,
-            promotion_min_samples=200,
-            promotion_min_relative_improvement=0.01,
-        )
+        learning = production_forecast_learning(ledger)
         learning_status = learning.status(as_of=datetime.now(timezone.utc))
+        all_rows = ledger.rows()
     except Exception as exc:
         st.error(f"Не удалось прочитать журнал: {type(exc).__name__}")
         return
-    total_forecasts = len(ledger.rows(model_version=active_version))
+    total_forecasts = sum(row["model_version"] == active_version for row in all_rows)
     settled_forecasts = int(metrics.get("n", 0) or 0)
     pending_forecasts = max(0, total_forecasts - settled_forecasts)
     a, b, c, d = st.columns(4)
@@ -340,36 +334,53 @@ def render_learning_center():
         "старые версии остаются в истории и не смешиваются с текущей."
     )
     st.subheader("Постоянное накопление и обучение")
-    l1, l2, l3 = st.columns(3)
-    l1.metric("Записано решений калибровки", learning_status["decisions"])
-    l2.metric("Прогнозов с допущенной поправкой", learning_status["promoted_decisions"])
-    shadow = learning_status["shadow_evaluation"]
-    l3.metric("Хронологическая shadow-выборка", shadow.get("n", 0))
+    l1, l2, l3, l4 = st.columns(4)
+    l1.metric("Матчей в обучении", learning_status["training_n"])
+    l2.metric("Записано решений калибровки", learning_status["decisions"])
+    l3.metric("Прогнозов с применённой поправкой", learning_status["promoted_decisions"])
+    l4.metric("Проверено новых поправок", learning_status["shadow_evaluation"]["n"])
     gate = learning_status["promotion_gate"]
+    evaluation = gate["evaluation"]
+    source = "Перепроверка журнала по датам" if evaluation["source"] == "replay" else "Прогнозы с поправкой, сохранённой до старта"
+    st.caption(f"{source} · {evaluation['n']} матчей · {evaluation['matchdays']} игровых дней.")
     if gate.get("passed"):
         st.success(
-            "Калибровка допущена для новых прогнозов: Brier и Log Loss улучшились "
-            "на требуемой хронологической выборке."
+            "Поправка допущена для новых прогнозов. На проверочной выборке улучшились Brier и Log Loss, точность исхода сохранилась или выросла."
         )
     else:
-        st.info(
-            "Обучение работает в теневом режиме. Исходные вероятности сохраняются; "
-            "поправки включатся только после "
-            f"{gate.get('minimum_samples', 200)} завершённых shadow-прогнозов "
-            "и улучшения Brier и Log Loss минимум на "
-            f"{gate.get('minimum_relative_improvement', 0.01):.0%}."
-        )
-    if shadow.get("n"):
+        st.info("Модель рассчитывает поправку для проверки. Для допуска нужно "
+                f"от {gate['minimum_samples']} матчей и {gate['minimum_days']} игровых дней, "
+                f"улучшение Brier и Log Loss от {gate['minimum_relative_improvement']:.0%} "
+                "и сохранение точности 1X2.")
+    if evaluation["n"]:
         st.dataframe([{
-            "N": shadow["n"],
-            "Brier исходный": shadow.get("raw_brier"),
-            "Brier после обучения": shadow.get("shadow_brier"),
-            "Улучшение Brier": shadow.get("brier_relative_improvement"),
-            "Log Loss исходный": shadow.get("raw_log_loss"),
-            "Log Loss после обучения": shadow.get("shadow_log_loss"),
-            "Улучшение Log Loss": shadow.get("log_loss_relative_improvement"),
+            "Точность исходная": f"{evaluation['raw_accuracy']:.1%}",
+            "Точность с поправкой": f"{evaluation['shadow_accuracy']:.1%}",
+            "Brier исходный": evaluation["raw_brier"],
+            "Brier с поправкой": evaluation["shadow_brier"],
+            "Log Loss исходный": evaluation["raw_log_loss"],
+            "Log Loss с поправкой": evaluation["shadow_log_loss"],
         }], width="stretch", hide_index=True)
 
+    st.subheader("Система и ИИ на одних матчах")
+    verified_rows = [
+        row for row in all_rows if (row["model_version"] == active_version
+                                   or row["model_version"].startswith("independent-llm-"))
+        and verified_learning_times(row)
+    ]
+    base = compare_forecast_rows(verified_rows, verified_timing_only=True)["best_paired"]
+    if base and base["n"]:
+        st.caption(f"Матчей в паре {base['n']} · система {base['main']['accuracy']:.1%} · ИИ {base['ai']['accuracy']:.1%}.")
+    adjusted = learning.served_previews()
+    if adjusted:
+        paired = compare_forecast_rows([
+            {**row, "probabilities": adjusted[row["forecast_key"]]["probabilities"]}
+            if row["forecast_key"] in adjusted else row for row in verified_rows
+            if row["forecast_key"] in adjusted or row["model_version"].startswith("independent-llm-")
+        ], verified_timing_only=True)["best_paired"]
+        if paired and paired["n"]:
+            st.caption(f"С применённой поправкой · {paired['n']} матчей · "
+                       f"система {paired['main']['accuracy']:.1%} · ИИ {paired['ai']['accuracy']:.1%}.")
     backup = st.session_state.get("_sqlite_backup_status") or {}
     restore = st.session_state.get("_sqlite_restore_status") or {}
     if backup.get("ok"):
@@ -416,11 +427,6 @@ def render_learning_center():
                      width="stretch", hide_index=True)
     else:
         st.info("Рыночный ledger пока не содержит закрытых прогнозов.")
-    st.info(
-        "Калибровка использует только прежние подтверждённые результаты основной модели; "
-        "прогнозы ИИ не смешиваются с её обучающей выборкой. Базовые веса Poisson/Elo, "
-        "пороги Value и риск-профиль автоматически не переписываются."
-    )
 
 
 def _render_fixed_holdout_runner(matrix_n=12):

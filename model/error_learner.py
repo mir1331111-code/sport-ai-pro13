@@ -6,6 +6,7 @@ It does not rewrite model weights; evaluate chronologically before deployment.
 from __future__ import annotations
 
 import math
+from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Any, Mapping
 
@@ -16,13 +17,35 @@ def _utc(value: datetime | str) -> datetime:
     return datetime.fromisoformat(_timestamp(value).replace("Z", "+00:00"))
 
 
+POOLED_CALIBRATION_METHOD = "prior-settled-pooled-calibration-v2"
+
+
+def verified_learning_times(row):
+    """Check that the saved pick precedes kickoff and its regulation result follows it."""
+    if not row.get("timing_verified") or row.get("result") not in OUTCOMES:
+        return None
+    fields = ("forecast_at", "created_at", "kickoff_at", "settled_at")
+    if not all(row.get(key) for key in fields):
+        return None
+    try:
+        forecast, saved, kickoff, settled = (_utc(row[key]) for key in fields)
+        home, away = row["home_score"], row["away_score"]
+        if home is None or away is None or min(home, away) < 0:
+            return None
+        outcome = "H" if home > away else "A" if away > home else "D"
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (forecast, saved, kickoff, settled) if forecast <= saved < kickoff < settled and outcome == row["result"] else None
+
+
 class OnlineErrorLearner:
     """Calibrate probability bins using only results known before as_of."""
 
     def __init__(self, ledger: ForecastLedger, *, bins: int = 10,
                  prior_strength: float = 20.0, min_bin_samples: int = 8,
                  max_adjustment: float = 0.12,
-                 model_version_prefix: str | None = None):
+                 model_version_prefix: str | None = None,
+                 league_prior_strength: float | None = None):
         if isinstance(bins, bool) or not isinstance(bins, int) or not 2 <= bins <= 100:
             raise ValueError("bins must be an integer between 2 and 100")
         if not math.isfinite(prior_strength) or prior_strength <= 0:
@@ -41,7 +64,11 @@ class OnlineErrorLearner:
         ):
             raise ValueError("model_version_prefix must be a non-empty string or None")
         self.model_version_prefix = model_version_prefix.strip() if model_version_prefix else None
+        if league_prior_strength is not None and (not math.isfinite(league_prior_strength) or league_prior_strength <= 0):
+            raise ValueError("league_prior_strength must be positive and finite")
+        self.league_prior_strength = league_prior_strength
         self._history_cache: dict[tuple[str, str | None], list[dict]] = {}
+        self._pooled_cache = {}
 
     def _history(self, as_of: datetime | str, league: str | None = None) -> list[dict]:
         cutoff = _utc(as_of)
@@ -65,6 +92,8 @@ class OnlineErrorLearner:
                 continue
             if league is not None and row.get("league") != league:
                 continue
+            if self.league_prior_strength is not None and not verified_learning_times(row):
+                continue
             history.append(row)
         if len(self._history_cache) >= 64:
             self._history_cache.clear()
@@ -75,6 +104,8 @@ class OnlineErrorLearner:
                   league: str | None = None) -> dict[str, Any]:
         """Return corrected probabilities and a transparent learning report."""
         base = _probabilities(probabilities)
+        if self.league_prior_strength is not None:
+            return self._calibrate_pooled(base, as_of, league)
         history = self._history(as_of, league)
         counts = {key: [0] * self.bins for key in OUTCOMES}
         hits = {key: [0] * self.bins for key in OUTCOMES}
@@ -106,6 +137,56 @@ class OnlineErrorLearner:
                 "correction_applied": applied, "as_of": _timestamp(as_of),
                 "league": league, "model_version_prefix": self.model_version_prefix,
                 "method": "prior-settled-binned-calibration"}
+
+    def _pooled_statistics(self, as_of):
+        stamp = _timestamp(as_of)
+        if stamp not in self._pooled_cache:
+            rows = self._history(as_of)
+            counts, hits = Counter(), Counter()
+            local_counts, local_hits, local_history = defaultdict(Counter), defaultdict(Counter), Counter()
+            for row in rows:
+                league = row.get("league")
+                local_history[league] += 1
+                for outcome in OUTCOMES:
+                    key = (outcome, min(self.bins - 1, int(row["probabilities"][outcome] * self.bins)))
+                    counts[key] += 1
+                    local_counts[league][key] += 1
+                    if row["result"] == outcome:
+                        hits[key] += 1
+                        local_hits[league][key] += 1
+            if len(self._pooled_cache) >= 64:
+                self._pooled_cache.clear()
+            self._pooled_cache[stamp] = len(rows), counts, hits, local_counts, local_hits, local_history
+        return self._pooled_cache[stamp]
+
+    def _calibrate_pooled(self, base, as_of, league):
+        total, counts, hits, local_counts, local_hits, local_history = self._pooled_statistics(as_of)
+        local = local_counts.get(league, {})
+        local_wins = local_hits.get(league, {})
+        values, applied, samples = {}, {}, {}
+        for outcome, p in base.items():
+            key = (outcome, min(self.bins - 1, int(p * self.bins)))
+            n = counts[key]
+            local_n = local.get(key, 0)
+            samples[outcome] = n
+            if n < self.min_bin_samples:
+                values[outcome], applied[outcome] = p, False
+                continue
+            posterior = (hits[key] + self.prior_strength * p) / (n + self.prior_strength)
+            if league and local_n >= self.min_bin_samples:
+                posterior = (local_wins.get(key, 0) + self.league_prior_strength * posterior) / (
+                    local_n + self.league_prior_strength
+                )
+            values[outcome] = p + max(-self.max_adjustment, min(self.max_adjustment, posterior - p))
+            applied[outcome] = True
+        scale = sum(values.values())
+        adjusted = {outcome: value / scale for outcome, value in values.items()} if scale > 0 else dict(base)
+        return {
+            "probabilities": adjusted, "raw_probabilities": base, "history_n": total,
+            "league_history_n": local_history[league], "bin_counts": samples, "correction_applied": applied,
+            "as_of": _timestamp(as_of), "league": league, "model_version_prefix": self.model_version_prefix,
+            "method": POOLED_CALIBRATION_METHOD,
+        }
 
     def evaluate(self, *, as_of: datetime | str, league: str | None = None) -> dict[str, Any]:
         """Expanding-window comparison; each row is calibrated from earlier settled rows only."""

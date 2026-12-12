@@ -52,8 +52,7 @@ from model.context_model import (
 )
 from model.forecast_ledger import ForecastLedger
 from model.prematch_challenger import challenger_forecast
-from model.error_learner import OnlineErrorLearner
-from model.learning_service import ForecastLearningService
+from model.learning_service import production_forecast_learning
 from model.market_models import (
     asian_handicap_probabilities,
     adjust_corners_for_game_state,
@@ -3815,17 +3814,10 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         scan_learning_service = None
         try:
             scan_forecast_ledger = ForecastLedger(DB_FILE)
-            scan_learning_service = ForecastLearningService(
-                scan_forecast_ledger,
-                OnlineErrorLearner(
-                    scan_forecast_ledger, model_version_prefix="main-model-",
-                ),
-                enabled=False,
-                min_history=100,
-                auto_promote=True,
-                promotion_min_samples=200,
-                promotion_min_relative_improvement=0.01,
-            )
+            saved_forecast_keys = scan_forecast_ledger.keys()
+            candidate_learning = production_forecast_learning(scan_forecast_ledger)
+            frozen_previews = candidate_learning.served_previews()
+            scan_learning_service = candidate_learning
         except Exception as learning_exc:
             logs.append(
                 f"ℹ️ Онлайн-калибровка недоступна ({type(learning_exc).__name__}); "
@@ -3945,16 +3937,27 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     "away_venue": int(P.get("away_venue_history_matches") or 0),
                 })
             learning_preview = None
-            if scan_learning_service is not None and model_support_status == "team_supported":
+            if scan_learning_service is not None and model_support_status == "team_supported" and kickoff_local:
                 try:
-                    learning_preview = scan_learning_service.preview(
-                        raw_model_probabilities, as_of=scan_now,
-                        league=str(r.get("League") or lg),
-                    )
-                    served = learning_preview["probabilities"]
-                    P_decision["p1"] = float(served["H"])
-                    P_decision["x"] = float(served["D"])
-                    P_decision["p2"] = float(served["A"])
+                    identity = forecast_fixture_identity({
+                        "date_iso": d.isoformat()[:10], "div": lg, "match": f"{h_en} vs {a_en}",
+                    })
+                    if identity:
+                        forecast_key = f"{identity[0]}|main-model-v{APP_VERSION}"
+                        if forecast_key not in saved_forecast_keys:
+                            learning_preview = scan_learning_service.preview(
+                                raw_model_probabilities, as_of=scan_now,
+                                league=str(r.get("League") or lg),
+                            )
+                        elif (frozen := frozen_previews.get(forecast_key)) and (
+                            frozen["kickoff_at"] == kickoff_local and frozen["raw_probabilities"] == raw_model_probabilities
+                        ):
+                            learning_preview = {key: value for key, value in frozen.items() if key != "kickoff_at"}
+                    if learning_preview:
+                        served = learning_preview["probabilities"]
+                        P_decision["p1"] = float(served["H"])
+                        P_decision["x"] = float(served["D"])
+                        P_decision["p2"] = float(served["A"])
                 except Exception as learning_exc:
                     logs.append(
                         f"ℹ️ Калибровка {h_ru} — {a_ru} пропущена "

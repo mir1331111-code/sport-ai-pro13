@@ -18,7 +18,7 @@ from data.fixture_merge import is_sstats_market_source
 from data.fixture_time import app_timezone, fixture_kickoff_local
 from model.forecast_ledger import ForecastLedger, MarketForecastLedger, OUTCOMES
 from model.error_learner import OnlineErrorLearner
-from model.learning_service import ForecastLearningService
+from model.learning_service import ForecastLearningService, production_forecast_learning
 from model.temporal import weighted_mean
 
 
@@ -660,6 +660,7 @@ def record_scan_forecasts(
     existing = ledger.keys()
     existing_market = market_ledger.keys()
     pending_main: list[dict[str, Any]] = []
+    learning_previews = {}
     pending_ai: list[dict[str, Any]] = []
     pending_market: list[dict[str, Any]] = []
     pending_snapshots: list[dict[str, Any]] = []
@@ -720,6 +721,8 @@ def record_scan_forecasts(
             key = f"{fixture_id}|{main_version}"
             card["main_forecast_key"] = key
             if key not in existing:
+                if isinstance(card.get("learning_decision"), dict):
+                    learning_previews[key] = card["learning_decision"]
                 pending_main.append({
                     "forecast_key": key,
                     "model_version": main_version,
@@ -900,23 +903,21 @@ def record_scan_forecasts(
 
     # Keep calibration history isolated to the primary model. LLM forecasts
     # have separate ledger rows and never enter the primary model's training bins.
-    if pending_main:
+    if learning_previews or (pending_main and legacy_clock):
         try:
-            learner = OnlineErrorLearner(
-                ledger, model_version_prefix=main_version,
-            )
-            learning = ForecastLearningService(
-                ledger, learner, enabled=False, min_history=100,
-                auto_promote=True, promotion_min_samples=200,
-                promotion_min_relative_improvement=0.01,
+            learning = production_forecast_learning(ledger) if learning_previews else ForecastLearningService(
+                ledger, OnlineErrorLearner(ledger, model_version_prefix=main_version),
             )
         except Exception:
             stats["learning_errors"] += len(pending_main)
             learning = None
         if learning is not None:
             for record in pending_main:
+                preview = learning_previews.get(record["forecast_key"])
+                if preview is None and (learning_previews or not legacy_clock):
+                    continue
                 try:
-                    decision = learning.forecast(
+                    decision = learning.record_pre_match_preview(record["forecast_key"], preview) if preview else learning.forecast(
                         forecast_key=record["forecast_key"],
                         fixture_id=record["fixture_id"],
                         home_team=record["home_team"],

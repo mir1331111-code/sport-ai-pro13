@@ -5,8 +5,10 @@ import unittest
 from datetime import datetime, timezone, timedelta
 
 from model.forecast_ledger import ForecastLedger
-from model.error_learner import OnlineErrorLearner
-from model.learning_service import ForecastLearningService
+from config import APP_VERSION
+from model.error_learner import OnlineErrorLearner, POOLED_CALIBRATION_METHOD
+from model.independent_forecasts import record_scan_forecasts
+from model.learning_service import ForecastLearningService, production_forecast_learning
 
 
 class ForecastLearningServiceTests(unittest.TestCase):
@@ -173,6 +175,59 @@ class ForecastLearningServiceTests(unittest.TestCase):
         )
         self.assertFalse(target["correction_enabled"])
         self.assertEqual(target["probabilities"], target["raw_probabilities"])
+
+    def test_pooled_learning_uses_verified_prior_results_for_a_new_league(self):
+        now = datetime.now(timezone.utc)
+        learner = OnlineErrorLearner(
+            self.ledger, min_bin_samples=2, prior_strength=3, league_prior_strength=5,
+            model_version_prefix=f"main-model-v{APP_VERSION}",
+        )
+        service = ForecastLearningService(
+            self.ledger, learner, min_history=3, auto_promote=True,
+            promotion_min_samples=3, promotion_min_days=2,
+        )
+        raw = {"H": .56, "D": .27, "A": .17}
+        for i in range(20):
+            at = now - timedelta(days=30 - i * 1.4)
+            key = f"verified-{i}"
+            self.ledger.record_prediction(
+                forecast_key=key, fixture_id=key, home_team="H", away_team="A", league="L",
+                model_version=f"main-model-v{APP_VERSION}", probabilities=raw, forecast_at=at,
+                kickoff_at=at + timedelta(hours=2), timing_verified=True,
+            )
+            self.ledger.settle(key, "H", home_score=1, away_score=0, settled_at=at + timedelta(hours=5))
+            written = at + timedelta(minutes=5) if i else at + timedelta(hours=4)
+            with sqlite3.connect(self.ledger.db_path) as connection:
+                connection.execute("UPDATE forecasts SET created_at=? WHERE forecast_key=?", (written.isoformat(), key))
+        preview = service.preview(raw, as_of=now, league="New league")
+        self.assertEqual(preview["history_n"], 19)
+        self.assertEqual(preview["learning_report"]["league_history_n"], 0)
+        self.assertEqual(preview["learning_report"]["method"], POOLED_CALIBRATION_METHOD)
+        self.assertTrue(preview["correction_enabled"])
+        self.assertGreater(preview["probabilities"]["H"], raw["H"])
+        gate = service.status(as_of=now)["promotion_gate"]
+        self.assertEqual(gate["evaluation"]["source"], "replay")
+        self.assertGreaterEqual(gate["evaluation"]["matchdays"], 2)
+
+    def test_scan_persists_the_preview_it_used_for_the_new_forecast(self):
+        now = datetime.now(timezone.utc)
+        kickoff = now + timedelta(hours=3)
+        service = production_forecast_learning(self.ledger)
+        raw = {"H": .54, "D": .31, "A": .15}
+        preview = service.preview(raw, as_of=now - timedelta(minutes=30), league="L")
+        card = {
+            "match": "Home FC vs Away FC", "league": "L", "div": "E0",
+            "date_iso": kickoff.date().isoformat(), "kickoff_utc": kickoff.isoformat(),
+            "model_forecast_at": now.isoformat(), "raw_model_probabilities": raw,
+            "learning_decision": preview, "model_support_status": "team_supported",
+        }
+        stats = record_scan_forecasts([card], db_path=self.ledger.db_path, timezone_name="UTC")
+        self.assertEqual(stats["learning_recorded"], 1)
+        self.assertEqual(stats["learning_errors"], 0)
+        decision, = service.decisions()
+        self.assertEqual(decision["learning_report"]["as_of"], preview["learning_report"]["as_of"])
+        self.assertEqual(decision["raw_probabilities"], raw)
+        self.assertEqual(record_scan_forecasts([card], db_path=self.ledger.db_path)["learning_recorded"], 0)
 
     def test_rejects_forecast_at_or_after_kickoff(self):
         at = self.start + timedelta(days=2)

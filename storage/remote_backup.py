@@ -27,7 +27,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from config import DB_FILE
 from model.scan_ledger import (
     COMPLETED_SCAN_DETAILS_LIMIT, EXPIRED_SCAN_RUN_IDS, SCAN_DETAIL_KEYS,
-    prune_completed_scan_details,
+    pack_backup_scan_cards, prune_completed_scan_details,
 )
 
 log = logging.getLogger("remote_backup")
@@ -247,6 +247,8 @@ def _snapshot_sqlite(db_path: str | os.PathLike) -> bytes:
             with dst:
                 prune_completed_scan_details(dst)
             if dst.execute("PRAGMA freelist_count").fetchone()[0]:
+                dst.execute("VACUUM")
+            if snapshot_path.stat().st_size > MAX_SQLITE_BYTES and pack_backup_scan_cards(dst):
                 dst.execute("VACUUM")
         if snapshot_path.stat().st_size > MAX_SQLITE_BYTES:
             raise ValueError("Compacted SQLite snapshot exceeds the configured backup safety limit")
