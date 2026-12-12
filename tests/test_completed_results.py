@@ -307,6 +307,10 @@ class DailyForecastAccuracyTests(unittest.TestCase):
              "created_at": (kickoff + timedelta(minutes=1) if index == 2 else kickoff - timedelta(hours=1)).isoformat()}
             for index, item in enumerate(matches)
         ]
+        forecasts.append({
+            **forecasts[0], "model_version": "independent-llm-test",
+            "probabilities": {"A": .4, "D": .4, "H": .2},
+        })
         archive = {"date": day, "matches": matches, "total": len(matches),
                    "score_conflicts": 1, "archive_updated_at": now.astimezone(timezone.utc).isoformat()}
         with (
@@ -321,6 +325,8 @@ class DailyForecastAccuracyTests(unittest.TestCase):
         totals = {metric.label: metric.value for metric in app.metric}
         self.assertEqual(totals["Матчей найдено"], "3")
         self.assertEqual(totals["Совпало с фактом · модель"], "1/1 · 100.0%")
+        self.assertEqual(totals["Совпало с фактом · ИИ"], "1/1 · 100.0%")
+        self.assertEqual(app.dataframe[1].value.iloc[0]["Попадания"], "1/1")
         self.assertEqual(app.dataframe[0].value["Факт"].tolist(), ["X", "—", "П1"])
         self.assertEqual(app.dataframe[0].value.iloc[2]["Прогноз модели"], "Нет подтверждённого прогноза")
 
