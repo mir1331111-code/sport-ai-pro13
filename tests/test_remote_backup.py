@@ -73,6 +73,24 @@ class RemoteSqliteBackupTests(unittest.TestCase):
                     remote_backup.restore_sqlite_backup_bytes(payload, target)
             self.assertFalse(target.exists())
 
+    def test_backup_packs_retained_cards_without_touching_live_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "legacy.sqlite"
+            target = Path(tmp) / "restore.sqlite"
+            ledger = ScanLedger(source)
+            card = {"fixture_id": "match-1", "details": "Домашние матчи " * 40_000}
+            ledger.record_run("scan-1", metadata={
+                "scan_started_at": "2026-12-01T10:00:00Z",
+                "scan_completed_at": "2026-12-01T10:05:00Z", "horizon_days": 1,
+            }, cards=[card])
+            self.assertGreater(source.stat().st_size, 256 * 1024)
+            with patch.object(remote_backup, "MAX_SQLITE_BYTES", 256 * 1024):
+                payload = remote_backup.create_sqlite_backup_bytes(source)
+                restored = remote_backup.restore_sqlite_backup_bytes(payload, target)
+            self.assertEqual(restored["tables"]["scan_run_cards"], 1)
+            self.assertEqual(ScanLedger(target).cards_for_run("scan-1"), ledger.cards_for_run("scan-1"))
+            self.assertGreater(source.stat().st_size, 256 * 1024)
+
     def test_manual_restore_rejects_truncated_or_trailing_gzip_members(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "target.sqlite"

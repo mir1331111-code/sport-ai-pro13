@@ -37,6 +37,7 @@ from config import (
 from betting.risk import MIN_BET_ODDS
 from ui.cards import _LEAGUE_FLAGS
 from model.forecast_ledger import ForecastLedger
+from model.error_learner import POOLED_CALIBRATION_METHOD
 from model.forecast_quality import FAVORITE_RELIABILITY_MIN, favorite_bucket, match_league_reliability
 from model.holdout import TOP_FIVE_LEAGUES
 from model.independent_forecasts import (
@@ -2055,10 +2056,20 @@ def _preferred_board_forecast(fixture, now):
     model_at = _observed_time(card.get("model_forecast_at"))
     if (
         fixture["market_only"] or fixture["context_adjusted"]
-        or card.get("div") not in TOP_FIVE_LEAGUES
         or card.get("model_support_status") != "team_supported"
         or not model_at or not model_at <= now < fixture["kickoff"]
     ):
+        return fixture
+    learned = card.get("learning_decision") or {}
+    report = learned.get("learning_report") or {}
+    if learned.get("correction_enabled") and report.get("method") == POOLED_CALIBRATION_METHOD:
+        calibrated = _valid_probabilities(learned.get("probabilities"))
+        if calibrated:
+            return {
+                **fixture, "forecast": {OUTCOME_LABELS[key]: calibrated[key] for key in OUTCOMES},
+                "forecast_model_weight": None, "display_source": "calibrated", "calculated_at": model_at,
+            }
+    if card.get("div") not in TOP_FIVE_LEAGUES:
         return fixture
     candidate = archived_challenger_probabilities(card.get("challenger_forecast"))
     if not candidate:
@@ -2415,7 +2426,9 @@ def _overview_history(row_data, fixture):
     if time_labels:
         markup += f"<p class='mc-muted'>{' · '.join(time_labels)}</p>"
     if first and fixture.get("display_source"):
-        source = "CatBoost" if fixture["display_source"] == "catboost" else "проверенная линия"
+        source = {"catboost": "CatBoost", "calibrated": "модель с поправкой", "market": "проверенная линия"}[
+            fixture["display_source"]
+        ]
         markup += f"<p class='mc-muted'>Первый прогноз базовой модели · текущая оценка — {source}.</p>"
     if first is None:
         markup += "<p class='mc-muted'>Первый прогноз появится после записи в журнал.</p>"
@@ -2482,6 +2495,7 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
         "Линия без маржи · отбор 75%" if fixture.get("selected_market_forecast") else
         "Проверенная линия без маржи" if fixture.get("display_source") == "market" else
         "CatBoost" if fixture.get("display_source") == "catboost" else
+        "Модель с поправкой" if fixture.get("display_source") == "calibrated" else
         "Оценка по рынку" if fixture["market_only"] else
         "С составами и линией" if fixture.get("context_adjusted") and fixture.get("forecast_model_weight") is not None else
         "С подтверждённым контекстом" if fixture.get("context_adjusted") else
