@@ -1,9 +1,12 @@
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+from streamlit.testing.v1 import AppTest
 
 from model.prematch_selection import (
-    evaluate_live_selection, qualifying_favorite, verified_market_probabilities,
+    SELECTION_LABEL, evaluate_live_selection, qualifying_favorite, verified_market_probabilities,
 )
 from ui.tabs.dashboard import _focus_fixtures
 
@@ -69,3 +72,32 @@ class PrematchSelectionTests(unittest.TestCase):
         self.assertGreater(fixture["selective_forecast"]["П1"], .75)
         stale = next(iter(_focus_fixtures([card], NOW + timedelta(minutes=31)).values()))
         self.assertIsNone(stale["selective_forecast"])
+
+        model_top = {
+            "fixture_id": "model-top", "kickoff_utc": (KICKOFF - timedelta(minutes=15)).isoformat(),
+            "match_ru": "Сильный прогноз модели — Гости", "model_support_status": "team_supported",
+            "p1": .70, "px": .20, "p2": .10,
+            "independent_features": {"home_home_sample": 12, "away_away_sample": 12},
+        }
+        app = AppTest.from_string("from ui.tabs.dashboard import render\nrender()")
+        app.session_state["data"] = {"cards": [card, model_top]}
+        with patch("ui.tabs.dashboard.datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.dataframe[0].value[SELECTION_LABEL].tolist(), ["—", fixture["selection_summary"]])
+            app.button_group(key="mc_match_filter").set_value("Топ").run()
+            self.assertFalse(app.exception)
+            top = app.dataframe[0].value
+            self.assertEqual(top[SELECTION_LABEL].tolist(), [fixture["selection_summary"], "—"])
+            self.assertAlmostEqual(top.iloc[0]["П1"], .62)
+            row_key = app.dataframe[0].proto.id.rsplit("-", 1)[-1]
+            app.session_state[row_key] = {"selection": {"rows": [0], "columns": [], "cells": []}}
+            app.run()
+            self.assertTrue(any(f"{SELECTION_LABEL} · линия без маржи" in block.proto.body for block in app.get("html")))
+            app.button_group(key="mc_match_filter").set_value(SELECTION_LABEL).run()
+            self.assertAlmostEqual(app.dataframe[0].value.iloc[0]["П1"], fixture["selective_forecast"]["П1"])
+            clock.now.return_value = NOW + timedelta(minutes=31)
+            app.button_group(key="mc_match_filter").set_value("Топ").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.dataframe[0].value[SELECTION_LABEL].tolist(), ["—"])
