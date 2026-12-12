@@ -665,6 +665,18 @@ def sstats_account_check(api_key: str) -> dict:
         message = str(account_payload.get("message") or "SStats не подтвердил аккаунт.")
         return {"ok": False, "message": message[:180]}
 
+    quotas = {}
+    for period in ("perMinute", "perDay"):
+        raw = account_data.get(period)
+        if not isinstance(raw, dict):
+            continue
+        try:
+            limit, remaining = int(raw["limit"]), int(raw["remaining"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 <= remaining <= limit:
+            quotas[period] = {"limit": limit, "remaining": remaining}
+
     now, timezone_offset = _sstats_timezone()
     params = {
         "From": now.date().isoformat(),
@@ -678,7 +690,7 @@ def sstats_account_check(api_key: str) -> dict:
         games_response = _sstats_request("Games/list", key, params=params)
         if games_response.status_code != 200:
             return {
-                "ok": True, "games_ok": False,
+                "ok": True, "games_ok": False, "quotas": quotas,
                 "message": (
                     f"Ключ SStats подтверждён ({account_data.get('userName')}); "
                     f"но /Games/list ответил HTTP {games_response.status_code}."
@@ -690,7 +702,7 @@ def sstats_account_check(api_key: str) -> dict:
             games = []
     except Exception as exc:
         return {
-            "ok": True, "games_ok": False,
+            "ok": True, "games_ok": False, "quotas": quotas,
             "message": (
                 f"Ключ SStats подтверждён ({account_data.get('userName')}), "
                 f"но проверка расписания завершилась ошибкой {type(exc).__name__}."
@@ -797,7 +809,7 @@ def sstats_account_check(api_key: str) -> dict:
         if markets_seen and not total_line_count else ""
     )
     return {
-        "ok": True, "games_ok": True, "games_count": len(games),
+        "ok": True, "games_ok": True, "games_count": len(games), "quotas": quotas,
         "odds_checked": odds_checked, "odds_count": odds_count,
         "checked_matches": checked_matches,
         "totals_fixtures": totals_fixtures,
@@ -1379,7 +1391,7 @@ def sstats_upcoming_matches(
     horizon = max(1, min(30, int(days or 3)))
     end_date = now.date() + timedelta(days=horizon)
     cache_key = (
-        f"sstats_upcoming_v9_{now.date().isoformat()}_{horizon}_"
+        f"sstats_upcoming_v10_{now.date().isoformat()}_{horizon}_"
         f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
     )
     cached = None if force_refresh else cache_get(cache_key, 900)
@@ -1399,43 +1411,60 @@ def sstats_upcoming_matches(
         "To": end_date.isoformat(),
         "Upcoming": "true",
         "Limit": 1000,
-        "Offset": 0,
         "TimeZone": timezone_offset,
         "Order": 1,
     }
-    try:
-        response = _sstats_request("Games/list", key, params=params, timeout=(5, 30))
-        if response.status_code != 200:
-            if logs is not None:
-                logs.append(f"⚠️ SStats /Games/list HTTP {response.status_code}")
-            return []
-        payload = response.json() or {}
-        records = _sstats_unwrap(payload)
-        if not isinstance(records, list):
-            if logs is not None:
-                logs.append("⚠️ SStats /Games/list: неожиданный формат data")
-            return []
-        quotes_received_at = datetime.now(timezone.utc).isoformat()
-        raw_record_count = len(records)
-        if logs is not None:
-            logs.append(
-                "📅 SStats расписание API: "
-                f"From={params['From']} · To={params['To']} · "
-                f"TimeZone={timezone_offset} · получено записей={raw_record_count}."
+    records = []
+    seen_ids = set()
+    complete = False
+    page_count = 0
+    page_size = params["Limit"]
+    for offset in range(0, 8 * page_size, page_size):
+        try:
+            response = _sstats_request(
+                "Games/list", key, params={**params, "Offset": offset}, timeout=(5, 30),
             )
-    except Exception as exc:
-        if logs is not None:
-            logs.append(f"⚠️ SStats /Games/list: {type(exc).__name__}")
-        return []
+            if response.status_code != 200:
+                if logs is not None:
+                    logs.append(f"⚠️ SStats /Games/list HTTP {response.status_code}, Offset={offset}.")
+                break
+            page = _sstats_unwrap(response.json() or {})
+            if not isinstance(page, list):
+                raise ValueError("unexpected page data")
+        except Exception as exc:
+            if logs is not None:
+                logs.append(f"⚠️ SStats /Games/list: {type(exc).__name__}, Offset={offset}.")
+            break
+        page_ids = {
+            str(game["id"]) for game in page
+            if isinstance(game, dict) and game.get("id") not in (None, "")
+        }
+        if page_ids and page_ids.issubset(seen_ids):
+            if logs is not None:
+                logs.append(f"⚠️ SStats /Games/list: повтор страницы, Offset={offset}.")
+            break
+        seen_ids.update(page_ids)
+        received = datetime.now(timezone.utc).isoformat()
+        records.extend((game, received) for game in page if isinstance(game, dict))
+        page_count += 1
+        if len(page) < page_size:
+            complete = True
+            break
+    if logs is not None:
+        logs.append(
+            "📅 SStats расписание API: "
+            f"From={params['From']} · To={params['To']} · TimeZone={timezone_offset} · "
+            f"страниц={page_count} · получено записей={len(records)}."
+        )
+        if page_count and not complete:
+            logs.append("⚠️ SStats: расписание получено частично, остаток выборки не подтверждён.")
 
     rows = []
     date_coverage = {}
     rejected_invalid_date = 0
     rejected_outside_window = 0
     rejected_started = 0
-    for game in records:
-        if not isinstance(game, dict):
-            continue
+    for game, quotes_received_at in records:
         home_obj = game.get("homeTeam") or {}
         away_obj = game.get("awayTeam") or {}
         home = str(home_obj.get("name") or game.get("homeTeamName") or "").strip()
@@ -1564,9 +1593,10 @@ def sstats_upcoming_matches(
         ):
             current["one_x_two_diagnostics"] = incoming_diag
     rows = list(unique.values())
-    cache_put(cache_key, rows)
+    if complete:
+        cache_put(cache_key, rows)
     if request_results is not None:
-        request_results[-1] = True
+        request_results[-1] = complete
     if logs is not None:
         quoted = sum(bool(row.get("market_odds")) for row in rows)
         totals = sum(bool(row.get("total_market_odds")) for row in rows)
@@ -2876,6 +2906,10 @@ def _sstats_ls_event_keys(event: dict, timezone_offset: int = 0):
     ], external_id
 
 
+SSTATS_CONTEXT_LINEUP_LIMIT = 20
+_CONTEXT_PRIORITY_DIVISIONS = {"E0", "D1", "SP1", "I1", "F1", "C1", "EL", "EC"}
+
+
 def sstats_context_enrich(
     rows: list[dict],
     api_key: str,
@@ -2884,7 +2918,7 @@ def sstats_context_enrich(
     date_to: str,
     now: datetime | None = None,
     max_injury_checks: int = 20,
-    max_lineup_checks: int = 12,
+    max_lineup_checks: int = SSTATS_CONTEXT_LINEUP_LIMIT,
     max_detail_checks: int = 4,
     timezone_offset: int | None = None,
 ) -> tuple[dict[tuple[str, str, str], dict], list[str]]:
@@ -2912,18 +2946,43 @@ def sstats_context_enrich(
     if not valid_rows:
         return {}, ["SStats context: нет матчей с SStats game ID."]
 
+    local_tz = timezone(timedelta(hours=int(timezone_offset)))
+    current_utc = now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    forecast_horizon = timedelta(hours=48)
+    official_horizon = timedelta(hours=24)
+
+    def _kickoff(row):
+        parsed = _parse_provider_date(row.get("kickoff_utc") or row.get("Date"))
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=local_tz)
+        return parsed.astimezone(timezone.utc)
+
+    kickoff_by_identity = {id(row): _kickoff(row) for row in valid_rows}
+    within_horizon = [
+        row for row in valid_rows
+        if (kickoff := kickoff_by_identity[id(row)])
+        and timedelta(0) < kickoff - current_utc <= forecast_horizon
+    ]
     ls_by_key = {}
     ls_event_count = 0
     ls_events_with_string_id = 0
     try:
-        # The Ls endpoint is a separate Flashscore feed. Its supported filters
-        # are not the Games/list date/time filters; keep this request to the
-        # documented Upcoming + Limit parameters and match locally below.
+        local_now = current_utc.astimezone(local_tz)
+        lookup_from = max(date_from, local_now.date().isoformat())
+        last_day = (local_now + forecast_horizon).date()
+        if date_to:
+            last_day = min(last_day, datetime.fromisoformat(date_to).date())
+        lookup_to = (last_day + timedelta(days=1)).isoformat()
         ls_payload = (
             _sstats_context_cache_get(
-                "Ls/List", key, {"Upcoming": "true", "Limit": 1000}, ttl=1800,
+                "Ls/List", key, {
+                    "Upcoming": "true", "Limit": 1000, "From": lookup_from,
+                    "To": lookup_to, "TimeZone": timezone_offset, "Order": 1,
+                }, ttl=1800,
             )
-            if max_lineup_checks and any(not row.get("sstats_event_id") for row in valid_rows)
+            if max_lineup_checks and any(not row.get("sstats_event_id") for row in within_horizon)
             else {"data": []}
         )
         ls_records = _sstats_context_data(ls_payload)
@@ -2955,23 +3014,6 @@ def sstats_context_enrich(
     except Exception as exc:
         logs.append(f"⚠️ SStats Ls/List: {type(exc).__name__}; XI/судьи могут быть недоступны.")
 
-    from datetime import timezone as dt_timezone
-    local_tz = dt_timezone(timedelta(hours=int(timezone_offset)))
-
-    def _kickoff(row):
-        raw = str(row.get("kickoff_utc") or row.get("Date") or "")
-        parsed = _parse_provider_date(raw)
-        if parsed is None:
-            return None
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=local_tz).astimezone(dt_timezone.utc)
-        return parsed.astimezone(dt_timezone.utc)
-
-    current_utc = now.astimezone(dt_timezone.utc) if now.tzinfo else now.replace(tzinfo=dt_timezone.utc)
-    # Parse each kickoff once and use identity sets for membership. Repeated
-    # _kickoff parsing plus list membership previously added avoidable work for
-    # every fixture in the SStats context pass.
-    kickoff_by_identity = {id(row): _kickoff(row) for row in valid_rows}
     fixture_keys = {
         id(row): (
             str(row.get("date_iso") or row.get("Date") or row.get("date") or "")[:10],
@@ -2988,15 +3030,13 @@ def sstats_context_enrich(
         ],
         key=lambda row: kickoff_by_identity[id(row)],
     )[:max(0, int(max_injury_checks))]
-    # Reserve the lineup budget for fixtures the detail endpoints can query.
+    # Prioritize the competitions where Flashscore usually publishes expected XIs.
     lineup_candidates = sorted(
         [
-            row for row in valid_rows
-            if (row.get("sstats_event_id") or fixture_keys[id(row)] in ls_by_key)
-            and kickoff_by_identity[id(row)] is not None
-            and timedelta(0) < kickoff_by_identity[id(row)] - current_utc <= timedelta(hours=24)
+            row for row in within_horizon
+            if row.get("sstats_event_id") or fixture_keys[id(row)] in ls_by_key
         ],
-        key=lambda row: kickoff_by_identity[id(row)],
+        key=lambda row: (row.get("Div") not in _CONTEXT_PRIORITY_DIVISIONS, kickoff_by_identity[id(row)]),
     )[:max(0, int(max_lineup_checks))]
     injury_candidate_ids = {id(row) for row in injury_candidates}
     lineup_candidate_ids = {id(row) for row in lineup_candidates}
@@ -3010,7 +3050,7 @@ def sstats_context_enrich(
 
     context_by_fixture = {}
     injury_checked = injury_found = info_checked = lineup_checked = lineup_confirmed = referee_confirmed = 0
-    linked_fixtures = predicted_count = 0
+    linked_fixtures = predicted_checked = predicted_count = 0
 
     for row in valid_rows:
         home = str(row.get("HomeTeam") or "")
@@ -3088,7 +3128,7 @@ def sstats_context_enrich(
                 })
 
         near_kickoff = kickoff is not None and kickoff - current_utc <= timedelta(minutes=90)
-        if id(row) in lineup_candidate_ids and ls_id:
+        if id(row) in lineup_candidate_ids and ls_id and kickoff - current_utc <= official_horizon:
             info = _sstats_context_data(detail("Ls/GameInfo", ttl=180 if near_kickoff else 3600))
             if isinstance(info, dict):
                 game = info.get("game")
@@ -3129,6 +3169,7 @@ def sstats_context_enrich(
         if (id(row) in lineup_candidate_ids and not lineup["is_confirmed"]
                 and re.fullmatch(r"[A-Za-z0-9]{8}", ls_id)):
             predicted_payload = detail("Ls/GamePredictedLineups", ttl=900)
+            predicted_checked += int(predicted_payload is not None)
             predicted, _ = _ls_lineups(
                 predicted_payload, ls_id, observed_now(), predicted=True,
             )
@@ -3151,7 +3192,7 @@ def sstats_context_enrich(
         f"linked fixtures={linked_fixtures}/{len(valid_rows)}; "
         f"injuries checked={injury_checked}, entries={injury_found}; "
         f"GameInfo={info_checked}; lineups checked={lineup_checked}, "
-        f"confirmed XI={lineup_confirmed}; expected XI={predicted_count}; "
+        f"confirmed XI={lineup_confirmed}; expected XI={predicted_count}/{predicted_checked}; "
         f"confirmed referees={referee_confirmed}."
     )
     if linked_fixtures == 0:

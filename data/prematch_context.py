@@ -10,7 +10,7 @@ from config import DIV_TO_FDORG
 from data.context_data import fixture_row_key
 from data.fixture_time import fixture_kickoff_local
 from data.sources import _fdorg_get
-from data.sstats import sstats_context_enrich
+from data.sstats import SSTATS_CONTEXT_LINEUP_LIMIT, sstats_context_enrich
 from data.team_names import normalize_team
 from security import cache_get, cache_put
 
@@ -126,7 +126,10 @@ def has_match_context(context):
     )
 
 
-def enrich_match_context(rows, sstats_key, fdorg_token, *, now, max_injury_checks=20, max_lineup_checks=12):
+def enrich_match_context(
+    rows, sstats_key, fdorg_token, *, now, max_injury_checks=20,
+    max_lineup_checks=SSTATS_CONTEXT_LINEUP_LIMIT,
+):
     mapping, logs = {}, []
     started = time.monotonic()
     if sstats_key:

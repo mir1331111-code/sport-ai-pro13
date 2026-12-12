@@ -36,6 +36,21 @@ def ls_lineup(side, players, **changes):
 
 class PrematchContextTests(unittest.TestCase):
     @patch("data.sstats._sstats_context_cache_get")
+    def test_priority_fixture_uses_expected_lineups_two_days_before_kickoff(self, get):
+        kickoff = NOW + timedelta(hours=36)
+        major = dict(ROW, kickoff_utc=kickoff.isoformat(), date_iso=kickoff.date().isoformat())
+        minor = dict(ROW, Div="OTHER", sstats_event_id="abCD1235", HomeTeam="Other Team")
+        get.return_value = {"data": {"lineups": [ls_lineup(1, players("H")), ls_lineup(2, players("A"))]}}
+        mapping, _ = sstats_context_enrich(
+            [minor, major], "key", date_from="", date_to="", now=NOW,
+            timezone_offset=0, max_injury_checks=0, max_detail_checks=0, max_lineup_checks=1,
+        )
+        get.assert_called_once_with("Ls/GamePredictedLineups", "key", {"id": EVENT}, ttl=900)
+        saved = next(context for context in mapping.values() if context["sstats_event_id"] == EVENT)
+        self.assertTrue(saved["predicted_lineup"]["home"]["starting_xi"])
+        self.assertFalse(assess_context_quality(saved)["lineup_confirmed"])
+
+    @patch("data.sstats._sstats_context_cache_get")
     def test_both_lineup_shapes_and_direct_event_id_survive_game_info_error(self, get):
         def fake(endpoint, _key, _params, **kwargs):
             if endpoint == "Ls/GameInfo":

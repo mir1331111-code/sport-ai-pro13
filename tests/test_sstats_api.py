@@ -100,6 +100,37 @@ class SStatsTests(unittest.TestCase):
                 rows = sstats.sstats_upcoming_matches(days, "test-key", force_refresh=True)
                 self.assertEqual([row["sstats_game_id"] for row in rows], expected)
 
+    def test_upcoming_reads_later_pages_and_does_not_cache_partial_results(self):
+        from datetime import datetime, timezone
+
+        def game(i):
+            return {
+                "id": i, "date": "2026-12-05T17:00:00Z",
+                "homeTeam": {"name": f"Team {i}"},
+                "awayTeam": {"name": "Away"},
+            }
+
+        first_page = _Response(200, {"data": [game(i) for i in range(1, 1001)]})
+        for later_page, expected_count, complete in (
+            (_Response(200, {"data": [game(1001)]}), 1001, True),
+            (_Response(429), 1000, False),
+            (first_page, 1000, False),
+        ):
+            now = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+            with (
+                patch.object(sstats, "_sstats_timezone", return_value=(now, 0)),
+                patch.object(sstats, "_sstats_request", side_effect=[first_page, later_page]) as fetch,
+                patch.object(sstats, "cache_put") as save,
+            ):
+                status = []
+                rows = sstats.sstats_upcoming_matches(
+                    3, "test-key", force_refresh=True, request_results=status,
+                )
+                self.assertEqual([c.kwargs["params"]["Offset"] for c in fetch.call_args_list], [0, 1000])
+                self.assertEqual(len(rows), expected_count)
+                self.assertEqual(status, [complete])
+                self.assertEqual(save.called, complete)
+
     def test_sstats_timezone_uses_streamlit_secret_when_environment_is_empty(self):
         with (
             patch.dict(os.environ, {"APP_TIMEZONE": ""}),
@@ -1124,7 +1155,10 @@ class SStatsTests(unittest.TestCase):
         )
         self.assertEqual(
             request_mock.call_args_list[0].kwargs["params"],
-            {"Upcoming": "true", "Limit": 1000},
+            {
+                "Upcoming": "true", "Limit": 1000, "From": "2026-11-11",
+                "To": "2026-11-12", "TimeZone": sstats._sstats_timezone()[1], "Order": 1,
+            },
         )
         self.assertTrue(any("linked fixtures=1/1" in line for line in logs))
         self.assertNotIn("private-key", repr(mapping))
@@ -1312,13 +1346,21 @@ class SStatsTests(unittest.TestCase):
     @patch.object(sstats, "_sstats_request")
     def test_account_check_confirms_key_without_exposing_it(self, request_mock):
         request_mock.side_effect = [
-            _Response(200, {"status": "success", "data": {"userName": "test-user"}}),
+            _Response(200, {"status": "success", "data": {
+                "userName": "test-user", "apiKey": "never-echo-this-key",
+                "perMinute": {"limit": 150, "remaining": 137},
+                "perDay": {"limit": "1000", "remaining": "650"},
+            }}),
             _Response(200, {"status": "success", "count": 0, "data": []}),
         ]
         result = sstats.sstats_account_check("never-echo-this-key")
         self.assertTrue(result["ok"])
         self.assertTrue(result["games_ok"])
         self.assertEqual(result["games_count"], 0)
+        self.assertEqual(result["quotas"], {
+            "perMinute": {"limit": 150, "remaining": 137},
+            "perDay": {"limit": 1000, "remaining": 650},
+        })
         self.assertNotIn("never-echo-this-key", repr(result))
 
 
