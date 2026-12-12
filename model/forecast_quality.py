@@ -5,7 +5,14 @@ from collections import defaultdict
 from math import sqrt
 
 from model.forecast_ledger import OUTCOMES, _probabilities
-from model.independent_forecasts import _observed_time
+from model.independent_forecasts import _fixture_identity, _observed_time
+
+
+FAVORITE_RELIABILITY_MIN = 50
+
+
+def favorite_bucket(probability):
+    return min(int(probability * 10), 9) / 10
 
 
 def verified_forecast(row):
@@ -40,7 +47,7 @@ def league_favorite_reliability(forecasts):
         probability = probabilities[favorite]
         league = row.get("league") or "Турнир не указан"
         totals[league] += 1
-        buckets[league, min(int(probability * 10), 9)].append((probability, favorite == row["result"]))
+        buckets[league, favorite_bucket(probability)].append((probability, favorite == row["result"]))
 
     report = []
     for (league, bucket), observations in sorted(buckets.items()):
@@ -52,9 +59,28 @@ def league_favorite_reliability(forecasts):
         center = (rate + z * z / (2 * count)) / width
         radius = z * sqrt((rate * (1 - rate) + z * z / (4 * count)) / count) / width
         report.append({
-            "league": league, "low": bucket / 10, "high": (bucket + 1) / 10,
+            "league": league, "low": bucket, "high": round(bucket + .1, 1),
             "settled": count, "hits": hits, "mean": sum(p for p, _ in observations) / count,
             "accuracy": rate, "coverage": count / totals[league],
             "interval": (max(0.0, center - radius), min(1.0, center + radius)),
         })
     return report
+
+
+def match_league_reliability(forecasts, *, division, league, probability):
+    """Verify the competition encoded in the journal identity before grouping."""
+    if not division or division == "G":
+        return None
+    same_competition = []
+    for row in forecasts:
+        fixture_id = str(row.get("fixture_id") or "")
+        if not fixture_id.startswith("ind:"):
+            continue
+        day = fixture_id.split(":", 2)[1]
+        identity = _fixture_identity({
+            "date_iso": day, "div": division, "match": f"{row.get('home_team')} vs {row.get('away_team')}",
+        })
+        if identity and identity[0] == fixture_id:
+            same_competition.append({**row, "league": league})
+    low = favorite_bucket(probability)
+    return next((row for row in league_favorite_reliability(same_competition) if row["low"] == low), None)
