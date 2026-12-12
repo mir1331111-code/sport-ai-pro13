@@ -2,7 +2,7 @@ import sqlite3
 import tempfile
 from pathlib import Path
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from unittest.mock import Mock, patch
 
@@ -119,6 +119,23 @@ class ScanUIRecoveryTests(unittest.TestCase):
             self.assertIn("Оценка по рынку", markup)
             self.assertNotIn("Модельный прогноз", markup)
             self.assertEqual(app.session_state["mc_selected_fixture"], "market-only")
+
+    def test_dashboard_today_excludes_started_matches_and_uses_the_local_date(self):
+        now = datetime(2026, 12, 12, 21, tzinfo=ZoneInfo("Asia/Yekaterinburg"))
+        app = AppTest.from_string("from ui.tabs.dashboard import render\nrender()")
+        app.session_state["data"] = {"cards": [
+            {"fixture_id": name, "match_ru": name, "p1": .60, "px": .25, "p2": .15,
+             "kickoff_utc": (now + timedelta(hours=hours)).astimezone(timezone.utc).isoformat()}
+            for name, hours in (("Уже начался", -1), ("Сегодня вечером", 1), ("Завтра ночью", 4))
+        ]}
+        with patch("ui.tabs.dashboard.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.dataframe[0].value["Матч"].tolist(), ["Сегодня вечером", "Завтра ночью"])
+            app.button_group(key="mc_match_filter").set_value("Сегодня").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.dataframe[0].value["Матч"].tolist(), ["Сегодня вечером"])
 
     def test_scanner_slider_horizon_is_used_for_schedule_context_and_prediction(self):
         from ui.tabs import scanner
