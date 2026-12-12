@@ -15,17 +15,20 @@ from config import APP_VERSION, DB_FILE
 from model.adaptive_market import evaluate_adaptive_market
 from model.analytics_quality import card_quality, merge_bet_records, portfolio_risk
 from model.forecast_ledger import ForecastLedger, MarketForecastLedger
+from model.forecast_quality import league_favorite_reliability
 from model.scan_ledger import ScanLedger
 from model.error_learner import OnlineErrorLearner
 from model.learning_service import ForecastLearningService
 from model.prematch_benchmark import (
-    ALL_LEAD_WINDOWS, RELIABILITY_MIN_MATCHES, evaluate_prematch_cohort, pooled_prematch_cohort, prematch_cohorts,
+    ALL_LEAD_WINDOWS, RELIABILITY_MIN_MATCHES, evaluate_prematch_cohort, evaluate_shared_market_variants,
+    pooled_prematch_cohort, prematch_cohorts,
 )
 from model.prematch_challenger import archive_report, evaluate_live_challenger
 from model.prematch_selection import ARCHIVE_RESULTS, evaluate_live_selection
 from model.prematch_calibration import (
     MIN_EVALUATION_DAYS, MIN_EVALUATION_MATCHES, MIN_FIT_MATCHES, evaluate_calibration_experiment,
 )
+from model.player_context_audit import evaluate_player_context
 from storage import sqlite_store as db
 
 
@@ -42,6 +45,40 @@ STATE = {
 def render_data_quality():
     """Show the last durable quality snapshot; fall back to current cards for legacy scans."""
     data = st.session_state.get("data") or {}
+    with st.expander("Обновление коэффициентов перед матчем"):
+        st.caption("Пока открыт дашборд, проверка идёт каждые пять минут для ближайших матчей пяти ведущих лиг. За один проход проверяется до четырёх матчей.")
+        refresh = st.session_state.get("_prematch_refresh_report") or {}
+        if refresh:
+            at = datetime.fromisoformat(refresh["at"])
+            st.caption(f"Последняя проверка · {at:%d.%m %H:%M %Z} · обращений {refresh.get('checked', 0)} · новых снимков {refresh.get('stored', 0)}")
+            names = {
+                "verified": "Есть свежая линия проверенного букмекера",
+                "no_fixture": "Не найден идентификатор Flashscore",
+                "no_baseline": "Нет сохранённого доматчевого прогноза",
+                "stale": "Котировка устарела у поставщика",
+                "no_validated_book": "В ответе нет проверенного букмекера",
+                "no_timestamp": "Поставщик не указал время котировки",
+                "timing": "Время получения линии не согласуется с прогнозом",
+                "incomplete": "Неполная линия П1/X/П2",
+                "queued": "Ожидает следующей проверки",
+                "cooldown": "Недавно проверен",
+                "unchanged": "Линия у поставщика не изменилась",
+                "started": "Матч уже начался",
+                "not_configured": "Ключ SStats не настроен",
+                "HTTP 429": "Лимит запросов SStats",
+                "HTTP 401": "Ошибка авторизации SStats",
+                "HTTP 403": "Нет доступа к линии SStats",
+                "storage_error": "Ошибка сохранения проверки",
+            }
+            if refresh.get("matches"):
+                st.dataframe([{"Матч": row["match"], "Начало": row["kickoff"], "Результат": names.get(row["reason"], row["reason"])}
+                              for row in refresh["matches"]], hide_index=True, width="stretch")
+            elif refresh["status"]:
+                st.caption(" · ".join(names.get(reason, reason) for reason in refresh["status"]))
+            else:
+                st.caption("В ближайшие 90 минут в расписании нет матчей пяти ведущих лиг.")
+        else:
+            st.info("Детали появятся после первой проверки ближайших матчей через SStats.")
     run_id = None
     persisted_reports = []
     try:
@@ -1010,6 +1047,24 @@ def _render_prematch_benchmark(ledger, model_version):
     if selected_league is not None:
         provider_rows = [row for row in provider_rows if row["league"] == selected_league]
     _render_adaptive_market(provider_cohorts, provider_rows)
+    with st.expander("Модель, CatBoost и рынок на одних матчах"):
+        paired = evaluate_shared_market_variants(provider_rows)
+        st.caption(
+            f"С финальным счётом · {paired['matches']} · Игровых дней · {paired['days']}. "
+            "В каждом сравнении совпадают матч и интервал до старта. Для рынка берётся датированная линия."
+        )
+        if paired["scores"]:
+            names = {"model": "Основная модель", "catboost": "CatBoost", "market": "Один букмекер",
+                     "consensus": "Консенсус букмекеров",
+                     "blend": f"{PRODUCTION_MODEL_WEIGHT:.0%} модели / {1 - PRODUCTION_MODEL_WEIGHT:.0%} консенсуса"}
+            _render_paired_scores(paired["scores"], names, "консенсусу")
+            if paired["confirmed"]:
+                better = ", ".join(names[name] for name in paired["confirmed"])
+                st.caption(f"Улучшение по Brier и Log Loss подтверждено для вариантов · {better}")
+            else:
+                st.caption("Преимущество над консенсусом подтверждается, когда оба 95% интервала разницы целиком ниже нуля.")
+        else:
+            st.info("Накопление совпадающих прогнозов, котировок и подтверждённых результатов.")
     report = evaluate_prematch_cohort(cohort)
     played, waiting, days = st.columns(3)
     played.metric("Матчи с финальным счётом", report["settled"])
@@ -1033,6 +1088,7 @@ def _render_prematch_benchmark(ledger, model_version):
         interval = score["intervals"].get("log_loss") or {}
         comparison.append({
             "Вариант": name, "Brier": round(score["brier"], 4), "Log Loss": round(score["log_loss"], 4),
+            "Точность 1X2": f"{score['accuracy']:.1%}",
             "Δ Log Loss к рынку": round(score["difference"]["log_loss"], 4) if weight else 0.0,
             "95% интервал Δ": f"{interval['low']:+.4f} … {interval['high']:+.4f}"
             if interval.get("low") is not None else "—",
@@ -1107,6 +1163,60 @@ def _render_challenger(ledger, model_version):
         st.markdown("[Архив Football-Data](https://www.football-data.co.uk/data.php)")
 
 
+def _render_paired_scores(scores, names, baseline):
+    rows = []
+    for arm, score in scores.items():
+        bounds = score.get("confidence_intervals_95", {}).get("log_loss") or {}
+        loss_delta = (score.get("differences") or {}).get("log_loss")
+        rows.append({
+            "Вариант": names[arm], "Brier": round(score["brier"], 4), "Log Loss": round(score["log_loss"], 4),
+            "Точность 1X2": f"{score['accuracy']:.1%}",
+            f"Δ Log Loss к {baseline}": f"{loss_delta:+.4f}" if loss_delta is not None else "—",
+            "95% интервал Δ": f"{bounds['low']:+.4f} … {bounds['high']:+.4f}" if bounds.get("low") is not None else "—",
+        })
+    st.dataframe(rows, width="stretch", hide_index=True)
+
+
+def _render_league_reliability(forecasts):
+    with st.expander("Точность заявленных вероятностей по лигам"):
+        rows = league_favorite_reliability(forecasts)
+        if not rows:
+            st.info("Нужны исходы FT для прогнозов с подтверждённым временем до старта.")
+            return
+        st.caption("По каждому матчу проверяется самый вероятный исход основной модели. Охват — доля сыгранных матчей с прогнозом в лиге, попавших в диапазон.")
+        leagues = sorted({row["league"] for row in rows})
+        league = st.selectbox("Лига для проверки вероятностей", ["Все лиги", *leagues])
+        st.dataframe([{
+            "Лига": row["league"], "Вероятность": f"{row['low']:.0%}–{row['high']:.0%}",
+            "Попадания / FT": f"{row['hits']}/{row['settled']}", "Охват": f"{row['coverage']:.1%}",
+            "Средняя оценка": f"{row['mean']:.1%}", "Фактическая частота": f"{row['accuracy']:.1%}",
+            "95% интервал": f"{row['interval'][0]:.1%} … {row['interval'][1]:.1%}",
+            "Выборка": "Малая" if row["settled"] < RELIABILITY_MIN_MATCHES else "Достаточно для отчёта",
+        } for row in rows if league == "Все лиги" or row["league"] == league], width="stretch", hide_index=True)
+
+
+def _render_player_ablation(forecasts, store):
+    with st.expander("Вклад составов и травм в 1X2"):
+        st.caption("Сравнение на одних матчах. Учитываются подтверждённые составы и данные о травмах до начала игры, а регулярные игроки определяются по предыдущим составам.")
+        try:
+            report = evaluate_player_context(forecasts, store.snapshots())
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            st.warning("Предматчевые снимки составов временно недоступны.")
+            return
+        st.caption(
+            f"Матчей с составами · {report['lineups']} · С данными о травмах · {report['with_injuries']} "
+            f"· Полных пар с результатом · {report['pairs']}"
+        )
+        if not report["scores"]:
+            st.info(f"Накоплено {report['training']} более ранних матчей для обучения. Для первого сравнения нужны от {MIN_FIT_MATCHES} и результаты последующих матчей.")
+            return
+        st.caption(f"Обучение · {report['training']} матчей · Более поздняя проверка · {report['test']} матчей за {report['days']} игровых дней.")
+        if report["test"] < MIN_EVALUATION_MATCHES or report["days"] < MIN_EVALUATION_DAYS:
+            st.caption("Промежуточный результат. Для интервалов нужна более крупная выборка.")
+        names = {"base": "Базовая модель", "lineup": "С составами", "injuries": "С травмами", "combined": "С составами и травмами"}
+        _render_paired_scores(report["scores"], names, "базовой модели")
+
+
 def render_model_lab(matrix_n=12):
     from storage.context_store import ContextStore
 
@@ -1140,6 +1250,11 @@ def render_model_lab(matrix_n=12):
         st.error(f"Ошибка чтения модельного аудита: {type(exc).__name__}")
         return
     all_forecasts = ledger.rows(model_version=active_version)
+    _render_league_reliability(all_forecasts)
+    try:
+        _render_player_ablation(all_forecasts, ContextStore(DB_FILE))
+    except (OSError, sqlite3.Error, ValueError):
+        st.caption("Журнал для проверки вклада составов временно недоступен.")
     n = int(metrics.get("n", 0) or 0)
     total_forecasts = len(all_forecasts)
     pending_forecasts = max(0, total_forecasts - n)
