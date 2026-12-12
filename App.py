@@ -1546,7 +1546,7 @@ with st.container(key="mc_nav", horizontal=True, vertical_alignment="center", ga
     st.html("<span class='mc-brand'>Sport<b>AI</b></span>", width="content")
     for section, title in _primary_navigation.items():
         _workspace_link(section, title)
-    with st.popover("Ещё", type="tertiary"):
+    with st.popover("Ещё", type="tertiary", key=f"mc_nav_more_{active_section}"):
         for section, (title, _) in TERMINAL_SECTIONS.items():
             if section not in _primary_navigation:
                 _workspace_link(section, title)
