@@ -93,6 +93,16 @@ def archive_report() -> dict:
     return _load_asset().get("report", {})
 
 
+def archived_challenger_probabilities(candidate) -> dict | None:
+    """Read the fixed CatBoost output stored with an original forecast."""
+    if not isinstance(candidate, dict) or candidate.get("version") != VERSION or not _load_asset():
+        return None
+    try:
+        return _probabilities(candidate["probabilities"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def evaluate_live_challenger(rows: list[dict], *, model_version: str) -> dict:
     """Score only original pre-kickoff forecast pairs with a later final score."""
     asset = _load_asset()

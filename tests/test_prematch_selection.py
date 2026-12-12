@@ -5,10 +5,11 @@ from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
+from model.prematch_challenger import VERSION
 from model.prematch_selection import (
     SELECTION_LABEL, evaluate_live_selection, qualifying_favorite, verified_market_probabilities,
 )
-from ui.tabs.dashboard import _focus_fixtures
+from ui.tabs.dashboard import _focus_fixtures, _preferred_board_forecast
 
 
 NOW = datetime(2026, 12, 12, 14, tzinfo=timezone.utc)
@@ -17,6 +18,23 @@ ODDS = {"H": 1.15, "D": 7.5, "A": 14.0}
 
 
 class PrematchSelectionTests(unittest.TestCase):
+    def test_dashboard_uses_saved_catboost_when_a_current_market_is_unavailable(self):
+        card = {
+            "fixture_id": "test", "kickoff_utc": KICKOFF.isoformat(),
+            "home_team": "Arsenal", "away_team": "Liverpool", "div": "E0",
+            "model_support_status": "team_supported", "model_forecast_at": NOW.isoformat(),
+            "p1": .62, "px": .20, "p2": .18,
+            "challenger_forecast": {"version": VERSION, "probabilities": {"H": .56, "D": .27, "A": .17}},
+        }
+        fixture, = _focus_fixtures([card], NOW).values()
+        shown = _preferred_board_forecast(fixture, NOW)
+        self.assertEqual(shown["display_source"], "catboost")
+        self.assertAlmostEqual(shown["forecast"]["П1"], .56)
+        self.assertAlmostEqual(fixture["forecast"]["П1"], .62)
+        self.assertEqual(shown["model_for_audit"], {"H": .62, "D": .20, "A": .18})
+        card["model_forecast_at"] = (NOW + timedelta(minutes=5)).isoformat()
+        self.assertIs(_preferred_board_forecast(fixture, NOW), fixture)
+
     def test_selects_verified_favorite_only_on_supported_recent_lines(self):
         source = {
             "division": "E0", "bookmaker": "Pinnacle", "odds": ODDS,
@@ -90,7 +108,7 @@ class PrematchSelectionTests(unittest.TestCase):
             self.assertFalse(app.exception)
             top = app.dataframe[0].value
             self.assertEqual(top[SELECTION_LABEL].tolist(), [fixture["selection_summary"], "—"])
-            self.assertAlmostEqual(top.iloc[0]["П1"], .62)
+            self.assertAlmostEqual(top.iloc[0]["П1"], fixture["verified_forecast"]["П1"])
             row_key = app.dataframe[0].proto.id.rsplit("-", 1)[-1]
             app.session_state[row_key] = {"selection": {"rows": [0], "columns": [], "cells": []}}
             app.run()

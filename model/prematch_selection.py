@@ -63,31 +63,38 @@ def qualifying_favorite(probabilities):
     return favorite if probabilities[favorite] >= MIN_FAVORITE_PROBABILITY else None
 
 
+def verified_snapshot_line(row):
+    """Return a single dated provider line recorded before this fixture started."""
+    try:
+        context = json.loads(row["market_context_json"] or "{}")
+        observed = datetime.fromisoformat(row["recorded_at"])
+        kickoff = datetime.fromisoformat(row["kickoff_at"])
+        receipt = datetime.fromisoformat(row["odds_received_at"])
+        provider_time = datetime.fromisoformat(context["provider_updated_at"])
+        if not provider_time <= receipt <= observed < kickoff:
+            return None
+        selection_context = context if context.get("selection_rule") == VALIDATED_BOOK_RULE else {
+            "division": context["division"],
+        }
+        line = verified_selection_line(
+            context=selection_context, bookmaker=row["bookmaker"], odds=json.loads(row["odds_json"]),
+            kickoff=kickoff, observed_at=observed, provider_updated_at=provider_time,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return {**line, "observed_at": observed, "kickoff_at": kickoff} if line else None
+
+
 def evaluate_live_selection(rows):
     """Score the first qualifying observation per fixture against its later FT result."""
     eligible = set()
     selections = {}
     for row in rows:
-        try:
-            fixture_id = str(row["fixture_id"] or "")
-            context = json.loads(row["market_context_json"] or "{}")
-            observed = datetime.fromisoformat(row["recorded_at"])
-            kickoff = datetime.fromisoformat(row["kickoff_at"])
-            receipt = datetime.fromisoformat(row["odds_received_at"])
-            provider_time = datetime.fromisoformat(context["provider_updated_at"])
-            if not fixture_id or observed < LIVE_EVALUATION_START or not provider_time <= receipt <= observed:
-                continue
-            selection_context = context if context.get("selection_rule") == VALIDATED_BOOK_RULE else {
-                "division": context["division"],
-            }
-            line = verified_selection_line(
-                context=selection_context, bookmaker=row["bookmaker"], odds=json.loads(row["odds_json"]),
-                kickoff=kickoff, observed_at=observed, provider_updated_at=provider_time,
-            )
-        except (AttributeError, KeyError, TypeError, ValueError):
+        fixture_id = str(row.get("fixture_id") or "")
+        line = verified_snapshot_line(row)
+        if not fixture_id or line is None or line["observed_at"] < LIVE_EVALUATION_START:
             continue
-        if line is None:
-            continue
+        observed, kickoff = line["observed_at"], line["kickoff_at"]
         eligible.add(fixture_id)
         favorite = qualifying_favorite(line["probabilities"])
         previous = selections.get(fixture_id)
