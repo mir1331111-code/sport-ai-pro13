@@ -2229,7 +2229,7 @@ def _overview_metrics(rows, now):
         for icon, label, value, tone in items
     ) + "</div>"
     daily = _daily_model_accuracy(rows, now)
-    trend = ""
+    trend = "<p class='mc-muted'>За последние 7 дней пока нет подтверждённых результатов 1X2.</p>"
     if any(count for _, count in daily.values()):
         bars = []
         for day, (hits, count) in daily.items():
@@ -2242,14 +2242,15 @@ def _overview_metrics(rows, now):
                 f"<small>{f'{hits}/{count}' if count else '—'}</small></div>"
             )
         trend = (
-            "<details class='mc-performance-trend'><summary>Точность по дням</summary>"
             "<p class='mc-muted'>Последние 7 дней · попадания / подтверждённые результаты 1X2</p>"
-            f"<div class='mc-accuracy-chart'>{''.join(bars)}</div></details>"
+            f"<div class='mc-accuracy-chart'>{''.join(bars)}</div>"
         )
     return (
+        "<div class='mc-performance-shell'>"
         "<section class='mc-performance' aria-labelledby='mc-performance-title'>"
         "<h2 id='mc-performance-title'>Статистика прогнозов <small>За всё время</small></h2>"
-        f"{cards}{trend}</section>"
+        f"{cards}<details class='mc-performance-trend' open><summary>Точность по дням</summary>"
+        f"{trend}</details></section></div>"
     )
 
 
@@ -2904,7 +2905,6 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires):
         "Value 1X2": {key: fixtures[key] for key in value_signals},
     }
     with st.container(key="mc_workspace"):
-        # Keep keyboard order on the schedule first. CSS places the card left on wide screens.
         match_list, details = st.columns(2, gap="small")
         with match_list, st.container(key="mc_board_list", border=True):
             st.html("<h2 class='mc-board-title'>Расписание</h2>")
