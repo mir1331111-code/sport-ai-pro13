@@ -3257,7 +3257,8 @@ def _parse_sstats_timed_1x2(
             continue
         eligible_markets += 1
         bookmaker = market.get("bookmakerName")
-        selections, unlabeled = {}, []
+        selections, unlabeled, labeled_ids = {}, [], {}
+        draw_without_key = None
         for outcome in outcomes:
             if not isinstance(outcome, dict) or outcome.get("handicap") not in (None, "", 0, "0", "0.0"):
                 continue
@@ -3277,6 +3278,7 @@ def _parse_sstats_timed_1x2(
                 keys.append(raw_key)
             normalized = {re.sub(r"[^a-z0-9]", "", key.casefold()) for key in keys}
             picked = {labels[key] for key in normalized if key in labels}
+            outcome_id = str(outcome.get("outcomeId") or "").strip()
             if len(picked) > 1:
                 break
             if picked:
@@ -3284,10 +3286,19 @@ def _parse_sstats_timed_1x2(
                 if name in selections and selections[name] != price:
                     break
                 selections[name] = price
+                labeled_ids[outcome_id] = name
             else:
                 unlabeled.append(price)
+                if outcome_id == "3" and not raw_key and not params:
+                    draw_without_key = price
         else:
-            if len(selections) < 3 and unlabeled:
+            # Flashfootball's full-time market 1 sends the draw with ID 3 and
+            # an empty key. Require the companion home/away IDs in that same market.
+            if (str(market.get("marketId")) == "1" and betting_type == "HOMEDRAWAWAY"
+                    and len(outcomes) == 3 and labeled_ids == {"1": "1", "2": "2"}
+                    and draw_without_key is not None and unlabeled == [draw_without_key]):
+                selections["X"] = draw_without_key
+            elif len(selections) < 3 and unlabeled:
                 anchor = referenced.get(" ".join(str(bookmaker or "").casefold().split()))
                 # An exact, distinct three-price match from this same bookmaker can
                 # resolve provider label aliases without assuming the order of its outcomes.

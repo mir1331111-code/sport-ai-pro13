@@ -117,6 +117,27 @@ class SStatsDatedOddsTests(unittest.TestCase):
             (None, "incomplete"),
         )
 
+    def test_flashfootball_market_one_labels_a_keyless_draw_by_catalog_ids(self):
+        market = {**self.market("Bet365"), "marketId": 1}
+        market["outcomes"] = [
+            {"outcomeId": 3, "key": "", "parameters": {}, "value": 3.8},
+            {"outcomeId": 2, "key": "team=away", "parameters": {"team": "away"}, "value": 5.5},
+            {"outcomeId": 1, "key": "team=home", "parameters": {"team": "home"}, "value": 1.62},
+        ]
+        payload = {"data": {"gameId": "ABCd1234", "updated": "2026-12-09T11:48:00Z", "markets": [market]}}
+        reference = [{"bookmaker": "Bet365", "quotes": {"П1": 1.62, "X": 3.9, "П2": 5.5}}]
+        result, status = _parse_sstats_timed_1x2(payload, "ABCd1234", self.received, reference_lines=reference)
+        self.assertEqual(status, "confirmed")
+        self.assertEqual((result["П1"], result["X"], result["П2"]), (1.62, 3.8, 5.5))
+        for field, value in (("marketId", 2), ("periodType", 4)):
+            with self.subTest(field=field):
+                payload["data"]["markets"] = [{**market, field: value}]
+                result, _ = _parse_sstats_timed_1x2(payload, "ABCd1234", self.received)
+                self.assertIsNone(result)
+        payload["data"]["markets"] = [market]
+        market["outcomes"][1]["outcomeId"] = 4
+        self.assertEqual(_parse_sstats_timed_1x2(payload, "ABCd1234", self.received), (None, "incomplete"))
+
     def test_dated_benchmark_distinguishes_provider_time_from_receipt_time(self):
         data = {"gameId": "ABCd1234", "updated": "2026-12-09T11:48:00Z",
                 "markets": [self.market("Book A"), self.market("Book B", away="4.0")]}
