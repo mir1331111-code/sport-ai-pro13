@@ -27,7 +27,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from config import DB_FILE
 from model.scan_ledger import (
     COMPLETED_SCAN_DETAILS_LIMIT, EXPIRED_SCAN_RUN_IDS, SCAN_DETAIL_KEYS,
-    pack_backup_scan_cards, prune_completed_scan_details,
+    pack_backup_scan_details, prune_completed_scan_details,
 )
 from storage.app_state_payload import decode_app_state_payload, pack_app_state_payload
 
@@ -263,7 +263,7 @@ def _snapshot_sqlite(db_path: str | os.PathLike) -> bytes:
                 prune_completed_scan_details(dst)
             if dst.execute("PRAGMA freelist_count").fetchone()[0]:
                 dst.execute("VACUUM")
-            for pack in (_pack_dashboard_state, pack_backup_scan_cards):
+            for pack in (_pack_dashboard_state, pack_backup_scan_details):
                 if snapshot_path.stat().st_size <= MAX_SQLITE_BYTES:
                     break
                 if pack(dst):

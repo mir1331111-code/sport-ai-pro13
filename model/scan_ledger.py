@@ -16,7 +16,7 @@ from typing import Any, Mapping
 from config import DB_FILE
 
 COMPLETED_SCAN_DETAILS_LIMIT = 10
-_BACKUP_CARD_LIMIT = 32 * 1024 * 1024
+_BACKUP_DETAIL_LIMIT = 32 * 1024 * 1024
 SCAN_DETAIL_KEYS = {
     "scan_run_cards": ("scan_run_id", "fixture_id"),
     "scan_run_decisions": ("scan_run_id", "fixture_id", "market_family"),
@@ -104,30 +104,46 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
-def pack_backup_scan_cards(conn: sqlite3.Connection) -> bool:
-    """Reduce the backup copy's size while keeping every retained card."""
+def pack_backup_scan_details(conn: sqlite3.Connection) -> bool:
+    """Reduce the backup copy's size while keeping every retained card and gate."""
+    changed = False
+    for table, column in (("scan_run_cards", "card_json"), ("scan_run_decisions", "gates_json")):
+        changed = _pack_backup_column(conn, table, column) or changed
+    return changed
+
+
+def _pack_backup_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
     exists = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_run_cards'"
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,),
     ).fetchone()
     if not exists:
         return False
     last_rowid, changed = 0, False
     with conn:
         while rows := conn.execute(
-            """SELECT rowid, card_json FROM scan_run_cards
-               WHERE rowid>? AND typeof(card_json)='text' ORDER BY rowid LIMIT 100""",
+            f"""SELECT rowid, {column} FROM {table}
+                WHERE rowid>? AND typeof({column})='text' ORDER BY rowid LIMIT 100""",
             (last_rowid,),
         ).fetchall():
             for rowid, payload in rows:
                 raw = payload.encode("utf-8")
-                if len(raw) > _BACKUP_CARD_LIMIT:
+                if len(raw) > _BACKUP_DETAIL_LIMIT:
                     continue
                 packed = zlib.compress(raw, level=3)
                 if len(packed) < len(raw):
-                    conn.execute("UPDATE scan_run_cards SET card_json=? WHERE rowid=?", (packed, rowid))
+                    conn.execute(f"UPDATE {table} SET {column}=? WHERE rowid=?", (packed, rowid))
                     changed = True
             last_rowid = rows[-1][0]
     return changed
+
+
+def _decode_detail(payload: str | bytes):
+    if isinstance(payload, bytes):
+        decoder = zlib.decompressobj()
+        payload = decoder.decompress(payload, _BACKUP_DETAIL_LIMIT + 1)
+        if len(payload) > _BACKUP_DETAIL_LIMIT or not decoder.eof or decoder.unused_data:
+            raise ValueError("invalid compressed scan detail")
+    return json.loads(payload)
 
 
 def prune_completed_scan_details(conn: sqlite3.Connection) -> None:
@@ -320,13 +336,7 @@ class ScanLedger:
         result = []
         for row in rows:
             try:
-                payload = row["card_json"]
-                if isinstance(payload, bytes):
-                    decoder = zlib.decompressobj()
-                    payload = decoder.decompress(payload, _BACKUP_CARD_LIMIT + 1)
-                    if len(payload) > _BACKUP_CARD_LIMIT or not decoder.eof:
-                        continue
-                card = json.loads(payload)
+                card = _decode_detail(row["card_json"])
             except (TypeError, ValueError, zlib.error):
                 continue
             if isinstance(card, dict):
@@ -693,8 +703,8 @@ class ScanLedger:
             rows = [dict(row) for row in conn.execute(query, params).fetchall()]
         for row in rows:
             try:
-                row["gates"] = json.loads(row.pop("gates_json") or "[]")
-            except (TypeError, ValueError):
+                row["gates"] = _decode_detail(row.pop("gates_json") or "[]")
+            except (TypeError, ValueError, zlib.error):
                 row["gates"] = []
         return rows
 

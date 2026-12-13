@@ -93,6 +93,30 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             self.assertEqual(ScanLedger(target).cards_for_run("scan-1"), ledger.cards_for_run("scan-1"))
             self.assertGreater(source.stat().st_size, 256 * 1024)
 
+    def test_backup_packs_scan_decisions_and_restores_every_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "live.sqlite"
+            target = Path(tmp) / "restored.sqlite"
+            ledger = ScanLedger(source)
+            ledger.record_run("scan-1", metadata={
+                "scan_started_at": "2026-12-01T10:00:00Z",
+                "scan_completed_at": "2026-12-01T10:05:00Z", "horizon_days": 1,
+            }, cards=[{"fixture_id": "match-1"}])
+            gates = [{"gate": "verified prematch line", "message": "Данные источника " * 40_000}]
+            with sqlite3.connect(source) as conn:
+                conn.execute(
+                    """INSERT OR REPLACE INTO scan_run_decisions
+                    (scan_run_id,fixture_id,market_family,status,gates_json)
+                    VALUES ('scan-1','match-1','winner','forecast',?)""",
+                    (json.dumps(gates, ensure_ascii=False),),
+                )
+            with patch.object(remote_backup, "MAX_SQLITE_BYTES", 256 * 1024):
+                payload = remote_backup.create_sqlite_backup_bytes(source)
+                remote_backup.restore_sqlite_backup_bytes(payload, target)
+            self.assertEqual(ScanLedger(target).decisions("scan-1"), ledger.decisions("scan-1"))
+            self.assertEqual(ScanLedger(target).decisions("scan-1")[0]["gates"], gates)
+            self.assertGreater(source.stat().st_size, 256 * 1024)
+
     def test_backup_packs_dashboard_state_and_preserves_its_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "live.sqlite"
