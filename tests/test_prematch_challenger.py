@@ -54,6 +54,33 @@ class PrematchChallengerTests(unittest.TestCase):
             self.assertEqual(report["matches"], 1)
             self.assertLess(report["scores"]["full"]["brier"], report["scores"]["engine"]["brier"])
             self.assertFalse(report["intervals"])
+            self.assertFalse(report["promoted"])
+            self.assertEqual(report["outcomes"]["full"]["H"]["correct"], 1)
+            self.assertEqual(report["outcomes"]["full"]["D"]["predicted"], 0)
+            pending = evaluate_live_challenger(rows, model_version=BASE_MODEL_VERSION, as_of=self.kickoff)
+            self.assertEqual((pending["recorded"], pending["matches"]), (1, 0))
+
+    def test_promotion_requires_paired_improvement_across_matchdays(self):
+        rows = []
+        for index in range(120):
+            observed = self.observed + timedelta(days=index // 6)
+            result = ("H", "D", "A")[index % 3]
+            rows.append({
+                "fixture_id": f"fixture-{index}", "model_version": BASE_MODEL_VERSION,
+                "forecast_at": observed.isoformat(), "created_at": observed.isoformat(),
+                "kickoff_at": (observed + timedelta(hours=5)).isoformat(),
+                "settled_at": (observed + timedelta(hours=7)).isoformat(), "timing_verified": True,
+                "result": result, "home_score": int(result == "H"), "away_score": int(result == "A"),
+                "probabilities": {"H": .4, "D": .32, "A": .28},
+                "challenger": {"version": VERSION, "probabilities": {
+                    outcome: .7 if outcome == result else .15 for outcome in ("H", "D", "A")
+                }},
+            })
+        report = evaluate_live_challenger(rows, model_version=BASE_MODEL_VERSION)
+        self.assertTrue(report["promoted"])
+        self.assertEqual(report["outcomes"]["full"]["D"]["correct"], 40)
+        tied = [{**row, "challenger": {"version": VERSION, "probabilities": row["probabilities"]}} for row in rows]
+        self.assertFalse(evaluate_live_challenger(tied, model_version=BASE_MODEL_VERSION)["promoted"])
 
     def test_dashboard_blends_only_a_verified_complete_line_in_a_tested_league(self):
         card = {

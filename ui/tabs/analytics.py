@@ -14,7 +14,7 @@ from betting.market_math import PRODUCTION_MODEL_WEIGHT
 from config import APP_VERSION, DB_FILE
 from model.adaptive_market import evaluate_adaptive_market
 from model.analytics_quality import card_quality, merge_bet_records, portfolio_risk
-from model.forecast_ledger import ForecastLedger, MarketForecastLedger
+from model.forecast_ledger import OUTCOMES, ForecastLedger, MarketForecastLedger
 from model.forecast_quality import league_favorite_reliability
 from model.scan_ledger import ScanLedger
 from model.error_learner import verified_learning_times
@@ -1136,6 +1136,7 @@ def _render_challenger(ledger, model_version):
     )
     report = evaluate_live_challenger(
         ledger.rows(model_version=model_version, challenger_only=True), model_version=model_version,
+        as_of=datetime.now(timezone.utc),
     )
     st.caption(
         f"Предматчевых пар в журнале · {report['recorded']} · С финальным счётом · "
@@ -1155,6 +1156,19 @@ def _render_challenger(ledger, model_version):
 
     if report["scores"]:
         st.dataframe(table(report["scores"]), width="stretch", hide_index=True)
+        with st.expander("П1 / X / П2 · ошибки на одних матчах"):
+            labels_by_outcome = {"H": "П1 · хозяева", "D": "X · ничья", "A": "П2 · гости"}
+            st.caption("«Выбран первым» — модель дала этому исходу наибольшую вероятность. "
+                       "Средняя вероятность учитывает все матчи в выборке.")
+            st.dataframe([{
+                "Исход": labels_by_outcome[outcome],
+                "Вариант": labels[arm],
+                "Случился": data[outcome]["actual"],
+                "Выбран первым": data[outcome]["predicted"],
+                "Угадано": data[outcome]["correct"],
+                "Средняя вероятность": f"{data[outcome]['mean_probability']:.1%}",
+                "Доля по факту": f"{data[outcome]['actual'] / report['matches']:.1%}",
+            } for outcome in OUTCOMES for arm, data in report["outcomes"].items()], width="stretch", hide_index=True)
         for label, key in (("Brier", "brier"), ("Log Loss", "log_loss")):
             interval = report["intervals"].get(key)
             if interval:
@@ -1164,6 +1178,11 @@ def _render_challenger(ledger, model_version):
             f"Для оценки устойчивости нужно от {MIN_EVALUATION_MATCHES} пар "
             f"и {MIN_EVALUATION_DAYS} игровых дней. Пары сохраняются при сканировании будущих матчей."
         )
+    if report["promoted"]:
+        st.success("CatBoost допущен к показу основного прогноза при отсутствии проверенной линии.")
+    else:
+        st.caption("CatBoost доступен для сравнения. Для допуска верхние границы интервалов Δ Brier и Δ Log Loss "
+                   "должны быть ниже нуля, а точность 1X2 — как минимум на уровне базовой модели.")
 
     with st.expander("Результаты архивной проверки CatBoost"):
         training = archive["training"]

@@ -103,10 +103,26 @@ def archived_challenger_probabilities(candidate) -> dict | None:
         return None
 
 
-def evaluate_live_challenger(rows: list[dict], *, model_version: str) -> dict:
+def _outcome_details(records):
+    actual = [result for _, result, _ in records]
+    predicted = [max(OUTCOMES, key=probabilities.__getitem__) for probabilities, _, _ in records]
+    count = len(records)
+    return {
+        outcome: {
+            "actual": actual.count(outcome),
+            "predicted": predicted.count(outcome),
+            "correct": sum(guess == result == outcome for guess, result in zip(predicted, actual)),
+            "mean_probability": sum(probabilities[outcome] for probabilities, _, _ in records) / count,
+        }
+        for outcome in OUTCOMES
+    }
+
+
+def evaluate_live_challenger(rows: list[dict], *, model_version: str, as_of: datetime | None = None) -> dict:
     """Score only original pre-kickoff forecast pairs with a later final score."""
     asset = _load_asset()
-    report = {"recorded": 0, "matches": 0, "days": 0, "scores": {}, "intervals": {}}
+    report = {"recorded": 0, "matches": 0, "days": 0, "scores": {}, "intervals": {},
+              "outcomes": {}, "promoted": False}
     if not asset or asset["base_model_version"] != model_version:
         return report
     baseline, candidate = [], []
@@ -123,17 +139,19 @@ def evaluate_live_challenger(rows: list[dict], *, model_version: str) -> dict:
                 continue
             if not datetime.fromisoformat(asset["selection_end"]) <= observed <= saved < kickoff:
                 continue
+            if as_of is not None and saved > as_of:
+                continue
             base_probs = _probabilities(row["probabilities"])
             candidate_probs = _probabilities(challenger["probabilities"])
             fixture_id = row["fixture_id"]
-            if fixture_id in seen:
+            if not isinstance(fixture_id, str) or not fixture_id or fixture_id in seen:
                 continue
             seen.add(fixture_id)
             report["recorded"] += 1
             if row["result"] not in OUTCOMES or row["home_score"] is None or row["away_score"] is None:
                 continue
             settled = datetime.fromisoformat(row["settled_at"])
-            if settled.utcoffset() is None or settled <= kickoff:
+            if settled.utcoffset() is None or settled <= kickoff or (as_of is not None and settled > as_of):
                 continue
         except (KeyError, TypeError, ValueError):
             continue
@@ -146,9 +164,14 @@ def evaluate_live_challenger(rows: list[dict], *, model_version: str) -> dict:
     days = len({record[2] for record in baseline})
     sufficient = len(baseline) >= MIN_EVALUATION_MATCHES and days >= MIN_EVALUATION_DAYS
     paired = _paired_differences(candidate, baseline, bootstrap_samples=400 if sufficient else 0)
+    intervals = paired["confidence_intervals_95"] if sufficient else {}
+    scores = {"engine": _metrics(baseline, bootstrap_samples=0),
+              "full": _metrics(candidate, bootstrap_samples=0)}
+    promoted = sufficient and all(intervals[key]["high"] < 0 for key in ("brier", "log_loss")) and (
+        scores["full"]["accuracy"] >= scores["engine"]["accuracy"]
+    )
     return {
         **report, "matches": len(baseline), "days": days,
-        "scores": {"engine": _metrics(baseline, bootstrap_samples=0),
-                   "full": _metrics(candidate, bootstrap_samples=0)},
-        "intervals": paired["confidence_intervals_95"] if sufficient else {},
+        "scores": scores, "intervals": intervals, "promoted": promoted,
+        "outcomes": {"engine": _outcome_details(baseline), "full": _outcome_details(candidate)},
     }
