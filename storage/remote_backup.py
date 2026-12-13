@@ -38,7 +38,9 @@ GITHUB_API = "https://api.github.com"
 MANIFEST_NAME = "neuro_db_manifest.json"
 PART_PREFIX = "neuro_db_part_"
 PART_BYTES = 800_000  # Fernet token is already ASCII, below the 1 MB Gist inline file limit.
-MAX_PARTS = 64
+# The Gist REST API lists up to 300 files. This bounds the encrypted upload to
+# under 100 MiB, within the same private Gist and the existing SQLite limit.
+MAX_PARTS = 128
 MAX_SQLITE_BYTES = 200 * 1024 * 1024
 MAX_ENCRYPTED_BYTES = PART_BYTES * MAX_PARTS
 REQUEST_TIMEOUT = (5, 20)
@@ -707,16 +709,23 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
             updates[f"{PART_PREFIX}{index:03d}.txt"] = None
         del chunks, encrypted
 
-        response = requests.patch(
-            f"{GITHUB_API}/gists/{gist_id}",
-            headers=_headers(token),
-            json={"files": updates},
-            timeout=BACKUP_UPLOAD_TIMEOUT,
-        )
-        del updates
-        if response.status_code != 200:
-            raise RuntimeError(f"GitHub Gist backup failed: HTTP {response.status_code}")
-        verified = response.json()
+        # Spool the atomic PATCH body so requests does not hold a second copy
+        # of every encrypted part in memory throughout the upload.
+        with tempfile.TemporaryFile(mode="w+b") as body:
+            for fragment in json.JSONEncoder(separators=(",", ":")).iterencode({"files": updates}):
+                body.write(fragment.encode("ascii"))
+            del updates
+            body.seek(0)
+            with requests.patch(
+                f"{GITHUB_API}/gists/{gist_id}",
+                headers=_headers(token),
+                data=body,
+                timeout=BACKUP_UPLOAD_TIMEOUT,
+                stream=True,
+            ) as response:
+                if response.status_code != 200:
+                    raise RuntimeError(f"GitHub Gist backup failed: HTTP {response.status_code}")
+                verified = response.json()
         if verified.get("public") is not False:
             raise PermissionError("GitHub Gist visibility changed; backup refused")
         _, verified_manifest, verified_counts = _decode_remote_snapshot(
