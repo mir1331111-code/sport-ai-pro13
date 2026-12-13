@@ -8,7 +8,7 @@ from ui.tabs.dashboard import (
     DASHBOARD_DEFAULT_PERIOD, DASHBOARD_PERIOD_OPTIONS,
     DASHBOARD_FORECAST_VISIBLE_LIMIT,
     _forecast_rejection_reason, _grok_panel, _https_image_url,
-    _ai_comparison_html, _match_table_row, _probability_health_note,
+    _ai_comparison_html, _daily_model_accuracy, _match_table_row, _probability_health_note,
     _dashboard_real_1x2_quotes, _dashboard_market_quotes, _dashboard_latest_ai_status,
     _quality_panel, _reliability_svg, _sparkline_svg,
     dashboard_recommendation_groups, dashboard_schedule_diagnostics,
@@ -23,6 +23,29 @@ from config import MIN_FAVORITE_HISTORY, DEFAULT_SCAN_HORIZON_DAYS
 
 
 class DashboardHelperTests(unittest.TestCase):
+    def test_daily_accuracy_uses_verified_results_and_local_kickoff_date(self):
+        now = datetime(2026, 12, 13, 9, tzinfo=timezone(timedelta(hours=5)))
+        # 12 December in UTC, 13 December in the application's timezone.
+        kickoff = datetime(2026, 12, 12, 20, tzinfo=timezone.utc)
+        row = {
+            "fixture_id": "verified",
+            "kickoff_at": kickoff.isoformat(),
+            "forecast_at": (kickoff - timedelta(hours=8)).isoformat(),
+            "created_at": (kickoff - timedelta(hours=7)).isoformat(),
+            "settled_at": (kickoff + timedelta(hours=2)).isoformat(),
+            "probabilities": {"H": .56, "D": .22, "A": .22},
+            "timing_verified": True,
+            "result": "H", "home_score": 2, "away_score": 1,
+        }
+        buckets = _daily_model_accuracy([
+            row, dict(row), dict(row, fixture_id="miss", result="A", home_score=0),
+            dict(row, fixture_id="unverified", timing_verified=False),
+            dict(row, fixture_id="future", settled_at=(now + timedelta(hours=2)).isoformat()),
+        ], now)
+        self.assertEqual(len(buckets), 7)
+        self.assertEqual(buckets[now.date()], [1, 2])
+        self.assertEqual(buckets[now.date() - timedelta(days=1)], [0, 0])
+
     def test_selected_fixture_fetches_sstats_odds_without_changing_the_forecast(self):
         from unittest.mock import patch
         from streamlit.testing.v1 import AppTest
@@ -264,6 +287,11 @@ class DashboardHelperTests(unittest.TestCase):
             app.run()
             self.assertFalse(app.exception)
             self.assertTrue(any("Матчи и прогнозы" in block.proto.body for block in app.get("html")))
+            blocks = [block.proto.body for block in app.get("html")]
+            self.assertLess(
+                next(i for i, block in enumerate(blocks) if "Точность модели 1X2" in block),
+                next(i for i, block in enumerate(blocks) if "class='mc-board-title'" in block),
+            )
             table = app.dataframe[0]
             self.assertEqual(len(table.value), 5)
             self.assertEqual(table.value["Value"].notna().sum(), 1)

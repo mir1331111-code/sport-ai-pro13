@@ -38,7 +38,9 @@ from betting.risk import MIN_BET_ODDS
 from ui.cards import _LEAGUE_FLAGS
 from model.forecast_ledger import ForecastLedger
 from model.error_learner import POOLED_CALIBRATION_METHOD
-from model.forecast_quality import FAVORITE_RELIABILITY_MIN, favorite_bucket, match_league_reliability
+from model.forecast_quality import (
+    FAVORITE_RELIABILITY_MIN, favorite_bucket, match_league_reliability, verified_forecast,
+)
 from model.holdout import TOP_FIVE_LEAGUES
 from model.independent_forecasts import (
     _main_probabilities, _market_snapshot_line, _observed_time, _valid_probabilities,
@@ -2141,24 +2143,25 @@ def _select_board_match(fixtures, value_signals, now, *, show_favorite=False, qu
     event = st.dataframe(
         _board_rows(fixtures, value_signals, now, show_favorite=show_favorite),
         key=f"mc_match_rows_{list_id}",
+        width="stretch",
         hide_index=True,
-        height=min(365, (len(keys) + 1) * 37 + 4),
-        row_height=37,
+        height=min(510, (len(keys) + 1) * 36 + 4),
+        row_height=36,
         placeholder="—",
         on_select="rerun",
         selection_mode="single-row-required",
         selection_default={"selection": {"rows": [default_row]}},
         alt="Расписание и прогнозы. Выберите строку, чтобы открыть карточку матча.",
         column_order=("Начало", "Матч", "Прогноз", "Коэф.", "Прогноз ИИ", "Линия 1X2", "Лига")
-        if quotes_first else ("Начало", "Матч", "Прогноз", "Прогноз ИИ", "Коэф.", "Линия 1X2", "Лига"),
+        if quotes_first else ("Начало", "Матч", "Прогноз", "Коэф.", "Прогноз ИИ", "Лига"),
         column_config={
-            "Начало": st.column_config.TextColumn(width=71),
-            "Матч": st.column_config.TextColumn(width=146),
+            "Начало": st.column_config.TextColumn(width=72),
+            "Матч": st.column_config.TextColumn(width=224),
             "Прогноз": st.column_config.TextColumn(
-                width=80, help="Наиболее вероятный исход 1X2 в выбранной группе.",
+                width=90, help="Наиболее вероятный исход 1X2 в выбранной группе.",
             ),
             "Коэф.": st.column_config.NumberColumn(
-                width=64, format="%.2f", help="Последняя доступная котировка SStats на исход из столбца «Прогноз».",
+                width=60, format="%.2f", help="Последняя доступная котировка SStats на исход из столбца «Прогноз».",
             ),
             "Линия 1X2": st.column_config.TextColumn(width=125, help="Коэффициенты П1 / X / П2."),
             SELECTION_LABEL: st.column_config.TextColumn(
@@ -2184,26 +2187,70 @@ def _select_board_match(fixtures, value_signals, now, *, show_favorite=False, qu
     return selected
 
 
-def _overview_metrics(rows):
+def _daily_model_accuracy(rows, now):
+    """Count verified fixtures by local kickoff date over the last seven calendar days."""
+    by_day = {now.date() - timedelta(days=offset): [0, 0] for offset in range(6, -1, -1)}
+    seen = set()
+    for row in rows:
+        fixture_id = row.get("fixture_id")
+        if not fixture_id or fixture_id in seen:
+            continue
+        verified = verified_forecast(row)
+        if verified is None:
+            continue
+        probabilities, kickoff, _, settled = verified
+        day = kickoff.astimezone(now.tzinfo).date()
+        if day not in by_day or settled > now:
+            continue
+        seen.add(fixture_id)
+        by_day[day][0] += int(max(OUTCOMES, key=probabilities.__getitem__) == row["result"])
+        by_day[day][1] += 1
+    return by_day
+
+
+def _overview_metrics(rows, now):
     metrics = _forecast_metrics(rows)
     brier = metrics["brier"]
     loss = metrics["log_loss"]
     accuracy = metrics["accuracy"]
     delta = metrics["market_delta_brier"]
     items = (
+        ("◎", "Точность модели 1X2", f"{accuracy:.1%}" if accuracy is not None else "—", ""),
         ("▤", "Прогнозов в журнале", f"{len(rows):,}".replace(",", " "), ""),
         ("✓", "С результатом FT", f'{metrics["n"]:,}'.replace(",", " "), ""),
         ("▥", "Brier", f"{brier:.3f}" if brier is not None else "—", ""),
         ("◫", "Log Loss", f"{loss:.3f}" if loss is not None else "—", ""),
-        ("◎", "Точность модели 1X2", f"{accuracy:.1%}" if accuracy is not None else "—", ""),
         ("⇄", "Δ Brier к рынку", f"{delta:+.3f}" if delta is not None else "—",
          "mc-positive" if delta is not None and delta < 0 else ""),
     )
-    return "<div class='mc-metrics'>" + "".join(
+    cards = "<div class='mc-metrics'>" + "".join(
         f"<article><span aria-hidden='true'>{icon}</span><div><small>{label}</small>"
         f"<strong class='{tone}'>{value}</strong></div></article>"
         for icon, label, value, tone in items
     ) + "</div>"
+    daily = _daily_model_accuracy(rows, now)
+    trend = ""
+    if any(count for _, count in daily.values()):
+        bars = []
+        for day, (hits, count) in daily.items():
+            rate = hits / count if count else 0
+            bars.append(
+                f"<div class='mc-accuracy-day{' mc-accuracy-today' if day == now.date() else ''}'>"
+                f"<b>{f'{rate:.0%}' if count else '—'}</b>"
+                f"<span class='mc-accuracy-track' aria-hidden='true'><i style='--pct:{rate:.2%}'></i></span>"
+                f"<time datetime='{day.isoformat()}'>{day:%d.%m}</time>"
+                f"<small>{f'{hits}/{count}' if count else '—'}</small></div>"
+            )
+        trend = (
+            "<details class='mc-performance-trend'><summary>Точность по дням</summary>"
+            "<p class='mc-muted'>Последние 7 дней · попадания / подтверждённые результаты 1X2</p>"
+            f"<div class='mc-accuracy-chart'>{''.join(bars)}</div></details>"
+        )
+    return (
+        "<section class='mc-performance' aria-labelledby='mc-performance-title'>"
+        "<h2 id='mc-performance-title'>Статистика прогнозов <small>За всё время</small></h2>"
+        f"{cards}{trend}</section>"
+    )
 
 
 def _overview_panel(area, title, body):
@@ -2809,6 +2856,7 @@ def render(matrix_n=12):
     st.html(
         "<header class='mc-dashboard-title'><h1>Матчи и прогнозы</h1></header>"
     )
+    st.html(_overview_metrics(ledger_rows, now))
     scan_failure = data.get("scan_failure")
     if isinstance(scan_failure, dict):
         st.warning(str(scan_failure.get("message") or "Последний скан прерван."))
@@ -2816,8 +2864,6 @@ def render(matrix_n=12):
         _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires)
     else:
         st.info("Предстоящих матчей с прогнозом пока нет. Расписание обновляется в разделе «Сканер матчей».")
-    with st.expander("Статистика прогнозов за всё время"):
-        st.html(_overview_metrics(ledger_rows))
 
 
 def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires):
@@ -2859,7 +2905,7 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires):
     }
     with st.container(key="mc_workspace"):
         # Keep keyboard order on the schedule first. CSS places the card left on wide screens.
-        match_list, details = st.columns([1, 1.55], gap="small")
+        match_list, details = st.columns(2, gap="small")
         with match_list, st.container(key="mc_board_list", border=True):
             st.html("<h2 class='mc-board-title'>Расписание</h2>")
             category = st.segmented_control(
