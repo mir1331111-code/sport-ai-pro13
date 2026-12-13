@@ -25,7 +25,8 @@
   font-size: clamp(1.7rem, 3.2vw, 2.65rem) !important;
 }
 
-.mc-performance { display: grid; gap: .45rem; }
+.mc-performance-shell { container-type: inline-size; }
+.mc-performance { display: grid; gap: .55rem; }
 .mc-performance h2 {
   display: flex;
   justify-content: space-between;
@@ -36,7 +37,7 @@
   font-size: .86rem !important;
 }
 .mc-performance h2 small { color: var(--mc-muted); font-size: .73rem; font-weight: 500; }
-.mc-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .55rem; }
+.mc-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; }
 .mc-metrics article {
   display: flex;
   align-items: center;
@@ -69,6 +70,7 @@
   border-radius: .55rem;
   background: var(--mc-fill);
 }
+.mc-performance-trend:not([open]) { align-self: start; }
 .mc-performance-trend summary {
   cursor: pointer;
   padding: .36rem .7rem;
@@ -83,7 +85,7 @@
 .mc-accuracy-chart {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: clamp(.2rem, 1.8vw, 1.45rem);
+  gap: .45rem;
   margin: 0 .7rem .65rem;
 }
 .mc-accuracy-day {
@@ -122,11 +124,13 @@
 }
 .st-key-mc_workspace [data-testid="stColumn"] { min-width: 0; width: 100%; }
 @container (min-width: 890px) {
+  .mc-performance {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mc-performance h2 { grid-column: 1 / -1; }
   .st-key-mc_workspace [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .st-key-mc_workspace [data-testid="stColumn"]:first-child { grid-column: 2; grid-row: 1; }
-  .st-key-mc_workspace [data-testid="stColumn"]:last-child { grid-column: 1; grid-row: 1; }
 }
 .st-key-mc_board_list {
   background: var(--mc-fill);
@@ -288,9 +292,6 @@
 }
 .mc-bars div:nth-child(4) i, .mc-bars div:nth-child(5) i { background: var(--mint); }
 
-@media (max-width: 980px) {
-  .mc-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
 @media (max-width: 550px) {
   .mc-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -299,6 +300,7 @@
   .mc-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mc-metrics article { padding: .48rem .55rem; gap: .45rem; }
   .mc-performance h2 { font-size: .78rem !important; }
+  .mc-accuracy-chart { gap: .2rem; }
   .mc-match-head { flex-wrap: wrap; gap: .35rem; padding: .75rem; }
   .mc-match-updated { padding: 0; border: 0; }
   .mc-panel:not(.mc-hero), .mc-forecast { padding: .68rem; }
