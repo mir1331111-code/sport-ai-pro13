@@ -2076,7 +2076,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             "Исторический архив составов/судей (.csv)",
             type=["csv"],
             key="scanner_context_history_csv",
-            help="Нужны fixture_id, home_team, away_team, kickoff_at, observed_at. observed_at должен быть строго раньше kickoff_at.",
+            help="Нужны fixture_id, home_team, away_team, kickoff_at и observed_at до начала матча. Для проверки модели также нужен settled_at — момент подтверждения результата.",
         )
         st.download_button(
             "⬇️ Скачать шаблон контекстного CSV",
@@ -2089,7 +2089,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 "referee_yellow_mean,referee_yellow_variance,corners_home_trailing_mean,"
                 "corners_away_trailing_mean,corners_home_level_mean,corners_away_level_mean,"
                 "opponent_corner_style_home,opponent_corner_style_away,"
-                "base_p_home,base_p_draw,base_p_away,result\\n"
+                "base_p_home,base_p_draw,base_p_away,result,settled_at\n"
             ),
             file_name="neuro_bet_context_history_template.csv",
             mime="text/csv",
@@ -2250,13 +2250,19 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         if context_report:
             delta = context_report.get("delta_context_minus_base") or {}
             st.caption(
-                f"Ablation на одинаковых матчах: n={context_report.get('n', 0)} · "
-                f"Δ Brier={delta.get('brier')} · Δ Log Loss={delta.get('log_loss')}."
+                f"Доступно матчей с временем подтверждения FT · {context_report['training_rows']} · "
+                f"Проверено после обучения · {context_report['n']}."
             )
+            if context_report["n"]:
+                st.caption(
+                    f"Точность 1X2 {context_report['base']['accuracy']:.1%} → "
+                    f"{context_report['context']['accuracy']:.1%} · "
+                    f"Δ Brier {delta['brier']:+.4f} · Δ Log Loss {delta['log_loss']:+.4f}."
+                )
             if (context_report.get("promoted_model") or {}).get("walk_forward_validated"):
                 st.success("Контекстная модель прошла порог абляции и может использоваться при наличии всех live-признаков.")
             else:
-                st.warning("Context не активирован: не хватает 500 парных матчей или нет улучшения одновременно по Brier и Log Loss.")
+                st.warning("Для допуска нужны 500 проверочных матчей, улучшение Brier и Log Loss и сохранение точности 1X2.")
     with st.expander("⚙️ Настройки сканера", expanded=False):
         st.caption("Дополнительные параметры скрыты, чтобы не перегружать основной экран.")
         source_col, portfolio_col = st.columns(2)

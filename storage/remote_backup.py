@@ -29,6 +29,7 @@ from model.scan_ledger import (
     COMPLETED_SCAN_DETAILS_LIMIT, EXPIRED_SCAN_RUN_IDS, SCAN_DETAIL_KEYS,
     pack_backup_scan_cards, prune_completed_scan_details,
 )
+from storage.app_state_payload import decode_app_state_payload, pack_app_state_payload
 
 log = logging.getLogger("remote_backup")
 
@@ -233,6 +234,20 @@ def _assert_retained_scan_details(previous_raw, raw, previous_counts, counts):
                     raise ValueError(f"Local SQLite is missing retained {table} rows; remote data was preserved")
 
 
+def _pack_dashboard_state(conn: sqlite3.Connection) -> bool:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone() is None:
+        return False
+    row = conn.execute("SELECT value FROM meta WHERE key='app_state_json'").fetchone()
+    if not row or not isinstance(row[0], str):
+        return False
+    packed = pack_app_state_payload(row[0])
+    if isinstance(packed, str):
+        return False
+    with conn:
+        conn.execute("UPDATE meta SET value=? WHERE key='app_state_json'", (packed,))
+    return True
+
+
 def _snapshot_sqlite(db_path: str | os.PathLike) -> bytes:
     source = Path(db_path)
     if not source.is_file():
@@ -248,10 +263,25 @@ def _snapshot_sqlite(db_path: str | os.PathLike) -> bytes:
                 prune_completed_scan_details(dst)
             if dst.execute("PRAGMA freelist_count").fetchone()[0]:
                 dst.execute("VACUUM")
-            if snapshot_path.stat().st_size > MAX_SQLITE_BYTES and pack_backup_scan_cards(dst):
-                dst.execute("VACUUM")
-        if snapshot_path.stat().st_size > MAX_SQLITE_BYTES:
-            raise ValueError("Compacted SQLite snapshot exceeds the configured backup safety limit")
+            for pack in (_pack_dashboard_state, pack_backup_scan_cards):
+                if snapshot_path.stat().st_size <= MAX_SQLITE_BYTES:
+                    break
+                if pack(dst):
+                    dst.execute("VACUUM")
+            size = snapshot_path.stat().st_size
+            if size > MAX_SQLITE_BYTES:
+                details = ""
+                try:
+                    tables = dst.execute(
+                        "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name ORDER BY 2 DESC LIMIT 3"
+                    ).fetchall()
+                    details = "; largest: " + ", ".join(f"{name} {n / 1048576:.1f} MiB" for name, n in tables)
+                except sqlite3.DatabaseError:
+                    pass
+                raise ValueError(
+                    f"Compacted SQLite snapshot is {size / 1048576:.1f} MiB; "
+                    f"limit {MAX_SQLITE_BYTES / 1048576:.1f} MiB{details}"
+                )
         raw = snapshot_path.read_bytes()
         _validate_sqlite_bytes(raw)
         return raw
@@ -545,9 +575,9 @@ def _sqlite_app_state_snapshot(raw: bytes) -> tuple[int, str | None]:
         except (TypeError, ValueError):
             raise ValueError("SQLite app-state timestamp is invalid")
         payload = rows.get("app_state_json")
-        if stamp < 0 or (payload is not None and not isinstance(payload, str)):
+        if stamp < 0:
             raise ValueError("SQLite app-state metadata is invalid")
-        return stamp, payload
+        return stamp, None if payload is None else decode_app_state_payload(payload)
     finally:
         try:
             path.unlink(missing_ok=True)

@@ -1,4 +1,5 @@
 import gzip
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -7,6 +8,7 @@ from unittest.mock import patch
 
 from model.scan_ledger import ScanLedger
 from storage import remote_backup
+from storage import sqlite_store
 
 
 class RemoteSqliteBackupTests(unittest.TestCase):
@@ -89,6 +91,26 @@ class RemoteSqliteBackupTests(unittest.TestCase):
                 restored = remote_backup.restore_sqlite_backup_bytes(payload, target)
             self.assertEqual(restored["tables"]["scan_run_cards"], 1)
             self.assertEqual(ScanLedger(target).cards_for_run("scan-1"), ledger.cards_for_run("scan-1"))
+            self.assertGreater(source.stat().st_size, 256 * 1024)
+
+    def test_backup_packs_dashboard_state_and_preserves_its_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "live.sqlite"
+            target = Path(tmp) / "restored.sqlite"
+            data = {"cards": ["Состав " * 70_000], "bank": 10000, "bets": []}
+            with sqlite3.connect(source) as conn:
+                conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+                conn.executemany("INSERT INTO meta VALUES (?, ?)", [
+                    ("app_state_json", json.dumps(data, ensure_ascii=False)),
+                    ("app_state_updated_at_ns", "100"),
+                ])
+            with patch.object(remote_backup, "MAX_SQLITE_BYTES", 256 * 1024):
+                payload = remote_backup.create_sqlite_backup_bytes(source)
+                remote_backup.restore_sqlite_backup_bytes(payload, target)
+            remote_backup._assert_app_state_does_not_regress(source.read_bytes(), target.read_bytes())
+            remote_backup._assert_app_state_present(target.read_bytes())
+            with sqlite3.connect(target) as conn:
+                self.assertEqual(sqlite_store._load_app_state(conn), {"updated_at_ns": 100, "data": data})
             self.assertGreater(source.stat().st_size, 256 * 1024)
 
     def test_manual_restore_rejects_truncated_or_trailing_gzip_members(self):

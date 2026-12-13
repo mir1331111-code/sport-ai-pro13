@@ -85,6 +85,10 @@ def parse_context_csv(source: str | bytes) -> dict:
             parsed = dict(row)
             parsed["kickoff_at"] = kickoff.isoformat()
             parsed["observed_at"] = observed.isoformat()
+            settled = _timestamp(row["settled_at"]) if row.get("settled_at") else None
+            if settled is not None and settled <= kickoff:
+                raise ValueError("settled_at must be after kickoff_at")
+            parsed["settled_at"] = settled.isoformat() if settled else None
             parsed["source_reliability"] = reliability
             for column in NUMERIC_COLUMNS:
                 parsed[column] = _optional_number(row.get(column), column)

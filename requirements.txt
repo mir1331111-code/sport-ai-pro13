@@ -1,5 +1,5 @@
 # Runtime dependencies for App.py and the Streamlit scanner
-# Community Cloud restart for verified online calibration.
+# Community Cloud restart for the squad value and context audit.
 streamlit==1.68.0
 requests>=2.31,<3
 numpy>=1.24,<3

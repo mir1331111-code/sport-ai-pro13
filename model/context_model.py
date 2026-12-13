@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timezone
+from itertools import groupby
 from typing import Any
+
+import numpy as np
+
+from data.context_history import _timestamp
 
 
 OUTCOMES = ("H", "D", "A")
@@ -23,7 +28,7 @@ def _valid_probability_map(values: dict) -> dict[str, float]:
     if any(not math.isfinite(value) or value < 0 for value in probabilities.values()):
         raise ValueError("probabilities must be finite and non-negative")
     total = sum(probabilities.values())
-    if total <= 0:
+    if not math.isfinite(total) or total <= 0:
         raise ValueError("probabilities must sum to a positive value")
     return {key: value / total for key, value in probabilities.items()}
 
@@ -133,6 +138,28 @@ def _feature_vector(context: dict) -> list[float]:
     return values
 
 
+def _adjusted_probabilities(base, context, model):
+    vector = _feature_vector(context)
+    means = list(model["feature_means"])
+    scales = list(model["feature_scales"])
+    weights = model["weights"]
+    if not (len(vector) == len(means) == len(scales)
+            and all(len(weights[outcome]) == len(vector) for outcome in OUTCOMES)):
+        raise ValueError("context model feature shape mismatch")
+    standardized = [(value - mean) / scale for value, mean, scale in zip(vector, means, scales)]
+    logits = [
+        math.log(max(base[outcome], 1e-12)) + model["bias"][outcome]
+        + sum(weight * value for weight, value in zip(weights[outcome], standardized))
+        for outcome in OUTCOMES
+    ]
+    if any(not math.isfinite(value) for value in logits):
+        raise ValueError("context model has non-finite logits")
+    maximum = max(logits)
+    exp_values = [math.exp(value - maximum) for value in logits]
+    total = sum(exp_values)
+    return {outcome: value / total for outcome, value in zip(OUTCOMES, exp_values)}
+
+
 def context_probabilities(
     base_probabilities: dict,
     context: dict | None,
@@ -147,35 +174,12 @@ def context_probabilities(
     quality = assess_context_quality(context)
     adjusted = dict(base)
     applied = False
-    if (isinstance(model, dict) and model.get("trained") is True
+    if (quality["strong_value_eligible"] and isinstance(model, dict) and model.get("trained") is True
             and model.get("walk_forward_validated") is True):
         try:
-            vector = _feature_vector(context or {})
-            means = list(model["feature_means"])
-            scales = list(model["feature_scales"])
-            weights = model["weights"]
-            bias = model["bias"]
-            if not (len(vector) == len(means) == len(scales)
-                    and all(len(weights[outcome]) == len(vector) for outcome in OUTCOMES)):
-                raise ValueError("context model feature shape mismatch")
-            logits = []
-            for outcome in OUTCOMES:
-                value = math.log(max(base[outcome], 1e-12)) + float(bias[outcome])
-                for index, feature in enumerate(vector):
-                    scale = float(scales[index]) or 1.0
-                    value += float(weights[outcome][index]) * (
-                        (feature - float(means[index])) / scale
-                    )
-                logits.append(value)
-            maximum = max(logits)
-            exp_values = [math.exp(value - maximum) for value in logits]
-            total = sum(exp_values)
-            adjusted = {
-                outcome: exp_values[index] / total
-                for index, outcome in enumerate(OUTCOMES)
-            }
+            adjusted = _adjusted_probabilities(base, context, model)
             applied = True
-        except (KeyError, TypeError, ValueError, OverflowError):
+        except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
             adjusted = dict(base)
             applied = False
     return {
@@ -235,57 +239,31 @@ def fit_context_blender(
             "reason": f"need at least {int(min_samples)} unique confirmed pre-kickoff fixtures",
         }
 
-    n_features = len(CONTEXT_FEATURES)
-    means = [
-        sum(item[1][j] for item in prepared) / len(prepared)
-        for j in range(n_features)
-    ]
-    scales = []
-    for j in range(n_features):
-        variance = sum((item[1][j] - means[j]) ** 2 for item in prepared) / len(prepared)
-        scales.append(math.sqrt(variance) or 1.0)
-    x_values = [
-        [(item[1][j] - means[j]) / scales[j] for j in range(n_features)]
-        for item in prepared
-    ]
-    weights = {outcome: [0.0] * n_features for outcome in OUTCOMES}
-    bias = {outcome: 0.0 for outcome in OUTCOMES}
+    values = np.asarray([item[1] for item in prepared])
+    means = values.mean(axis=0)
+    scales = values.std(axis=0)
+    scales[scales == 0] = 1.0
+    x_values = (values - means) / scales
+    offsets = np.log(np.clip([[item[2][k] for k in OUTCOMES] for item in prepared], 1e-12, 1))
+    actual = np.eye(len(OUTCOMES))[[OUTCOMES.index(item[3]) for item in prepared]]
+    weights = np.zeros((len(CONTEXT_FEATURES), len(OUTCOMES)))
+    bias = np.zeros(len(OUTCOMES))
     rate = float(learning_rate)
     for _ in range(max(1, int(epochs))):
-        grad_w = {outcome: [0.0] * n_features for outcome in OUTCOMES}
-        grad_b = {outcome: 0.0 for outcome in OUTCOMES}
-        for index, (fixture_id, _, base, actual) in enumerate(prepared):
-            logits = [
-                math.log(max(base[outcome], 1e-12)) + bias[outcome]
-                + sum(weights[outcome][j] * x_values[index][j] for j in range(n_features))
-                for outcome in OUTCOMES
-            ]
-            maximum = max(logits)
-            exp_values = [math.exp(value - maximum) for value in logits]
-            total = sum(exp_values)
-            probs = [value / total for value in exp_values]
-            for class_index, outcome in enumerate(OUTCOMES):
-                error = probs[class_index] - float(actual == outcome)
-                grad_b[outcome] += error / len(prepared)
-                for j in range(n_features):
-                    grad_w[outcome][j] += (
-                        error * x_values[index][j] / len(prepared)
-                    )
-        for outcome in OUTCOMES:
-            bias[outcome] -= rate * grad_b[outcome]
-            for j in range(n_features):
-                weights[outcome][j] -= rate * (
-                    grad_w[outcome][j] + float(l2) * weights[outcome][j]
-                )
+        logits = offsets + x_values @ weights + bias
+        distribution = np.exp(logits - logits.max(axis=1, keepdims=True))
+        errors = distribution / distribution.sum(axis=1, keepdims=True) - actual
+        bias -= rate * errors.mean(axis=0)
+        weights -= rate * (x_values.T @ errors / len(prepared) + float(l2) * weights)
 
     return {
         "trained": True,
         "n": len(prepared),
         "feature_names": list(CONTEXT_FEATURES),
-        "feature_means": means,
-        "feature_scales": scales,
-        "weights": weights,
-        "bias": bias,
+        "feature_means": means.tolist(),
+        "feature_scales": scales.tolist(),
+        "weights": dict(zip(OUTCOMES, weights.T.tolist())),
+        "bias": dict(zip(OUTCOMES, bias.tolist())),
         "training_method": "multinomial_logit_residual_blender",
         "validation_required": True,
     }
@@ -298,14 +276,17 @@ def walk_forward_context_ablation(
     min_train: int = 200,
     min_validation: int = 500,
     epochs: int = 600,
+    as_of: datetime | None = None,
 ) -> dict:
     """Run chronological, same-day-batched Base vs Context ablation.
 
-    A day's results are never used to predict other fixtures on that same day.
+    A batch uses only results published before its UTC forecast day.
     Production model is promoted only when the out-of-time paired sample reaches
     min_validation and Context improves both Brier and Log Loss.
     """
     latest_snapshots = {}
+    conflicting = set()
+    cutoff = _timestamp(as_of) if as_of is not None else datetime.now(timezone.utc)
     for row in rows or []:
         if not isinstance(row, dict):
             continue
@@ -313,29 +294,9 @@ def walk_forward_context_ablation(
         if not fixture_id:
             continue
         try:
-            kickoff = datetime.fromisoformat(str(row["kickoff_at"]).replace("Z", "+00:00"))
-            observed = datetime.fromisoformat(str(row["observed_at"]).replace("Z", "+00:00"))
-            if (
-                kickoff.tzinfo is None or observed.tzinfo is None
-                or observed >= kickoff
-            ):
+            kickoff, observed, settled = (_timestamp(row[key]) for key in ("kickoff_at", "observed_at", "settled_at"))
+            if not observed < kickoff < settled < cutoff:
                 continue
-            previous = latest_snapshots.get(fixture_id)
-            if previous is None:
-                latest_snapshots[fixture_id] = row
-            else:
-                previous_observed = datetime.fromisoformat(
-                    str(previous["observed_at"]).replace("Z", "+00:00")
-                )
-                if observed > previous_observed:
-                    latest_snapshots[fixture_id] = row
-        except (KeyError, TypeError, ValueError):
-            continue
-
-    prepared = []
-    for row in latest_snapshots.values():
-        try:
-            kickoff = datetime.fromisoformat(str(row["kickoff_at"]).replace("Z", "+00:00"))
             _feature_vector(row)
             base = _valid_probability_map({
                 "H": row.get("base_p_home"),
@@ -347,28 +308,30 @@ def walk_forward_context_ablation(
                 continue
         except (KeyError, TypeError, ValueError):
             continue
-        prepared.append((kickoff, row, base, outcome))
-    prepared.sort(key=lambda item: (item[0], str(item[1].get("fixture_id") or "")))
-
+        previous = latest_snapshots.get(fixture_id)
+        if previous and (previous[1] != kickoff or previous[5] != outcome):
+            conflicting.add(fixture_id)
+        if previous is None or observed > previous[0]:
+            latest_snapshots[fixture_id] = (observed, kickoff, settled, row, base, outcome)
+    prepared = sorted((row for key, row in latest_snapshots.items() if key not in conflicting), key=lambda row: row[0])
+    by_settlement = iter(sorted(prepared, key=lambda row: row[2]))
+    pending = next(by_settlement, None)
     train_rows = []
     base_rows, context_rows = [], []
-    cursor = 0
-    while cursor < len(prepared):
-        day = prepared[cursor][0].date()
-        group = []
-        while cursor < len(prepared) and prepared[cursor][0].date() == day:
-            group.append(prepared[cursor])
-            cursor += 1
-
-        model = fit_context_blender(
-            train_rows, min_samples=min_train, epochs=epochs
-        )
-        # In-sample promotion is not allowed. This temporary flag is used only
-        # to score the next unseen date block during the walk-forward run.
-        if model.get("trained"):
-            model = dict(model, walk_forward_validated=True)
-        for _, row, base, outcome in group:
-            predicted = context_probabilities(base, row, model)
+    model = {}
+    for day, group in groupby(prepared, key=lambda row: row[0].date()):
+        train_count = len(train_rows)
+        while pending is not None and pending[2].date() < day:
+            train_rows.append(pending[3])
+            pending = next(by_settlement, None)
+        if len(train_rows) < min_train:
+            continue
+        if len(train_rows) != train_count:
+            model = fit_context_blender(train_rows, min_samples=min_train, epochs=epochs)
+        if not model.get("trained"):
+            continue
+        for _, _, _, row, base, outcome in group:
+            predicted = _adjusted_probabilities(base, row, model)
             fixture_id = str(row["fixture_id"])
             base_rows.append({
                 "fixture_id": fixture_id,
@@ -378,17 +341,15 @@ def walk_forward_context_ablation(
             context_rows.append({
                 "fixture_id": fixture_id,
                 "result": outcome,
-                "probabilities": dict(predicted["Context"]),
+                "probabilities": predicted,
             })
-        # Append labels only after every fixture in the date block is forecast.
-        train_rows.extend(row for _, row, _, _ in group)
 
     report = evaluate_ablation(base_rows, context_rows)
     report.update({
         "walk_forward": True,
         "training_floor": int(min_train),
         "validation_floor": int(min_validation),
-        "training_rows": len(train_rows),
+        "training_rows": len(prepared),
     })
     deltas = report.get("delta_context_minus_base") or {}
     improved = (
@@ -397,11 +358,10 @@ def walk_forward_context_ablation(
         and deltas.get("log_loss") is not None
         and deltas["brier"] < 0
         and deltas["log_loss"] < 0
+        and deltas["accuracy"] >= 0
     )
-    final_model = fit_context_blender(
-        train_rows, min_samples=min_train, epochs=epochs
-    )
-    if improved and final_model.get("trained"):
+    if improved:
+        final_model = fit_context_blender([row[3] for row in prepared], min_samples=min_train, epochs=epochs)
         final_model["walk_forward_validated"] = True
         final_model["validation"] = {
             "n": report["n"],
@@ -415,7 +375,7 @@ def walk_forward_context_ablation(
             "reason": (
                 "context not promoted: require at least "
                 f"{int(min_validation)} paired fixtures and improvement in both "
-                "Brier and Log Loss"
+                "Brier and Log Loss without a loss of 1X2 accuracy"
             ),
         }
     report["promoted_model"] = final_model
@@ -423,16 +383,18 @@ def walk_forward_context_ablation(
 
 def _metrics(rows: list[tuple[dict, str]]) -> dict:
     if not rows:
-        return {"n": 0, "brier": None, "log_loss": None}
+        return {"n": 0, "brier": None, "log_loss": None, "accuracy": None}
     brier, log_loss = 0.0, 0.0
+    hits = 0
     for probabilities, actual in rows:
         normalized = _valid_probability_map(probabilities)
         brier += sum(
             (normalized[key] - float(actual == key)) ** 2 for key in OUTCOMES
         )
         log_loss -= math.log(max(normalized[actual], 1e-15))
+        hits += max(OUTCOMES, key=normalized.__getitem__) == actual
     n = len(rows)
-    return {"n": n, "brier": brier / n, "log_loss": log_loss / n}
+    return {"n": n, "brier": brier / n, "log_loss": log_loss / n, "accuracy": hits / n}
 
 
 def evaluate_ablation(base_rows: list[dict], context_rows: list[dict]) -> dict:
@@ -449,7 +411,7 @@ def evaluate_ablation(base_rows: list[dict], context_rows: list[dict]) -> dict:
                     target[fixture_id] = (_valid_probability_map(row.get("probabilities") or {}), outcome)
                 except (TypeError, ValueError, KeyError):
                     continue
-    shared = sorted(set(base_map) & set(context_map))
+    shared = sorted(key for key in base_map.keys() & context_map.keys() if base_map[key][1] == context_map[key][1])
     base = [(base_map[key][0], base_map[key][1]) for key in shared]
     context = [(context_map[key][0], context_map[key][1]) for key in shared]
     base_metrics, context_metrics = _metrics(base), _metrics(context)
@@ -464,8 +426,8 @@ def evaluate_ablation(base_rows: list[dict], context_rows: list[dict]) -> dict:
                 if base_metrics[name] is not None and context_metrics[name] is not None
                 else None
             )
-            for name in ("brier", "log_loss")
+            for name in ("brier", "log_loss", "accuracy")
         },
         "same_sample": True,
-        "interpretation": "negative delta favours Context; positive delta favours Base",
+        "interpretation": "lower Brier and Log Loss, higher accuracy are better",
     }

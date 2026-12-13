@@ -43,3 +43,11 @@ This review compares public repositories for methodology and reproducible evalua
 - Match_Prediction: https://github.com/Luis-ntonio/Match_Prediction
 - kenRedco/football-predictor: https://github.com/kenRedco/football-predictor
 - callumfm/dixon-coles: https://github.com/callumfm/dixon-coles
+
+## Squad valuations and 1X2 · December 2026
+
+The test joined 8,906 fixtures in the five leading leagues by competition, date, both team names and the full-time score. Value was the sum of all 11 players in the previous league match within 35 days. Each estimate had to predate the predicted match date and be at most a year old. Fixtures missing either complete XI or the Bet365 line were excluded from paired comparisons. The recorded starters for the predicted match were evaluated separately because this archive gives no team-sheet publication time.
+
+A multinomial residual model used the log home/away value ratio, clipped to ±3, its absolute value and an intercept. The calibration-only control used the same fit with an intercept alone. Training used 5,123 matches before July 2024. The 2024/25 development period had 1,325 matches. The 2025/26 holdout had 1,605. The 95% interval for the added value feature was estimated with 10,000 resampled matchdays. Accuracy gained 0.75 pp over the calibration-only control, with an interval of −0.33 to +1.85 pp. At the same budget of 71 selections per model, both versions hit 56.
+
+The comparison also covered the bookmaker line, CatBoost, simple Elo and retraining CatBoost on more recent seasons. The candidate with squad values lowered 1X2 hit rate when added to CatBoost or the bookmaker line on the full matched holdout. The public dataset has player valuations through 12 June 2026. A live valuation feature requires a maintained source and another pre-match comparison. [Transfermarkt dataset](https://github.com/dcaribou/transfermarkt-datasets) · [Football-Data archive](https://www.football-data.co.uk/data.php)
