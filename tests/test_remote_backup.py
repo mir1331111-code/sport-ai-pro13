@@ -1,5 +1,6 @@
 import gzip
 import json
+import random
 import sqlite3
 import tempfile
 import unittest
@@ -392,6 +393,34 @@ class RemoteSqliteBackupTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "part exceeds"):
             remote_backup._decode_remote_snapshot(gist, "test-token", key)
+
+    def test_remote_backup_round_trip_accepts_parts_over_legacy_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "database.sqlite"
+            with sqlite3.connect(path) as conn:
+                conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+                conn.executemany("INSERT INTO meta VALUES (?, ?)", [
+                    ("app_state_updated_at_ns", "100"), ("app_state_json", '{"bank":10000}'),
+                ])
+                conn.execute("CREATE TABLE snapshots (payload BLOB)")
+                conn.execute("INSERT INTO snapshots VALUES (?)", (random.Random(42).randbytes(500_000),))
+            key = remote_backup.generate_backup_key()
+            with patch.object(remote_backup, "_credentials", return_value=("private-id", "token", key)), \
+                    patch.object(remote_backup, "_get_gist", return_value={"files": {}, "public": False}), \
+                    patch("storage.remote_backup.requests.patch") as upload:
+                def verify_upload(_url, **kwargs):
+                    response = upload.return_value
+                    response.status_code = 200
+                    response.json.return_value = {"public": False, "files": kwargs["json"]["files"]}
+                    return response
+
+                upload.side_effect = verify_upload
+                result = remote_backup.backup_database_to_gist(path)
+            self.assertTrue(result["ok"], result["message"])
+            self.assertEqual(result["parts"], 1)
+            part = upload.call_args.kwargs["json"]["files"][f"{remote_backup.PART_PREFIX}000.txt"]["content"]
+            self.assertGreater(len(part), 400_000)
+            self.assertLessEqual(len(part), remote_backup.PART_BYTES)
 
     def test_secret_gist_visibility_is_required(self):
         with patch("storage.remote_backup.requests.get") as get:
