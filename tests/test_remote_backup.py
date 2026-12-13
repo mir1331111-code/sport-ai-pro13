@@ -405,20 +405,23 @@ class RemoteSqliteBackupTests(unittest.TestCase):
                 conn.execute("CREATE TABLE snapshots (payload BLOB)")
                 conn.execute("INSERT INTO snapshots VALUES (?)", (random.Random(42).randbytes(500_000),))
             key = remote_backup.generate_backup_key()
+            sent_files = {}
             with patch.object(remote_backup, "_credentials", return_value=("private-id", "token", key)), \
                     patch.object(remote_backup, "_get_gist", return_value={"files": {}, "public": False}), \
                     patch("storage.remote_backup.requests.patch") as upload:
                 def verify_upload(_url, **kwargs):
                     response = upload.return_value
+                    sent_files.update(json.load(kwargs["data"])["files"])
+                    response.__enter__.return_value = response
                     response.status_code = 200
-                    response.json.return_value = {"public": False, "files": kwargs["json"]["files"]}
+                    response.json.return_value = {"public": False, "files": sent_files}
                     return response
 
                 upload.side_effect = verify_upload
                 result = remote_backup.backup_database_to_gist(path)
             self.assertTrue(result["ok"], result["message"])
             self.assertEqual(result["parts"], 1)
-            part = upload.call_args.kwargs["json"]["files"][f"{remote_backup.PART_PREFIX}000.txt"]["content"]
+            part = sent_files[f"{remote_backup.PART_PREFIX}000.txt"]["content"]
             self.assertGreater(len(part), 400_000)
             self.assertLessEqual(len(part), remote_backup.PART_BYTES)
 
