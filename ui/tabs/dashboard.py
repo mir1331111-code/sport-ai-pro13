@@ -47,7 +47,8 @@ from model.independent_forecasts import (
     compare_forecast_rows, structured_ai_probabilities,
 )
 from model.opponent_form import live_opponent_form
-from model.prematch_challenger import archived_challenger_probabilities, display_model_weight
+from model.prematch_calibration import MIN_EVALUATION_MATCHES
+from model.prematch_challenger import archived_challenger_probabilities, display_model_weight, evaluate_live_challenger
 from model.prematch_refresh import PICKS as MARKET_PICKS, PROVIDER_BLOCKS, recent_refreshes, refresh_market_lines
 from model.prematch_selection import (
     SELECTION_LABEL, TOP_MARKET_LABEL, TOP_MARKET_PROBABILITY, qualifying_favorite, verified_selection_line,
@@ -1954,7 +1955,13 @@ def _focus_fixtures(cards, now, refreshes=None):
         quote_age = now - age_stamp if age_stamp and age_stamp <= now else None
         model_at = update["model_at"] if use_refresh else _observed_time(card.get("model_forecast_at"))
         raw_model = _main_probabilities(card)
-        current_calculated = quote_at if use_market else _observed_time(card.get("model_forecast_at"))
+        card_forecast_at = _observed_time(original_card.get("model_forecast_at"))
+        current_calculated = quote_at if use_market else card_forecast_at
+        challenger = (
+            archived_challenger_probabilities(original_card.get("challenger_forecast"))
+            if card_forecast_at and card_forecast_at <= now and original_card.get("div") in TOP_FIVE_LEAGUES
+            and original_card.get("model_support_status") == "team_supported" else None
+        )
         context_pair = card.get("context_forecasts") or {}
         context_stamp = _observed_time((card.get("api_context") or {}).get("timestamp"))
         adjusted = (
@@ -2000,6 +2007,7 @@ def _focus_fixtures(cards, now, refreshes=None):
             "forecast": forecast, "market_only": use_market, "forecast_model_weight": weight,
             "quote_age": quote_age, "consensus": consensus, "provider_time_verified": valid_provider_time,
             "model_for_audit": raw_model, "calculated_at": current_calculated, "quote_at": quote_at,
+            "challenger": challenger,
             "context_adjusted": bool(adjusted), "context_model_used": adjusted,
             "verified_forecast": verified_forecast, "selection_summary": selection_summary,
             "verified_until": verified_until, "verified_quotes": verified_quotes,
@@ -2050,7 +2058,7 @@ def _as_market_forecast(fixture):
     }
 
 
-def _preferred_board_forecast(fixture, now):
+def _preferred_board_forecast(fixture, now, *, challenger_promoted=False):
     """Choose the audited display forecast without changing the model ledger."""
     if fixture["verified_forecast"]:
         return {**_as_market_forecast(fixture), "display_source": "market"}
@@ -2071,10 +2079,8 @@ def _preferred_board_forecast(fixture, now):
                 **fixture, "forecast": {OUTCOME_LABELS[key]: calibrated[key] for key in OUTCOMES},
                 "forecast_model_weight": None, "display_source": "calibrated", "calculated_at": model_at,
             }
-    if card.get("div") not in TOP_FIVE_LEAGUES:
-        return fixture
-    candidate = archived_challenger_probabilities(card.get("challenger_forecast"))
-    if not candidate:
+    candidate = fixture.get("challenger")
+    if not challenger_promoted or not candidate:
         return fixture
     return {
         **fixture,
@@ -2585,6 +2591,10 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
             f"{OUTCOME_LABELS[outcome]} {fixture['model_for_audit'][outcome]:.1%}" for outcome in OUTCOMES
         )
         additional += f"<div class='mc-verdict'><span>Базовая модель 1X2</span><b>{base}</b></div>"
+    challenger = fixture.get("challenger")
+    if challenger and fixture.get("display_source") != "catboost":
+        probabilities = " · ".join(f"{OUTCOME_LABELS[key]} {challenger[key]:.1%}" for key in OUTCOMES)
+        additional += f"<div class='mc-verdict'><span>CatBoost · для сравнения</span><b>{probabilities}</b></div>"
     ai_pick = _board_ai_pick(card)
     if ai_pick:
         label, probability = ai_pick
@@ -2869,7 +2879,18 @@ def render(matrix_n=12):
 
 def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires):
     value_signals = _board_value_signals(fixtures, now)
-    preferred = {key: _preferred_board_forecast(fixture, now) for key, fixture in fixtures.items()}
+    challenger_promoted = False
+    if any(not fixture["verified_forecast"] and fixture["challenger"]
+           for fixture in fixtures.values()):
+        settled_candidates = [row for row in ledger_rows if row.get("challenger") and row.get("result") in OUTCOMES]
+        if len(settled_candidates) >= MIN_EVALUATION_MATCHES:
+            challenger_promoted = evaluate_live_challenger(
+                settled_candidates, model_version=f"main-model-v{APP_VERSION}", as_of=now,
+            )["promoted"]
+    preferred = {
+        key: _preferred_board_forecast(fixture, now, challenger_promoted=challenger_promoted)
+        for key, fixture in fixtures.items()
+    }
     today, tomorrow = {}, {}
     next_day = now.date() + timedelta(days=1)
     for key, fixture in preferred.items():

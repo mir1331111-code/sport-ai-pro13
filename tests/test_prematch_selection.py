@@ -10,7 +10,7 @@ from model.prematch_selection import (
     HIGH_FAVORITE_PROBABILITY, SELECTION_LABEL, TOP_MARKET_PROBABILITY, evaluate_live_selection, qualifying_favorite,
     verified_market_probabilities,
 )
-from ui.tabs.dashboard import _focus_fixtures, _preferred_board_forecast
+from ui.tabs.dashboard import _focus_fixtures, _overview_match, _preferred_board_forecast
 
 
 NOW = datetime(2026, 12, 12, 14, tzinfo=timezone.utc)
@@ -19,7 +19,7 @@ ODDS = {"H": 1.15, "D": 7.5, "A": 14.0}
 
 
 class PrematchSelectionTests(unittest.TestCase):
-    def test_dashboard_uses_saved_catboost_when_a_current_market_is_unavailable(self):
+    def test_dashboard_uses_saved_catboost_only_after_live_validation(self):
         card = {
             "fixture_id": "test", "kickoff_utc": KICKOFF.isoformat(),
             "home_team": "Arsenal", "away_team": "Liverpool", "div": "E0",
@@ -28,13 +28,17 @@ class PrematchSelectionTests(unittest.TestCase):
             "challenger_forecast": {"version": VERSION, "probabilities": {"H": .56, "D": .27, "A": .17}},
         }
         fixture, = _focus_fixtures([card], NOW).values()
-        shown = _preferred_board_forecast(fixture, NOW)
+        self.assertIs(_preferred_board_forecast(fixture, NOW), fixture)
+        self.assertIn("CatBoost · для сравнения", _overview_match(fixture, []))
+        shown = _preferred_board_forecast(fixture, NOW, challenger_promoted=True)
         self.assertEqual(shown["display_source"], "catboost")
         self.assertAlmostEqual(shown["forecast"]["П1"], .56)
         self.assertAlmostEqual(fixture["forecast"]["П1"], .62)
         self.assertEqual(shown["model_for_audit"], {"H": .62, "D": .20, "A": .18})
         card["model_forecast_at"] = (NOW + timedelta(minutes=5)).isoformat()
-        self.assertIs(_preferred_board_forecast(fixture, NOW), fixture)
+        future, = _focus_fixtures([card], NOW).values()
+        self.assertIs(_preferred_board_forecast(future, NOW, challenger_promoted=True), future)
+        self.assertNotIn("CatBoost · для сравнения", _overview_match(future, []))
 
     def test_selects_verified_favorite_only_on_supported_recent_lines(self):
         source = {
