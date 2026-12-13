@@ -113,8 +113,9 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             with patch.object(remote_backup, "MAX_SQLITE_BYTES", 256 * 1024):
                 payload = remote_backup.create_sqlite_backup_bytes(source)
                 remote_backup.restore_sqlite_backup_bytes(payload, target)
-            self.assertEqual(ScanLedger(target).decisions("scan-1"), ledger.decisions("scan-1"))
-            self.assertEqual(ScanLedger(target).decisions("scan-1")[0]["gates"], gates)
+            restored_decisions = ScanLedger(target).decisions("scan-1")
+            self.assertEqual(restored_decisions, ledger.decisions("scan-1"))
+            self.assertEqual(next(row["gates"] for row in restored_decisions if row["market_family"] == "winner"), gates)
             self.assertGreater(source.stat().st_size, 256 * 1024)
 
     def test_backup_packs_dashboard_state_and_preserves_its_version(self):
