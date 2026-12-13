@@ -29,7 +29,8 @@ from model.scan_ledger import (
     COMPLETED_SCAN_DETAILS_LIMIT, EXPIRED_SCAN_RUN_IDS, SCAN_DETAIL_KEYS,
     pack_backup_scan_details, prune_completed_scan_details,
 )
-from storage.app_state_payload import decode_app_state_payload, pack_app_state_payload
+from storage.sqlite_json import MAX_APP_STATE_BYTES, decode_sqlite_json, pack_sqlite_json
+from storage.user_datasets import pack_backup_user_datasets
 
 log = logging.getLogger("remote_backup")
 
@@ -240,7 +241,7 @@ def _pack_dashboard_state(conn: sqlite3.Connection) -> bool:
     row = conn.execute("SELECT value FROM meta WHERE key='app_state_json'").fetchone()
     if not row or not isinstance(row[0], str):
         return False
-    packed = pack_app_state_payload(row[0])
+    packed = pack_sqlite_json(row[0], max_bytes=MAX_APP_STATE_BYTES)
     if isinstance(packed, str):
         return False
     with conn:
@@ -263,7 +264,7 @@ def _snapshot_sqlite(db_path: str | os.PathLike) -> bytes:
                 prune_completed_scan_details(dst)
             if dst.execute("PRAGMA freelist_count").fetchone()[0]:
                 dst.execute("VACUUM")
-            for pack in (_pack_dashboard_state, pack_backup_scan_details):
+            for pack in (_pack_dashboard_state, pack_backup_user_datasets, pack_backup_scan_details):
                 if snapshot_path.stat().st_size <= MAX_SQLITE_BYTES:
                     break
                 if pack(dst):
@@ -577,7 +578,7 @@ def _sqlite_app_state_snapshot(raw: bytes) -> tuple[int, str | None]:
         payload = rows.get("app_state_json")
         if stamp < 0:
             raise ValueError("SQLite app-state metadata is invalid")
-        return stamp, None if payload is None else decode_app_state_payload(payload)
+        return stamp, None if payload is None else decode_sqlite_json(payload, max_bytes=MAX_APP_STATE_BYTES)
     finally:
         try:
             path.unlink(missing_ok=True)

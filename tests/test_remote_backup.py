@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from model.scan_ledger import ScanLedger
 from storage import remote_backup
-from storage import sqlite_store
+from storage import sqlite_store, user_datasets
 
 
 class RemoteSqliteBackupTests(unittest.TestCase):
@@ -137,6 +137,22 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             with sqlite3.connect(target) as conn:
                 self.assertEqual(sqlite_store._load_app_state(conn), {"updated_at_ns": 100, "data": data})
             self.assertGreater(source.stat().st_size, 256 * 1024)
+
+    def test_backup_preserves_imported_dataset_hash_and_supports_merging_after_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "live.sqlite"
+            target = Path(tmp) / "restored.sqlite"
+            name = "historical_context_rows"
+            row = {"fixture_id": "test", "observed_at": "2026-11-30T12:00:00Z", "notes": "Снимок " * 80_000}
+            user_datasets.save_user_dataset(name, [row], db_path=str(source))
+            with patch.object(remote_backup, "MAX_SQLITE_BYTES", 256 * 1024):
+                payload = remote_backup.create_sqlite_backup_bytes(source)
+                remote_backup.restore_sqlite_backup_bytes(payload, target)
+            self.assertEqual(user_datasets.load_user_dataset(name, db_path=str(target)), [row])
+            row_with_result = dict(row, result="H")
+            user_datasets.merge_user_dataset(name, [row_with_result], db_path=str(target))
+            self.assertEqual(user_datasets.load_user_dataset(name, db_path=str(target)), [row_with_result])
+            self.assertEqual(user_datasets.load_user_dataset(name, db_path=str(source)), [row])
 
     def test_manual_restore_rejects_truncated_or_trailing_gzip_members(self):
         with tempfile.TemporaryDirectory() as tmp:
