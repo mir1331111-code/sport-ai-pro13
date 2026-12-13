@@ -11,6 +11,7 @@ from model.holdout import TOP_FIVE_LEAGUES
 
 
 MIN_FAVORITE_PROBABILITY = 0.75
+HIGH_FAVORITE_PROBABILITY = 0.80
 TOP_MARKET_PROBABILITY = 0.70
 LIVE_EVALUATION_START = datetime(2026, 12, 12, tzinfo=timezone.utc)
 SELECTION_LABEL = "Отбор 75%"
@@ -20,9 +21,12 @@ TOP_MARKET_LABEL = "Рынок от 70%"
 # five divisions, 2025–26 through December 7, 2026. Bounds are one-sided
 # 95% percentiles from 10,000 resampled matchdays, seed 20261212.
 ARCHIVE_RESULTS = (
-    {"book": "Bet365", "period": "15.08.2025–07.12.2026", "matches": 2408, "selected": 127, "hits": 107, "lower": 0.7879},
-    {"book": "Bwin", "period": "15.08.2025–07.12.2026", "matches": 2407, "selected": 128, "hits": 110, "lower": 0.8103},
-    {"book": "Pinnacle", "period": "2025/26", "matches": 902, "selected": 54, "hits": 47, "lower": 0.7778},
+    {"book": "Bet365", "period": "15.08.2025–07.12.2026", "matches": 2408, "selected": 127, "hits": 107, "lower": 0.7879,
+     "high_selected": 49, "high_hits": 43},
+    {"book": "Bwin", "period": "15.08.2025–07.12.2026", "matches": 2407, "selected": 128, "hits": 110, "lower": 0.8103,
+     "high_selected": 47, "high_hits": 42},
+    {"book": "Pinnacle", "period": "2025/26", "matches": 902, "selected": 54, "hits": 47, "lower": 0.7778,
+     "high_selected": 17, "high_hits": 16},
 )
 
 # The same leagues, dates and bookmaker triplets as the archive above.
@@ -94,7 +98,7 @@ def verified_snapshot_line(row):
     return {**line, "observed_at": observed, "kickoff_at": kickoff} if line else None
 
 
-def evaluate_live_selection(rows):
+def evaluate_live_selection(rows, *, minimum=MIN_FAVORITE_PROBABILITY):
     """Score the first qualifying observation per fixture against its later FT result."""
     eligible = set()
     selections = {}
@@ -105,7 +109,7 @@ def evaluate_live_selection(rows):
             continue
         observed, kickoff = line["observed_at"], line["kickoff_at"]
         eligible.add(fixture_id)
-        favorite = qualifying_favorite(line["probabilities"])
+        favorite = qualifying_favorite(line["probabilities"], minimum=minimum)
         previous = selections.get(fixture_id)
         if favorite and (previous is None or observed < previous[0]):
             selections[fixture_id] = (observed, kickoff, favorite, row)

@@ -2832,6 +2832,11 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires):
         elif day == next_day:
             tomorrow[key] = fixture
     selection = {key: fixture for key, fixture in preferred.items() if fixture["selection_summary"]}
+    selection = dict(sorted(selection.items(), key=lambda item: (
+        item[1]["kickoff"].astimezone(now.tzinfo).date(),
+        -max(item[1]["verified_forecast"].values()),
+        item[1]["kickoff"],
+    )))
     selection_expires_at = min((fixture["verified_until"] for fixture in preferred.values()
                                 if fixture["verified_until"]), default=None)
     market_top = {
@@ -2873,7 +2878,7 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires):
             if category == SELECTION_LABEL:
                 shown_signals = {}
                 if selection:
-                    st.caption("Пять ведущих лиг · вероятность фаворита по свежей линии без маржи от 75%")
+                    st.caption("Пять ведущих лиг · свежая линия без маржи от 75% · самые высокие оценки в начале каждого дня")
                 else:
                     show_favorite = True
                     market_available = _best_available(_search_fixtures({

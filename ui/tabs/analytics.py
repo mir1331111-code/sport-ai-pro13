@@ -25,7 +25,10 @@ from model.prematch_benchmark import (
     pooled_prematch_cohort, prematch_cohorts,
 )
 from model.prematch_challenger import archive_report, evaluate_live_challenger
-from model.prematch_selection import ARCHIVE_RESULTS, TOP_MARKET_ARCHIVE, evaluate_live_selection
+from model.prematch_selection import (
+    ARCHIVE_RESULTS, HIGH_FAVORITE_PROBABILITY, MIN_FAVORITE_PROBABILITY,
+    TOP_MARKET_ARCHIVE, evaluate_live_selection,
+)
 from model.prematch_calibration import (
     MIN_EVALUATION_DAYS, MIN_EVALUATION_MATCHES, MIN_FIT_MATCHES, evaluate_calibration_experiment,
 )
@@ -1005,24 +1008,26 @@ def _render_accuracy_selection(snapshots):
                 "Попадания от 75%": f'{row["hits"]}/{row["selected"]}',
                 "Точность от 75%": f'{row["hits"] / row["selected"]:.1%}',
                 "Охват от 75%": f'{row["selected"] / row["matches"]:.1%}',
-                "Нижняя граница 95%": f'{row["lower"]:.1%}',
+                "Нижняя граница для порога 75%": f'{row["lower"]:.1%}',
+                "Попадания от 80%": f'{row["high_hits"]}/{row["high_selected"]}',
+                "Точность от 80%": f'{row["high_hits"] / row["high_selected"]:.1%}',
+                "Охват от 80%": f'{row["high_selected"] / row["matches"]:.1%}',
             }
             for row in ARCHIVE_RESULTS
         ], hide_index=True, width="stretch")
         st.caption("Граница рассчитана с повторной выборкой по игровым дням. Источник — доматчевые линии Football-Data.co.uk.")
         st.markdown("**Рабочая проверка по сохранённым снимкам с 12 декабря**")
         st.caption("Для каждого матча оценивается первый подходящий снимок, сохранённый до стартового свистка.")
-        report = evaluate_live_selection(snapshots)
-        coverage = report["selected"] / report["eligible"] if report["eligible"] else None
-        accuracy = report["hits"] / report["settled"] if report["settled"] else None
-        cols = st.columns(3)
-        cols[0].metric("Матчей в отборе", report["selected"])
-        cols[1].metric("Охват матчей с проверенной линией", f"{coverage:.1%}" if coverage is not None else "—")
-        cols[2].metric("Попадания по FT", f'{report["hits"]}/{report["settled"]}')
-        if accuracy is not None:
-            st.caption(f"Наблюдаемая точность {accuracy:.1%} · выборка {report['settled']} матчей.")
-        else:
-            st.caption("Рабочая точность появится после первых подтверждённых результатов.")
+        live = []
+        for minimum in (MIN_FAVORITE_PROBABILITY, HIGH_FAVORITE_PROBABILITY):
+            report = evaluate_live_selection(snapshots, minimum=minimum)
+            live.append({
+                "Порог": f"{minimum:.0%}", "Матчей в отборе": report["selected"],
+                "Охват": f'{report["selected"] / report["eligible"]:.1%}' if report["eligible"] else "—",
+                "Попадания / FT": f'{report["hits"]}/{report["settled"]}',
+                "Точность": f'{report["hits"] / report["settled"]:.1%}' if report["settled"] else "—",
+            })
+        st.dataframe(live, hide_index=True, width="stretch")
 
 
 def _render_prematch_benchmark(ledger, model_version):
@@ -1259,6 +1264,37 @@ def _render_opponent_form():
         st.markdown("[Архив Football-Data](https://www.football-data.co.uk/data.php)")
 
 
+def _render_squad_value_audit():
+    with st.expander("Стоимость состава · проверка точности 1X2"):
+        st.caption(
+            "Пять ведущих лиг, сезон 2025/26. Для каждой команды брали стартовый XI прошлого матча "
+            "и оценки игроков, опубликованные до даты следующей игры. Обучение завершено до июля 2024 года."
+        )
+        variants = (
+            ("Основная модель", "48,8%", "0,61265", "1,02362", "54/71"),
+            ("Основная модель с калибровкой", "50,2%", "0,61008", "1,02013", "56/71"),
+            ("Калибровка со стоимостью XI", "51,0%", "0,60528", "1,01456", "56/71"),
+            ("CatBoost", "51,6%", "0,59872", "1,00269", "59/71"),
+            ("CatBoost с поправкой на стоимость XI", "51,0%", "0,59659", "1,00029", "59/71"),
+            ("Линия Bet365 без маржи", "53,1%", "0,58507", "0,98200", "60/71"),
+            ("Линия с поправкой на стоимость XI", "52,6%", "0,58457", "0,98094", "62/71"),
+        )
+        st.dataframe([
+            dict(zip(("Вариант", "Точность на 1 605 матчах", "Brier", "Log Loss", "Попадания в 71 лучшем прогнозе"), row))
+            for row in variants
+        ], hide_index=True, width="stretch")
+        st.caption(
+            "Прибавка стоимости к уже откалиброванной модели составила 0,7 п.п. "
+            "95% интервал по игровым дням от −0,3 до +1,8 п.п. "
+            "Проверка фактических стартовых XI на 1 641 матче дала похожий результат. "
+            "Последние оценки в архиве датированы июнем 2026 года. В рабочих прогнозах стоимость пока не используется."
+        )
+        st.markdown(
+            "[Архив оценок Transfermarkt](https://github.com/dcaribou/transfermarkt-datasets) · "
+            "[Архив матчей и коэффициентов Football-Data](https://www.football-data.co.uk/data.php)"
+        )
+
+
 def render_model_lab(matrix_n=12):
     from storage.context_store import ContextStore
 
@@ -1294,6 +1330,7 @@ def render_model_lab(matrix_n=12):
     all_forecasts = ledger.rows(model_version=active_version)
     _render_league_reliability(all_forecasts)
     _render_opponent_form()
+    _render_squad_value_audit()
     try:
         _render_player_ablation(all_forecasts, ContextStore(DB_FILE))
     except (OSError, sqlite3.Error, ValueError):

@@ -28,6 +28,7 @@ except Exception:
         return deco
 
 from config import DB_FILE
+from storage.app_state_payload import decode_app_state_payload
 
 PORTFOLIO_FIELDS = ("bets", "bank", "stats")
 
@@ -407,12 +408,12 @@ def _load_app_state(conn):
         "SELECT key,value FROM meta WHERE key IN "
         "('app_state_json','app_state_updated_at_ns')"
     ).fetchall()
-    values = {str(row[0]): str(row[1]) for row in rows}
+    values = dict(rows)
     raw = values.get("app_state_json")
     if not raw:
         return None
     try:
-        data = json.loads(raw)
+        data = json.loads(decode_app_state_payload(raw))
         stamp = int(values.get("app_state_updated_at_ns") or 0)
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError("stored SQLite app state is malformed") from exc

@@ -69,6 +69,7 @@ class ContextModelTests(unittest.TestCase):
                 "fixture_id": f"f-{index}",
                 "kickoff_at": f"2026-01-{index + 2:02d}T12:00:00+00:00",
                 "observed_at": f"2026-01-{index + 2:02d}T10:00:00+00:00",
+                "settled_at": f"2026-01-{index + 2:02d}T14:00:00+00:00",
                 "is_confirmed": True,
                 "source_reliability": 0.9,
                 "lineup_strength_home": 0.6 + index * 0.01,
@@ -82,16 +83,19 @@ class ContextModelTests(unittest.TestCase):
             }
             rows.append(base)
             if index == 0:
+                # A deferred FT must not enter the fit just because kickoff was earlier.
+                base["settled_at"] = "2026-01-05T14:00:00+00:00"
                 newer = dict(base)
                 newer["observed_at"] = "2026-01-02T11:00:00+00:00"
                 newer["lineup_strength_home"] = 0.95
                 rows.append(newer)
+                rows.append(dict(newer, observed_at="2026-01-02T11:30:00+00:00", settled_at=None))
         report = walk_forward_context_ablation(
             rows, min_train=2, min_validation=1, epochs=2,
         )
         self.assertTrue(report["walk_forward"])
-        self.assertEqual(report["n"], 6)
-        self.assertEqual(len(report["fixture_ids"]), 6)
+        self.assertEqual(report["training_rows"], 6)
+        self.assertEqual(report["fixture_ids"], ["f-3", "f-4", "f-5"])
         self.assertTrue(report["same_sample"])
 
     def test_context_forecast_is_base_until_trained_blender_exists(self):

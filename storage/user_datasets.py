@@ -216,7 +216,11 @@ def merge_user_dataset(
                 by_identity.setdefault(identity, row)
 
         added = enriched = duplicates = conflicts = invalid_identity = 0
-        score_fields = {"FTHG", "FTAG", "home_goals", "away_goals"}
+        protected_fields = (
+            {"FTHG", "FTAG", "home_goals", "away_goals"}
+            if name == "custom_historical_match_rows" else
+            {"kickoff_at", "result", "settled_at"}
+        )
         for row in incoming:
             identity = _dataset_row_identity(name, row)
             if identity is None:
@@ -229,13 +233,13 @@ def merge_user_dataset(
                 added += 1
                 continue
             duplicates += 1
-            score_conflict = any(
+            result_conflict = any(
                 _meaningful(previous.get(field))
                 and _meaningful(row.get(field))
                 and not _same_dataset_value(previous.get(field), row.get(field))
-                for field in score_fields
-            ) if name == "custom_historical_match_rows" else False
-            if score_conflict:
+                for field in protected_fields
+            )
+            if result_conflict:
                 conflicts += 1
                 continue
             changed = False

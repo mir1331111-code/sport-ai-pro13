@@ -7,7 +7,7 @@ from streamlit.testing.v1 import AppTest
 
 from model.prematch_challenger import VERSION
 from model.prematch_selection import (
-    SELECTION_LABEL, TOP_MARKET_PROBABILITY, evaluate_live_selection, qualifying_favorite,
+    HIGH_FAVORITE_PROBABILITY, SELECTION_LABEL, TOP_MARKET_PROBABILITY, evaluate_live_selection, qualifying_favorite,
     verified_market_probabilities,
 )
 from ui.tabs.dashboard import _focus_fixtures, _preferred_board_forecast
@@ -74,6 +74,11 @@ class PrematchSelectionTests(unittest.TestCase):
             row("after-start", minutes=120),
         ])
         self.assertEqual(report, {"eligible": 3, "selected": 2, "settled": 1, "hits": 1})
+        high = evaluate_live_selection([
+            row("low", odds={"H": 1.24, "D": 6.0, "A": 10.0}),
+            row("high"), row("after-start", minutes=120),
+        ], minimum=HIGH_FAVORITE_PROBABILITY)
+        self.assertEqual(high, {"eligible": 2, "selected": 1, "settled": 1, "hits": 1})
 
     def test_dashboard_keeps_original_forecast_and_adds_fresh_market_selection(self):
         book = "Bet365"
