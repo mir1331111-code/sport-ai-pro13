@@ -28,7 +28,7 @@ except Exception:
         return deco
 
 from config import DB_FILE
-from storage.app_state_payload import decode_app_state_payload
+from storage.sqlite_json import MAX_APP_STATE_BYTES, decode_sqlite_json
 
 PORTFOLIO_FIELDS = ("bets", "bank", "stats")
 
@@ -413,7 +413,7 @@ def _load_app_state(conn):
     if not raw:
         return None
     try:
-        data = json.loads(decode_app_state_payload(raw))
+        data = json.loads(decode_sqlite_json(raw, max_bytes=MAX_APP_STATE_BYTES))
         stamp = int(values.get("app_state_updated_at_ns") or 0)
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError("stored SQLite app state is malformed") from exc

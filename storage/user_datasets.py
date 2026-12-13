@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from config import DB_FILE
+from storage.sqlite_json import decode_sqlite_json, pack_sqlite_json
 
 log = logging.getLogger("user_datasets")
 
@@ -22,6 +23,28 @@ ALLOWED_DATASETS = {
 }
 MAX_DATASET_ROWS = 250_000
 MAX_DATASET_BYTES = 75 * 1024 * 1024
+
+
+def pack_backup_user_datasets(connection: sqlite3.Connection) -> bool:
+    """Pack imported archives in a backup copy. Their hashes remain over the original JSON."""
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_datasets'"
+    ).fetchone() is None:
+        return False
+    names = connection.execute(
+        "SELECT dataset_key FROM user_datasets WHERE typeof(payload_json)='text'"
+    ).fetchall()
+    changed = False
+    with connection:
+        for (name,) in names:
+            payload = connection.execute(
+                "SELECT payload_json FROM user_datasets WHERE dataset_key=?", (name,)
+            ).fetchone()[0]
+            packed = pack_sqlite_json(payload, max_bytes=MAX_DATASET_BYTES)
+            if isinstance(packed, bytes):
+                connection.execute("UPDATE user_datasets SET payload_json=? WHERE dataset_key=?", (packed, name))
+                changed = True
+    return changed
 
 
 def _connect(db_path: str = DB_FILE) -> sqlite3.Connection:
@@ -109,10 +132,11 @@ def load_user_dataset(
         ).fetchone()
     if row is None:
         return []
-    encoded = str(row["payload_json"]).encode("utf-8")
+    payload = decode_sqlite_json(row["payload_json"], max_bytes=MAX_DATASET_BYTES)
+    encoded = payload.encode("utf-8")
     if hashlib.sha256(encoded).hexdigest() != str(row["sha256"]):
         raise ValueError(f"Stored user dataset {name!r} failed its SHA-256 integrity check")
-    data = json.loads(row["payload_json"])
+    data = json.loads(payload)
     if not isinstance(data, list) or len(data) != int(row["row_count"]):
         raise ValueError(f"Stored user dataset {name!r} has inconsistent row metadata")
     if any(not isinstance(item, dict) for item in data):
@@ -195,11 +219,12 @@ def merge_user_dataset(
         ).fetchone()
         existing_rows: list[dict] = []
         if stored is not None:
-            encoded_old = str(stored["payload_json"]).encode("utf-8")
+            stored_payload = decode_sqlite_json(stored["payload_json"], max_bytes=MAX_DATASET_BYTES)
+            encoded_old = stored_payload.encode("utf-8")
             if hashlib.sha256(encoded_old).hexdigest() != str(stored["sha256"]):
                 connection.rollback()
                 raise ValueError(f"Stored user dataset {name!r} failed its SHA-256 integrity check")
-            old_payload = json.loads(stored["payload_json"])
+            old_payload = json.loads(stored_payload)
             if not isinstance(old_payload, list) or len(old_payload) != int(stored["row_count"]):
                 connection.rollback()
                 raise ValueError(f"Stored user dataset {name!r} has inconsistent row metadata")
