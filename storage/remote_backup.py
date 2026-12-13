@@ -37,11 +37,12 @@ log = logging.getLogger("remote_backup")
 GITHUB_API = "https://api.github.com"
 MANIFEST_NAME = "neuro_db_manifest.json"
 PART_PREFIX = "neuro_db_part_"
-PART_BYTES = 400_000  # Below the 1 MB Gist API content limit after text encoding.
+PART_BYTES = 800_000  # Fernet token is already ASCII, below the 1 MB Gist inline file limit.
 MAX_PARTS = 64
 MAX_SQLITE_BYTES = 200 * 1024 * 1024
 MAX_ENCRYPTED_BYTES = PART_BYTES * MAX_PARTS
 REQUEST_TIMEOUT = (5, 20)
+BACKUP_UPLOAD_TIMEOUT = (5, 60)
 MANAGED_GIST_DESCRIPTION = "Sport-AI-Pro13 encrypted history backup"
 MANAGED_GIST_MARKER = "sport_ai_pro13_backup_marker.txt"
 MANAGED_GIST_MARKER_CONTENT = (
@@ -669,11 +670,15 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
             )
             _assert_retained_scan_details(previous_raw, raw, previous_counts, counts)
             _assert_app_state_does_not_regress(previous_raw, raw)
+            del previous_raw
 
+        raw_size = len(raw)
         encrypted = _fernet(key).encrypt(gzip.compress(raw, compresslevel=6))
+        del raw
         if len(encrypted) > MAX_ENCRYPTED_BYTES:
             raise ValueError(
-                f"Encrypted SQLite backup exceeds {MAX_ENCRYPTED_BYTES // (1024 * 1024)} MB Gist limit"
+                f"Encrypted SQLite backup is {len(encrypted) / 1048576:.1f} MiB; "
+                f"configured chunk limit {MAX_ENCRYPTED_BYTES / 1048576:.1f} MiB"
             )
         chunks = [
             encrypted[offset:offset + PART_BYTES]
@@ -685,7 +690,7 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
         manifest = {
             "format": "neuro-sqlite-fernet-chunks-v1",
             "created_at": created_at,
-            "raw_bytes": len(raw),
+            "raw_bytes": raw_size,
             "raw_sha256": raw_sha,
             "encrypted_bytes": len(encrypted),
             "encrypted_sha256": hashlib.sha256(encrypted).hexdigest(),
@@ -700,31 +705,32 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
         old_parts = int((old_manifest or {}).get("parts") or 0)
         for index in range(len(chunks), min(old_parts, MAX_PARTS)):
             updates[f"{PART_PREFIX}{index:03d}.txt"] = None
+        del chunks, encrypted
 
         response = requests.patch(
             f"{GITHUB_API}/gists/{gist_id}",
             headers=_headers(token),
             json={"files": updates},
-            timeout=REQUEST_TIMEOUT,
+            timeout=BACKUP_UPLOAD_TIMEOUT,
         )
+        del updates
         if response.status_code != 200:
             raise RuntimeError(f"GitHub Gist backup failed: HTTP {response.status_code}")
         verified = response.json()
         if verified.get("public") is not False:
             raise PermissionError("GitHub Gist visibility changed; backup refused")
-        verified_raw, verified_manifest, verified_counts = _decode_remote_snapshot(
+        _, verified_manifest, verified_counts = _decode_remote_snapshot(
             verified, token, key,
         )
         if (
             verified_manifest.get("raw_sha256") != raw_sha
-            or hashlib.sha256(verified_raw).hexdigest() != raw_sha
             or verified_counts != counts
         ):
             raise RuntimeError("Remote SQLite backup decrypt/integrity verification failed")
         return {
             "ok": True, "state": "uploaded",
             "message": "Encrypted SQLite backup uploaded and verified",
-            "backup_at": created_at, "bytes": len(raw), "parts": len(chunks),
+            "backup_at": created_at, "bytes": raw_size, "parts": manifest["parts"],
         }
     except PermissionError as exc:
         error_type = type(exc).__name__
