@@ -33,6 +33,46 @@ class RemoteSqliteBackupTests(unittest.TestCase):
                 value = conn.execute("SELECT value FROM sample").fetchone()[0]
             self.assertEqual(value, "model-history")
 
+    def test_remote_xz_compression_preserves_rows_and_bounds_expansion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.sqlite"
+            self._database(source, "forecast" * 100_000)
+            with sqlite3.connect(source) as conn:
+                conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+                conn.executemany("INSERT INTO meta VALUES (?, ?)", [
+                    ("app_state_updated_at_ns", "100"), ("app_state_json", '{"bank":10000}'),
+                ])
+            original = remote_backup._snapshot_sqlite(source)
+            key = remote_backup.generate_backup_key()
+            private_gist = {"public": False, "files": {}}
+            with (
+                patch.object(remote_backup, "REMOTE_XZ_THRESHOLD", 1),
+                patch.object(remote_backup, "_credentials", return_value=("secret-gist", "test-token", key)),
+                patch.object(remote_backup, "_get_gist", return_value=private_gist),
+                patch.object(remote_backup.requests, "patch") as upload,
+            ):
+                def apply_patch(_url, *, data, **_):
+                    private_gist["files"].update(json.load(data)["files"])
+                    response = upload.return_value.__enter__.return_value
+                    response.status_code = 200
+                    response.json.return_value = private_gist
+                    return upload.return_value
+
+                upload.side_effect = apply_patch
+                report = remote_backup.backup_database_to_gist(source)
+                codec, payload = remote_backup._compress_remote_snapshot(original)
+            self.assertTrue(report["ok"], report["message"])
+            restored, manifest, counts = remote_backup._decode_remote_snapshot(private_gist, "test-token", key)
+            self.assertEqual(restored, original)
+            self.assertEqual(manifest["format"], remote_backup.XZ_BACKUP_FORMAT)
+            self.assertEqual(counts["sample"], 1)
+            self.assertEqual(codec, "xz")
+            self.assertEqual(remote_backup._decompress_remote_snapshot(payload, codec, len(original)), original)
+            with self.assertRaisesRegex(ValueError, "declared size limit"):
+                remote_backup._decompress_remote_snapshot(payload, codec, 128)
+            with self.assertRaisesRegex(ValueError, "trailing data"):
+                remote_backup._decompress_remote_snapshot(payload + payload, codec, len(original))
+
     def test_backup_compacts_expired_scan_details_before_enforcing_size_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "legacy.sqlite"

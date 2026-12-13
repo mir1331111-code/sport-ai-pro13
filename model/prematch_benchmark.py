@@ -63,7 +63,7 @@ def prematch_cohorts(rows: list[dict], *, provider_time_only: bool = False) -> d
         division = ""
         provider_at = None
         context = {}
-        if row.get("market_context_json") and recorded_at - quote_at <= QUOTE_MAX_AGE:
+        if row.get("market_context_json"):
             try:
                 context = json.loads(row["market_context_json"])
                 observed_lines = bookmaker_lines(context["lines"])
@@ -73,7 +73,7 @@ def prematch_cohorts(rows: list[dict], *, provider_time_only: bool = False) -> d
             if isinstance(context, dict) and context.get("provider_updated_at"):
                 try:
                     provider_at = datetime.fromisoformat(context["provider_updated_at"])
-                    if provider_at.utcoffset() is None or provider_at > quote_at or recorded_at - provider_at > QUOTE_MAX_AGE:
+                    if provider_at.utcoffset() is None or provider_at > quote_at or ready_at - provider_at > QUOTE_MAX_AGE:
                         continue
                 except (ValueError, TypeError):
                     continue

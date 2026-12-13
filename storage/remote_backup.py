@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import json
 import logging
+import lzma
 import os
 import sqlite3
 import tempfile
@@ -37,12 +38,16 @@ log = logging.getLogger("remote_backup")
 GITHUB_API = "https://api.github.com"
 MANIFEST_NAME = "neuro_db_manifest.json"
 PART_PREFIX = "neuro_db_part_"
+GZIP_BACKUP_FORMAT = "neuro-sqlite-fernet-chunks-v1"
+XZ_BACKUP_FORMAT = "neuro-sqlite-fernet-chunks-v2"
 PART_BYTES = 800_000  # Fernet token is already ASCII, below the 1 MB Gist inline file limit.
 # The Gist REST API lists up to 300 files. This bounds the encrypted upload to
 # under 100 MiB, within the same private Gist and the existing SQLite limit.
 MAX_PARTS = 128
 MAX_SQLITE_BYTES = 200 * 1024 * 1024
 MAX_ENCRYPTED_BYTES = PART_BYTES * MAX_PARTS
+REMOTE_XZ_THRESHOLD = 16 * 1024 * 1024
+REMOTE_XZ_MEMORY_LIMIT = 64 * 1024 * 1024
 REQUEST_TIMEOUT = (5, 20)
 BACKUP_UPLOAD_TIMEOUT = (5, 60)
 MANAGED_GIST_DESCRIPTION = "Sport-AI-Pro13 encrypted history backup"
@@ -374,6 +379,34 @@ def create_sqlite_backup_bytes(db_path: str | os.PathLike = DB_FILE) -> bytes:
     return gzip.compress(_snapshot_sqlite(db_path), compresslevel=6)
 
 
+def _compress_remote_snapshot(raw: bytes) -> tuple[str, bytes]:
+    gzip_snapshot = gzip.compress(raw, compresslevel=6)
+    if len(gzip_snapshot) >= REMOTE_XZ_THRESHOLD:
+        xz_snapshot = lzma.compress(raw, filters=[{
+            "id": lzma.FILTER_LZMA2, "preset": 4, "dict_size": 16 * 1024 * 1024,
+        }])
+        if len(xz_snapshot) < len(gzip_snapshot):
+            return "xz", xz_snapshot
+    return "gzip", gzip_snapshot
+
+
+def _decompress_remote_snapshot(payload: bytes, compression: str, raw_bytes: int) -> bytes:
+    if compression == "gzip":
+        return _bounded_gzip_decompress(payload, max_bytes=raw_bytes)
+    if compression != "xz":
+        raise ValueError("Unsupported remote SQLite backup compression")
+    try:
+        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=REMOTE_XZ_MEMORY_LIMIT)
+        raw = decoder.decompress(payload, max_length=raw_bytes + 1)
+    except lzma.LZMAError as exc:
+        raise ValueError("Remote SQLite backup has invalid or oversized XZ compression") from exc
+    if len(raw) > raw_bytes:
+        raise ValueError("Remote SQLite backup exceeds the declared size limit")
+    if not decoder.eof or decoder.unused_data:
+        raise ValueError("Remote SQLite backup is truncated or contains trailing data")
+    return raw
+
+
 def restore_sqlite_backup_bytes(
     payload: bytes,
     db_path: str | os.PathLike = DB_FILE,
@@ -421,7 +454,7 @@ def _manifest_from_gist(gist: dict, token: str) -> dict[str, Any] | None:
     if MANIFEST_NAME not in files:
         return None
     manifest = json.loads(_read_text_file(files, MANIFEST_NAME, token))
-    if not isinstance(manifest, dict) or manifest.get("format") != "neuro-sqlite-fernet-chunks-v1":
+    if not isinstance(manifest, dict) or manifest.get("format") not in (GZIP_BACKUP_FORMAT, XZ_BACKUP_FORMAT):
         raise ValueError("Unsupported remote SQLite backup format")
     parts = int(manifest.get("parts") or 0)
     if not 1 <= parts <= MAX_PARTS:
@@ -470,9 +503,8 @@ def _decode_remote_snapshot(
     if hashlib.sha256(encrypted).hexdigest() != manifest.get("encrypted_sha256"):
         raise ValueError("Remote SQLite backup encrypted checksum mismatch")
     compressed = fernet.decrypt(encrypted)
-    # The manual-restore path is bounded too; the remote encrypted path must be
-    # equally resistant to authenticated gzip bombs and corrupted snapshots.
-    raw = _bounded_gzip_decompress(compressed, max_bytes=MAX_SQLITE_BYTES)
+    compression = "xz" if manifest["format"] == XZ_BACKUP_FORMAT else "gzip"
+    raw = _decompress_remote_snapshot(compressed, compression, raw_bytes)
     if raw_bytes != len(raw):
         raise ValueError("Remote SQLite backup size does not match its manifest")
     raw_sha = hashlib.sha256(raw).hexdigest()
@@ -675,7 +707,9 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
             del previous_raw
 
         raw_size = len(raw)
-        encrypted = _fernet(key).encrypt(gzip.compress(raw, compresslevel=6))
+        compression, compressed = _compress_remote_snapshot(raw)
+        encrypted = _fernet(key).encrypt(compressed)
+        del compressed
         del raw
         if len(encrypted) > MAX_ENCRYPTED_BYTES:
             raise ValueError(
@@ -690,7 +724,7 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
             raise ValueError("SQLite backup has an invalid number of chunks")
         created_at = datetime.now(timezone.utc).isoformat()
         manifest = {
-            "format": "neuro-sqlite-fernet-chunks-v1",
+            "format": XZ_BACKUP_FORMAT if compression == "xz" else GZIP_BACKUP_FORMAT,
             "created_at": created_at,
             "raw_bytes": raw_size,
             "raw_sha256": raw_sha,
@@ -715,6 +749,7 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
             for fragment in json.JSONEncoder(separators=(",", ":")).iterencode({"files": updates}):
                 body.write(fragment.encode("ascii"))
             del updates
+            upload_bytes = body.tell()
             body.seek(0)
             with requests.patch(
                 f"{GITHUB_API}/gists/{gist_id}",
@@ -724,7 +759,10 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
                 stream=True,
             ) as response:
                 if response.status_code != 200:
-                    raise RuntimeError(f"GitHub Gist backup failed: HTTP {response.status_code}")
+                    raise RuntimeError(
+                        f"GitHub Gist backup failed: HTTP {response.status_code}; "
+                        f"{compression}, {manifest['parts']} parts, request {upload_bytes / (1024 * 1024):.1f} MiB"
+                    )
                 verified = response.json()
         if verified.get("public") is not False:
             raise PermissionError("GitHub Gist visibility changed; backup refused")

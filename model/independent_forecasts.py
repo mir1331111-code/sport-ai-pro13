@@ -520,7 +520,7 @@ def _observed_time(value: object) -> datetime | None:
 
 
 def _market_snapshot_line(
-    card: dict, model_at: datetime, recorded_at: datetime, *, reuse_baseline=False,
+    card: dict, model_at: datetime, recorded_at: datetime, *, reuse_baseline=False, for_audit=False,
 ) -> dict | None:
     diagnostics = card.get("one_x_two_diagnostics")
     if not (
@@ -538,14 +538,16 @@ def _market_snapshot_line(
     if len(stamps) != 1 or None in stamps:
         return None
     quote_at = stamps.pop()
-    if not timedelta(0) <= recorded_at - quote_at <= QUOTE_MAX_AGE:
+    paired_at = max(model_at, quote_at)
+    if paired_at > recorded_at or (not for_audit and recorded_at - quote_at > QUOTE_MAX_AGE):
         return None
     if (model_at > quote_at if reuse_baseline else abs(model_at - quote_at) > QUOTE_MAX_AGE):
         return None
     updated_raw = card.get("odds_provider_updated_at")
     provider_at = _observed_time(updated_raw)
     if updated_raw and (
-        provider_at is None or provider_at > quote_at or recorded_at - provider_at > QUOTE_MAX_AGE
+        provider_at is None or provider_at > quote_at
+        or (paired_at if for_audit else recorded_at) - provider_at > QUOTE_MAX_AGE
     ):
         return None
     book = str(books["П1"]).strip()
@@ -738,7 +740,9 @@ def record_scan_forecasts(
                 })
                 existing.add(key)
             if main_at is not None and now < kickoff:
-                line = _market_snapshot_line(card, main_at, now)
+                # The scan can finish long after a valid model/line pair was observed.
+                # Its original quote time remains immutable; this path only saves audit evidence.
+                line = _market_snapshot_line(card, main_at, now, for_audit=True)
                 if line is not None:
                     pending_snapshots.append({
                         "forecast_key": key, "scan_run_id": scan_run_id,
@@ -883,10 +887,6 @@ def record_scan_forecasts(
     snapshots = [
         dict(record, recorded_at=recorded_at) for record in pending_snapshots
         if recorded_at < record["kickoff_at"]
-        and recorded_at - (
-            _observed_time((record.get("market_context") or {}).get("provider_updated_at"))
-            or record["odds_received_at"]
-        ) <= QUOTE_MAX_AGE
     ]
     try:
         stats["market_snapshots_recorded"] = ledger.record_market_snapshots(snapshots)
