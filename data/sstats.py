@@ -2285,7 +2285,7 @@ def _sstats_completed_games_for_day(
     return records
 
 
-def _sstats_verified_game_result(game: dict) -> Optional[dict]:
+def _sstats_verified_game_result(game: dict, *, local_zone=None) -> Optional[dict]:
     game_id = str(_sstats_mapping_value(game, ("id",)) or "").strip()
     if not game_id or str(_sstats_mapping_value(game, ("status",)) or "").strip() != "8":
         return None
@@ -2301,8 +2301,16 @@ def _sstats_verified_game_result(game: dict) -> Optional[dict]:
         if not math.isfinite(value) or value < 0 or not value.is_integer():
             return None
         goals.append(int(value))
-    return {"home": goals[0], "away": goals[1], "status": "FT", "regulation_time": True,
-            "source": "sstats", "fixture_id": game_id}
+    result = {"home": goals[0], "away": goals[1], "status": "FT", "regulation_time": True,
+              "source": "sstats", "fixture_id": game_id}
+    raw_kickoff = _sstats_mapping_value(game, ("date", "gameDate", "kickoff"))
+    kickoff = _parse_provider_date(raw_kickoff) if ":" in str(raw_kickoff) else None
+    if kickoff is not None:
+        if kickoff.tzinfo is None and local_zone is not None:
+            kickoff = kickoff.replace(tzinfo=local_zone)
+        if kickoff.utcoffset() is not None:
+            result["kickoff_at"] = kickoff.astimezone(timezone.utc).isoformat()
+    return result
 
 
 def sstats_completed_result_index(date_iso: str, api_key: str, logs=None) -> Optional[dict]:
@@ -2310,12 +2318,14 @@ def sstats_completed_result_index(date_iso: str, api_key: str, logs=None) -> Opt
     records = _sstats_completed_games_for_day(date_iso, api_key, logs=logs)
     if records is None:
         return None
+    local_now, _ = _sstats_timezone()
+    local_zone = local_now.tzinfo if local_now is not None else None
     games, teams, conflicts = {}, {}, set()
     for game in records:
         game_id = str(_sstats_mapping_value(game, ("id",)) or "").strip()
         if not game_id:
             continue
-        result = _sstats_verified_game_result(game)
+        result = _sstats_verified_game_result(game, local_zone=local_zone)
         if game_id in games and games[game_id] != result:
             conflicts.add(game_id)
         games[game_id] = result
