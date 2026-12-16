@@ -52,6 +52,7 @@ from model.context_model import (
 )
 from model.forecast_ledger import ForecastLedger
 from model.prematch_challenger import challenger_forecast
+from model.joint_poisson import JointPoisson
 from model.learning_service import production_forecast_learning
 from model.market_models import (
     asian_handicap_probabilities,
@@ -3817,6 +3818,9 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             )
 
         update_loader("🧠 Анализ матчей...", 0.80, logs)
+        joint_poisson = JointPoisson(
+            custom_historical_rows, as_of=scan_now.date(), divisions=set(scan_divisions),
+        )
         scan_learning_service = None
         try:
             scan_forecast_ledger = ForecastLedger(DB_FILE)
@@ -3887,6 +3891,10 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             except Exception:
                 funnel_counts["skip"] += 1
                 continue
+            joint_forecast = (
+                joint_poisson.predict(lg, h_en, a_en)
+                if P.get("model_support_status") == "team_supported" else None
+            )
             model_forecast_at = datetime.now(scan_timezone)
             if kickoff_local is not None and kickoff_local <= model_forecast_at:
                 date_filter_counts["past_kickoff"] += 1
@@ -4550,6 +4558,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 "p1": P_decision["p1"], "px": P_decision["x"], "p2": P_decision["p2"],
                 "raw_model_probabilities": raw_model_probabilities,
                 "challenger_forecast": challenger_forecast(P, lg, matrix_n=matrix_n),
+                "joint_poisson_forecast": joint_forecast,
                 "model_forecast_at": model_forecast_at.isoformat(),
                 "market_forecast_at": datetime.now(scan_timezone).isoformat(),
                 "odds_received_at_by_pick": quote_received_at,
@@ -5041,6 +5050,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             logs.append(
                 "📚 Журнал прогнозов: "
                 f"модель +{tracked['main_recorded']}, ИИ +{tracked['ai_recorded']}, "
+                f"Пуассон +{tracked['joint_poisson_recorded']}, "
                 f"рынки +{tracked['market_recorded']}, "
                 f"предматчевые снимки 1X2 +{tracked['market_snapshots_recorded']}, "
                 f"ошибок записи снимков {tracked['market_snapshot_errors']}, "

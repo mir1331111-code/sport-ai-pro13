@@ -628,8 +628,11 @@ def record_scan_forecasts(
     now: datetime | None = None, scan_run_id: str | None = None,
 ) -> dict[str, int]:
     """Save one immutable pre-kickoff forecast per fixture/model; repeated scans are safe."""
+    from model.joint_poisson import JOINT_POISSON_VERSION
+
     stats = {
         "main_recorded": 0, "ai_recorded": 0, "market_recorded": 0,
+        "joint_poisson_recorded": 0,
         "market_snapshots_recorded": 0, "market_snapshot_errors": 0,
         "learning_recorded": 0, "learning_promoted": 0, "learning_errors": 0,
         "prior_only_skipped": 0, "unsupported_history_skipped": 0,
@@ -660,6 +663,7 @@ def record_scan_forecasts(
     existing = ledger.keys()
     existing_market = market_ledger.keys()
     pending_main: list[dict[str, Any]] = []
+    pending_joint_poisson: list[dict[str, Any]] = []
     learning_previews = {}
     pending_ai: list[dict[str, Any]] = []
     pending_market: list[dict[str, Any]] = []
@@ -737,6 +741,20 @@ def record_scan_forecasts(
                     **common,
                 })
                 existing.add(key)
+                candidate = _valid_probabilities(card.get("joint_poisson_forecast"))
+                candidate_key = f"{fixture_id}|{JOINT_POISSON_VERSION}"
+                if candidate is not None and main_at is not None and now < kickoff and candidate_key not in existing:
+                    card["joint_poisson_forecast_key"] = candidate_key
+                    pending_joint_poisson.append({
+                        "forecast_key": candidate_key,
+                        "model_version": JOINT_POISSON_VERSION,
+                        "probabilities": candidate,
+                        "forecast_at": main_at,
+                        "timing_verified": True,
+                        "xg_used": False,
+                        **common,
+                    })
+                    existing.add(candidate_key)
             if main_at is not None and now < kickoff:
                 line = _market_snapshot_line(card, main_at, now)
                 if line is not None:
@@ -878,6 +896,10 @@ def record_scan_forecasts(
     _flush_batch(
         pending_main, ledger.record_predictions_batch,
         ledger.record_prediction, "main_recorded",
+    )
+    _flush_batch(
+        pending_joint_poisson, ledger.record_predictions_batch,
+        ledger.record_prediction, "joint_poisson_recorded",
     )
     recorded_at = now if legacy_clock else datetime.now(timezone.utc)
     snapshots = [

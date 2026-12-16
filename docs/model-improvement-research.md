@@ -51,3 +51,25 @@ The test joined 8,906 fixtures in the five leading leagues by competition, date,
 A multinomial residual model used the log home/away value ratio, clipped to ±3, its absolute value and an intercept. The calibration-only control used the same fit with an intercept alone. Training used 5,123 matches before July 2024. The 2024/25 development period had 1,325 matches. The 2025/26 holdout had 1,605. The 95% interval for the added value feature was estimated with 10,000 resampled matchdays. Accuracy gained 0.75 pp over the calibration-only control, with an interval of −0.33 to +1.85 pp. At the same budget of 71 selections per model, both versions hit 56.
 
 The comparison also covered the bookmaker line, CatBoost, simple Elo and retraining CatBoost on more recent seasons. The candidate with squad values lowered 1X2 hit rate when added to CatBoost or the bookmaker line on the full matched holdout. The public dataset has player valuations through 12 June 2026. A live valuation feature requires a maintained source and another pre-match comparison. [Transfermarkt dataset](https://github.com/dcaribou/transfermarkt-datasets) · [Football-Data archive](https://www.football-data.co.uk/data.php)
+
+## Opponent-adjusted Poisson · December 2026
+
+The new 1X2 experiment fits attack and defence jointly within each competition. A team's goals are evaluated against the defensive strength of its actual opponents. Home and away have separate scoring rates. The fit gives completed games a 450-day half-life, shrinks team effects toward league averages, and converts expected goals to 1X2 with the existing Dixon–Coles score matrix. It uses no odds or lineup features.
+
+The 2024/25 development season was used to compare recency and shrinkage settings. The public test then used later matches in E0, D1, I1, SP1 and F1. Each forecast used results from strictly earlier calendar days. All four predictors below cover the same matches on which the new model had enough weighted history for both teams. The archived odds do not carry a provider capture timestamp.
+
+| Predictor | 1X2 accuracy | Brier | Log Loss |
+|---|---:|---:|---:|
+| Existing model | 49.35% | 0.60601 | 1.01413 |
+| Opponent-adjusted Poisson | 53.04% | 0.58783 | 0.98758 |
+| Existing CatBoost | 52.48% | 0.59360 | 0.99669 |
+| Bet365, margin removed | 53.96% | 0.57894 | 0.97426 |
+
+The public test covered 2,300 matches from the 2025/26 season and the available 2026/27 archive through December 7. The paired accuracy gain was 3.70 percentage points, with a matchday-bootstrap 95% interval of +2.25 to +5.17 points. Among the 818 matches where the existing model's highest probability was in [40%, 50%), accuracy went from 45.84% to 48.66%.
+
+The scanner now records original candidate forecasts alongside new main-model rows. Model Lab compares them on a common pre-match timestamp, kickoff and confirmed score. Its report shows the overall cohort and matches where the baseline's highest probability was in [40%, 50%). This experiment is a parallel prediction stream.
+
+- [Maher, Modelling association football scores](https://doi.org/10.1111/j.1467-9574.1982.tb00782.x)
+- [Ley, Van de Wiele and Van Eetvelde, comparison of maximum likelihood football ratings](https://doi.org/10.1177/1471082X18817650)
+- [penaltyblog](https://github.com/martineastwood/penaltyblog) and [footBayes](https://github.com/LeoEgidi/footBayes)
+- [Football-Data archive](https://www.football-data.co.uk/data.php)

@@ -25,6 +25,7 @@ from model.prematch_benchmark import (
     pooled_prematch_cohort, prematch_cohorts,
 )
 from model.prematch_challenger import archive_report, evaluate_live_challenger
+from model.joint_poisson_validation import evaluate_joint_poisson
 from model.prematch_selection import (
     ARCHIVE_RESULTS, HIGH_FAVORITE_PROBABILITY, MIN_FAVORITE_PROBABILITY,
     TOP_MARKET_ARCHIVE, evaluate_live_selection,
@@ -1124,6 +1125,43 @@ def _render_prematch_benchmark(ledger, model_version):
     _render_calibration_experiment(all_leagues, selected_league)
 
 
+def _render_joint_poisson(ledger, model_version):
+    with st.expander("Модель Пуассона с учётом соперников · 1X2", expanded=True):
+        st.caption(
+            "Оценивает атаку и защиту команд по завершённым матчам с учётом соперников и давности игр. "
+            "Сканер записывает прогнозы для проверки параллельно с основной моделью."
+        )
+        report = evaluate_joint_poisson(ledger, model_version)
+        st.caption(f"Предматчевых пар в журнале · {report['recorded']}")
+        if not report["all"]["matches"]:
+            st.info("Сравнение появится после первых подтверждённых результатов.")
+            return
+        comparison = []
+        for group, name in (("all", "Все пары"), ("balanced", "Оценка фаворита 40–49%")):
+            data = report[group]
+            if not data["matches"]:
+                continue
+            for key, model in (("baseline", "Основная модель"), ("candidate", "Пуассон с учётом соперников")):
+                score = data["scores"][key]
+                comparison.append({
+                    "Матчи": name, "Вариант": model, "События": data["matches"],
+                    "Игровые дни": data["days"], "Точность 1X2": f"{score['accuracy']:.1%}",
+                    "Brier": round(score["brier"], 4), "Log Loss": round(score["log_loss"], 4),
+                })
+        st.dataframe(comparison, hide_index=True, width="stretch")
+        accuracy = report["all"]["intervals"].get("accuracy")
+        if accuracy:
+            st.caption(
+                f"95% интервал разницы точности · {accuracy['low'] * 100:+.1f} … "
+                f"{accuracy['high'] * 100:+.1f} п.п."
+            )
+        else:
+            st.caption(
+                f"Интервал разницы появится от {MIN_EVALUATION_MATCHES} пар "
+                f"за {MIN_EVALUATION_DAYS} игровых дней."
+            )
+
+
 def _render_challenger(ledger, model_version):
     st.subheader("CatBoost · проверка нового движка 1X2")
     archive = archive_report()
@@ -1313,6 +1351,7 @@ def render_model_lab(matrix_n=12):
     try:
         ledger = ForecastLedger(DB_FILE)
         model_version = f"main-model-v{APP_VERSION}"
+        _render_joint_poisson(ledger, model_version)
         _render_challenger(ledger, model_version)
         _render_prematch_benchmark(ledger, model_version)
     except Exception as exc:

@@ -2585,6 +2585,10 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
             f"{OUTCOME_LABELS[outcome]} {fixture['model_for_audit'][outcome]:.1%}" for outcome in OUTCOMES
         )
         additional += f"<div class='mc-verdict'><span>Базовая модель 1X2</span><b>{base}</b></div>"
+    candidate = _valid_probabilities(card.get("joint_poisson_forecast"))
+    if candidate:
+        estimates = " · ".join(f"{OUTCOME_LABELS[outcome]} {candidate[outcome]:.1%}" for outcome in OUTCOMES)
+        additional += f"<div class='mc-verdict'><span>Пуассон · проверка модели</span><b>{estimates}</b></div>"
     ai_pick = _board_ai_pick(card)
     if ai_pick:
         label, probability = ai_pick
