@@ -25,7 +25,8 @@ from model.prematch_benchmark import (
     pooled_prematch_cohort, prematch_cohorts,
 )
 from model.prematch_challenger import archive_report, evaluate_live_challenger
-from model.joint_poisson_validation import evaluate_joint_poisson
+from data.fixture_time import app_timezone
+from model.joint_poisson_validation import MODEL_SELECTION_LABELS, evaluate_joint_poisson
 from model.prematch_selection import (
     ARCHIVE_RESULTS, HIGH_FAVORITE_PROBABILITY, MIN_FAVORITE_PROBABILITY,
     TOP_MARKET_ARCHIVE, evaluate_live_selection,
@@ -1125,6 +1126,35 @@ def _render_prematch_benchmark(ledger, model_version):
     _render_calibration_experiment(all_leagues, selected_league)
 
 
+def _render_model_selection(report):
+    st.markdown("**Отбор 1X2 по моделям**")
+    rows = []
+    for key, counts in report["selections"].items():
+        selected, settled, hits = (counts[name] for name in ("selected", "settled", "hits"))
+        rows.append({
+            "Правило": MODEL_SELECTION_LABELS[key],
+            "Отобрано": selected, "С итоговым счётом": settled,
+            "Попадания": f"{hits}/{settled}" if settled else "—",
+            "Точность": f"{hits/settled:.1%}" if settled else "—",
+            "Охват пар": f"{selected/report['recorded']:.1%}" if report["recorded"] else "—",
+        })
+    st.dataframe(rows, hide_index=True, width="stretch")
+    st.caption("Порог применяется к оценке до матча. Точность рассчитывается по подтверждённым исходам за 90 минут.")
+    if report["upcoming"]:
+        zone = app_timezone()
+        outcomes = {"H": "П1", "D": "X", "A": "П2"}
+        st.markdown("**Предстоящие матчи по отбору**")
+        st.dataframe([{
+            "Начало": row["kickoff"].astimezone(zone).strftime("%d.%m %H:%M"),
+            "Матч": f"{row['home']} — {row['away']}", "Лига": row["league"],
+            "Исход": outcomes[row["pick"]], "Основная": f"{row['baseline']:.1%}",
+            "Пуассон": f"{row['poisson']:.1%}",
+            "Отбор": " · ".join(MODEL_SELECTION_LABELS[key] for key in row["rules"]),
+        } for row in report["upcoming"]], hide_index=True, width="stretch")
+    else:
+        st.caption("Среди записанных предматчевых пар пока нет предстоящих событий по этим правилам.")
+
+
 def _render_joint_poisson(ledger, model_version):
     with st.expander("Модель Пуассона с учётом соперников · 1X2", expanded=True):
         st.caption(
@@ -1133,6 +1163,9 @@ def _render_joint_poisson(ledger, model_version):
         )
         report = evaluate_joint_poisson(ledger, model_version)
         st.caption(f"Предматчевых пар в журнале · {report['recorded']}")
+        if report["excluded"]:
+            st.caption(f"Исключено пар с неоднозначным идентификатором SStats · {report['excluded']}")
+        _render_model_selection(report)
         if not report["all"]["matches"]:
             st.info("Сравнение появится после первых подтверждённых результатов.")
             return

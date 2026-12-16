@@ -73,3 +73,9 @@ The scanner now records original candidate forecasts alongside new main-model ro
 - [Ley, Van de Wiele and Van Eetvelde, comparison of maximum likelihood football ratings](https://doi.org/10.1177/1471082X18817650)
 - [penaltyblog](https://github.com/martineastwood/penaltyblog) and [footBayes](https://github.com/LeoEgidi/footBayes)
 - [Football-Data archive](https://www.football-data.co.uk/data.php)
+
+### Match selection at comparable coverage
+
+On the same 2,300 public holdout matches, the opponent-adjusted model produced 51 hits in 59 matches at a 75% cutoff. Requiring both models to agree and reach 70% produced 66 hits in 81 matches. The 81 strongest Poisson picks alone produced 70 hits. A league-and-probability-bucket reliability correction, fit only on games before July 2024, produced 53 hits in 61 matches at its 75% cutoff. The strongest 61 unadjusted Poisson picks produced 52 hits. The result supports measuring selection separately from model accuracy and comparing rules at equal volume. [Football-Data archive](https://www.football-data.co.uk/data.php) · [Selective classification and coverage](https://arxiv.org/abs/1705.08500)
+
+Model Lab records coverage and confirmed results for three fixed rules on matched pre-kickoff forecasts: main model ≥75%, Poisson ≥75%, and the same outcome with both model estimates ≥70%. The upcoming list shows the latter two groups. A reused SStats ID with conflicting fixture identities or kickoff times is excluded from paired evaluation. The league correction remains a research result.
