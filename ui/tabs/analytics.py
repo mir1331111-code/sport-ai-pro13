@@ -14,7 +14,7 @@ from betting.market_math import PRODUCTION_MODEL_WEIGHT
 from config import APP_VERSION, DB_FILE
 from model.adaptive_market import evaluate_adaptive_market
 from model.analytics_quality import card_quality, merge_bet_records, portfolio_risk
-from model.forecast_ledger import ForecastLedger, MarketForecastLedger
+from model.forecast_ledger import OUTCOMES, ForecastLedger, MarketForecastLedger
 from model.forecast_quality import league_favorite_reliability
 from model.scan_ledger import ScanLedger
 from model.error_learner import verified_learning_times
@@ -1083,6 +1083,12 @@ def _render_prematch_benchmark(ledger, model_version):
         else:
             st.info("Накопление совпадающих прогнозов, котировок и подтверждённых результатов.")
     report = evaluate_prematch_cohort(cohort)
+    with_provider_time = sum(row["result"] in OUTCOMES and row["home_score"] is not None
+                             and row["away_score"] is not None for row in provider_rows)
+    st.caption(
+        f"У {with_provider_time} из {report['settled']} завершённых пар есть время обновления от поставщика. "
+        "Для остальных известно время получения линии приложением."
+    )
     played, waiting, days = st.columns(3)
     played.metric("Матчи с финальным счётом", report["settled"])
     waiting.metric("Ожидают финального счёта", report["observed"] - report["settled"])

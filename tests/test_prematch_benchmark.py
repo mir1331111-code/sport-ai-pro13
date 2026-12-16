@@ -10,6 +10,7 @@ from model.audit_restore import restore_audit_export_bytes
 from model.forecast_ledger import ForecastLedger
 from model.independent_forecasts import record_scan_forecasts, settle_due_forecasts
 from model.prematch_benchmark import evaluate_prematch_cohort, pooled_prematch_cohort, prematch_cohorts
+from model.prematch_selection import verified_snapshot_line
 from model.scan_ledger import ScanLedger
 
 
@@ -22,7 +23,7 @@ class PrematchBenchmarkTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "forecasts.sqlite"
 
-    def scan(self, stamp, **card_changes):
+    def scan(self, stamp, *, recorded_at=None, **card_changes):
         card = {
             "match": "Home FC vs Away FC", "div": "E0", "league": "Premier League",
             "date_iso": "2026-12-05", "kickoff_utc": self.kickoff.isoformat(),
@@ -35,7 +36,7 @@ class PrematchBenchmarkTests(unittest.TestCase):
             **card_changes,
         }
         return record_scan_forecasts(
-            [card], db_path=self.path, now=stamp + timedelta(minutes=1), timezone_name="UTC",
+            [card], db_path=self.path, now=recorded_at or stamp + timedelta(minutes=1), timezone_name="UTC",
         )
 
     def test_scans_deduplicate_and_share_one_confirmed_score_across_windows(self):
@@ -106,6 +107,26 @@ class PrematchBenchmarkTests(unittest.TestCase):
         result = self.scan(self.kickoff - timedelta(minutes=1))
         self.assertEqual(result["market_snapshots_recorded"], 0)
         self.assertEqual(ForecastLedger(self.path).market_snapshot_rows(), [])
+
+    def test_slow_scan_preserves_a_fresh_old_pair_for_benchmark_only(self):
+        stamp = self.kickoff - timedelta(minutes=80)
+        recorded_at = stamp + timedelta(minutes=50)
+        lines = {"status": "confirmed", "complete_lines": [
+            {"bookmaker": "Bet365", "quotes": {"П1": 2.0, "X": 3.4, "П2": 4.0}},
+        ]}
+        fields = {"one_x_two_diagnostics": lines, "bookmaker_by_pick": dict.fromkeys(self.picks, "Bet365")}
+        stale = self.scan(stamp, recorded_at=recorded_at, **fields,
+                          odds_provider_updated_at=(stamp - timedelta(minutes=31)).isoformat())
+        self.assertEqual(stale["market_snapshots_recorded"], 0)
+        accepted = self.scan(stamp, recorded_at=recorded_at, **fields,
+                             odds_provider_updated_at=(stamp - timedelta(minutes=5)).isoformat())
+        self.assertEqual(accepted["market_snapshots_recorded"], 1)
+        row, = ForecastLedger(self.path).market_snapshot_rows()
+        self.assertEqual(row["odds_received_at"], stamp.isoformat())
+        self.assertEqual(row["recorded_at"], recorded_at.isoformat())
+        cohort = prematch_cohorts([row], provider_time_only=True)
+        self.assertEqual(len(cohort["До 2 часов"]), 1)
+        self.assertIsNone(verified_snapshot_line(row))
 
     def test_bulk_scores_recover_backlog_by_scanner_id_without_per_match_calls(self):
         fixtures = ScanLedger(self.path)

@@ -61,6 +61,9 @@ password manager and do not rotate or revoke it unless you have first migrated
 the existing backup with the same encryption key.** Anyone who obtains the
 Secret Gist URL can view its files, but the database contents remain encrypted.
 Never publish the Gist URL or put the token in the repository.
+Large remote backups use XZ when it produces a smaller encrypted upload. Use a
+build that supports the v2 remote format to restore those snapshots. Earlier Gist
+backups and manual `.sqlite.gz` downloads continue to load in the current build.
 
 Existing installations with all three legacy secrets (`GIST_ID`,
 `GITHUB_TOKEN`, `NEURO_BACKUP_KEY`) remain supported. Keep their original
