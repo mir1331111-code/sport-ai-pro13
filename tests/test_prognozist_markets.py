@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from data.sources import highlightly_odds_fixture
+from data.legacy_odds import highlightly_odds_fixture
 
 
 class FakeResponse:
@@ -40,9 +40,9 @@ class HighlightlyMarketTests(unittest.TestCase):
             ],
         }]})
 
-    @patch("data.sources.cache_put")
-    @patch("data.sources.cache_get", return_value=None)
-    @patch("data.sources._sess.get")
+    @patch("data.legacy_odds.cache_put")
+    @patch("data.legacy_odds.cache_get", return_value=None)
+    @patch("data.legacy_odds._sess.get")
     def test_extracts_documented_highlightly_schema(self, mock_get, _cache_get, _cache_put):
         mock_get.side_effect = self._request
         result = highlightly_odds_fixture("2026-10-27", "Team A", "Team B", "test-key")
@@ -57,9 +57,9 @@ class HighlightlyMarketTests(unittest.TestCase):
         self.assertEqual(result["source"], "highlightly")
         self.assertEqual(mock_get.call_count, 2)
 
-    @patch("data.sources.cache_put")
-    @patch("data.sources.cache_get", return_value=None)
-    @patch("data.sources._sess.get")
+    @patch("data.legacy_odds.cache_put")
+    @patch("data.legacy_odds.cache_get", return_value=None)
+    @patch("data.legacy_odds._sess.get")
     def test_rejects_different_fixture(self, mock_get, _cache_get, _cache_put):
         mock_get.return_value = FakeResponse({"data": [{
             "id": 123, "homeTeam": {"name": "Other"}, "awayTeam": {"name": "Team B"},

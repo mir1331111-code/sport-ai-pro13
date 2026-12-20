@@ -71,3 +71,23 @@ def consensus_movement(before: list[dict], after: list[dict]) -> dict | None:
         for key, change in delta.items()
     }
     return {"books": len(books), "delta": delta, "supporting": supporting}
+
+
+def fresh_quote(received_at, now, provider_at=None):
+    """Use provider time when present. Reject unknown, future or out-of-order receipts."""
+    from datetime import datetime, timezone
+
+    try:
+        receipt = datetime.fromisoformat(str(received_at).replace("Z", "+00:00"))
+        updated = datetime.fromisoformat(str(provider_at).replace("Z", "+00:00")) if provider_at else receipt
+        if any(stamp.utcoffset() is None for stamp in (receipt, updated, now)):
+            return False
+        return updated <= receipt <= now and now.astimezone(timezone.utc) - updated <= QUOTE_MAX_AGE
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def fresh_card_price(card, pick, now):
+    received = (card.get("odds_received_at_by_pick") or {}).get(pick)
+    provider = card.get("odds_provider_updated_at") if pick in ("П1", "X", "П2") else None
+    return fresh_quote(received, now, provider)

@@ -2,26 +2,22 @@
 from __future__ import annotations
 import os
 import re
-import json
 import csv
 import io
 import html
 import math
 import time
-import hashlib
 import copy
 from collections import Counter
-import threading
 import uuid
-import requests
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
 from config import (
-    APP_VERSION, APP_BUILD_ID, DEFAULT_SCAN_HORIZON_DAYS, MAX_SCAN_HORIZON_DAYS,
-    DIV_NAMES, DIV_TO_ODDS, DIV_TO_TSDB, DB_FILE,
+    APP_VERSION, APP_BUILD_ID, LLM_PROVIDERS, DEFAULT_SCAN_HORIZON_DAYS, MAX_SCAN_HORIZON_DAYS,
+    DIV_NAMES, DB_FILE,
     STRONG_FORECAST_MIN_PROB, MIN_RECOMMENDED_MATCHES,
     MAX_RECOMMENDED_MATCHES, MIN_FAVORITE_HISTORY, llm_provider_key_config, normalize_llm_provider,
 )
@@ -32,13 +28,18 @@ from storage.scan_state import (
     load_scan_schedule_snapshot, publish_scan_results, save_scan_schedule, schedule_preview_rows,
 )
 from model.scan_ledger import COMPLETED_SCAN_DETAILS_LIMIT, ScanLedger
-from data.sources import (load_seasonal, season_str, fdorg_matches, fdorg_match_result,
+from data.sources import (fdorg_matches,
                           parse_date, tsdb_matches, espn_matches,
                           sstats_upcoming_matches, sstats_historical_matches_for_fixtures,
                           sstats_odds_fixture,
                           footballapi_xg_history, team_badge_url_by_id)
 from data.fixture_merge import enforce_sstats_market_card, is_sstats_market_source
-from data.scan_schedule import ScheduleUnavailable, load_scan_schedule
+from data.scan_schedule import ScheduleUnavailable, load_scan_schedule, _scan_fixture_window
+from betting.scan_recommendations import (
+    _is_actionable_recommendation, _qualified_bet_cards, _portfolio_auto_recommendation,
+    _secondary_market_gate_passed, _recheck_value_after_priority_context, portfolio_candidates,
+    AUTO_PORTFOLIO_MIN_PROB,
+)
 from data.prematch_context import context_fixture_row, enrich_match_context, has_match_context
 from data.team_names import normalize_team
 from data.fixture_time import app_timezone, fixture_kickoff_local
@@ -53,21 +54,20 @@ from model.context_model import (
 from model.forecast_ledger import ForecastLedger
 from model.prematch_challenger import challenger_forecast
 from model.joint_poisson import JointPoisson
+from model.scan_prediction import predict_fixture
+from model.prematch_refresh import active_value_cards
 from model.learning_service import production_forecast_learning
 from model.market_models import (
     asian_handicap_probabilities,
     adjust_corners_for_game_state,
 )
 from storage.context_store import ContextStore
-from model.engine import Engine, _norm
-from model.validation_cache import select_validation_rows, validation_cache_key
-from model.training import prepare_completed_training_rows, train_engine_chronologically
 from model.market_forecasts import count_over_probability, is_half_line
 from betting.verdict import build_verdict
 from betting.best_picks import best_value_market, best_value_markets
 from betting.ranking import (
-    favorite_display, model_favorite, rank_best_fixtures, rank_model_favorites,
-    rank_model_favorites_with_minimum, rank_score,
+    favorite_display, model_favorite, rank_best_fixtures,
+    rank_model_favorites_with_minimum,
 )
 from betting.market_ranking import market_forecast_summary, rank_market_forecasts
 from betting.event_shortlist import build_best_market_events, build_market_coverage
@@ -76,8 +76,8 @@ from betting.risk import (
     KELLY_FRACTION, MIN_BET_ODDS, MAX_MARKET_STAKE_PCT,
     MAX_MATCH_EXPOSURE_PCT, MAX_DAILY_EXPOSURE_PCT, size_bet,
 )
-from betting.market_consensus import QUOTE_MAX_AGE
-from betting.market_math import blend_probability, proportional_devig
+from betting.market_consensus import QUOTE_MAX_AGE, fresh_card_price
+from betting.market_math import proportional_devig
 from data.sstats import sstats_timed_1x2
 from llm.analyst import LLMRateLimitError
 from llm.deep_analysis import (
@@ -90,11 +90,9 @@ from model.independent_forecasts import (
     record_scan_forecasts, parse_llm_probabilities, build_ai_crosscheck,
     _fixture_identity as forecast_fixture_identity, _main_probabilities, _observed_time,
 )
-from ui.cards import (render_verdict_card, translate_team,
+from ui.cards import (translate_team,
                       parse_card_date, day_label, render_fixture_header)
-from ui.scanner_engine import (
-    _train_engine, _shared_engine_cache, _load_engine,
-)
+from ui.scanner_engine import _load_engine
 
 def _scan_snapshot_metadata(run, card_count, *, fallback_horizon=1):
     status = str(run.get("status") or "completed")
@@ -175,171 +173,7 @@ def _repeated_probability_vector_diagnostic(cards, *, precision=3):
     }
 
 
-def _recheck_value_after_priority_context(
-    card, refreshed_context, *, bank=None, context_store=None,
-):
-    """Re-run the exact original Value gates after a fresh SStats-only context update.
-
-    Only the SStats context snapshot can unlock this path. LLM/browser-search
-    text is intentionally never accepted as official XI/referee proof.
-    """
-    if not isinstance(card, dict) or not isinstance(refreshed_context, dict):
-        return {"updated": False, "reason": "no_priority_context"}
-    if str(refreshed_context.get("provider") or "").casefold() != "sstats":
-        return {"updated": False, "reason": "untrusted_context_provider"}
-
-    from llm.deep_analysis import merge_context_snapshots
-
-    old_context = card.get("api_context")
-    old_context = old_context if isinstance(old_context, dict) else {}
-    merged = merge_context_snapshots(old_context, refreshed_context)
-    old_quality = card.get("context_quality")
-    old_quality = old_quality if isinstance(old_quality, dict) else assess_context_quality(old_context)
-    new_quality = assess_context_quality(merged)
-
-    # Save the freshest verified provider snapshot for downstream dossier,
-    # training snapshots, Dashboard and later scans.
-    card["api_context"] = merged
-    card["context_quality"] = new_quality
-    if isinstance(card.get("verdict"), dict):
-        card["verdict"]["context_quality"] = new_quality
-
-    try:
-        kickoff_at = str(merged.get("kickoff_at") or card.get("kickoff_utc") or "")
-        observed_at = str(merged.get("timestamp") or "")
-        stable_id = "|".join(fixture_row_key(
-            str(card.get("home_team") or ""),
-            str(card.get("away_team") or ""),
-            str(card.get("date_iso") or "")[:10],
-        ))
-        if context_store is not None and stable_id:
-            context_store.record_snapshot(
-                fixture_id=stable_id,
-                kickoff_at=kickoff_at,
-                observed_at=observed_at,
-                context=merged,
-                data_source="sstats-priority",
-            )
-    except Exception:
-        # The live card remains usable even if optional context persistence fails.
-        pass
-
-    payload = card.get("_value_recheck")
-    payload = payload if isinstance(payload, dict) else None
-    if not payload:
-        return {
-            "updated": True,
-            "old_eligible": bool(old_quality.get("strong_value_eligible")),
-            "new_eligible": bool(new_quality.get("strong_value_eligible")),
-            "rechecked": False,
-            "reason": "no_saved_value_inputs",
-        }
-
-    model_history_ready = bool(payload.get("model_bet_history_ready"))
-    old_eligible = bool(old_quality.get("strong_value_eligible") and model_history_ready)
-    new_eligible = bool(new_quality.get("strong_value_eligible") and model_history_ready)
-    if not new_eligible:
-        return {
-            "updated": True,
-            "old_eligible": old_eligible,
-            "new_eligible": False,
-            "rechecked": False,
-            "reason": "official_XI_referee_or_team_history_not_complete",
-        }
-
-    # Do not change probabilities or market prices here. Only re-run the same
-    # original EV/Edge/Kelly selectors with the newly confirmed SStats context.
-    verdict_base = payload.get("base_verdict")
-    candidate_rows = payload.get("candidate_rows")
-    selection_odds = payload.get("selection_odds")
-    bookmaker_by_pick = payload.get("bookmaker_by_pick")
-    market_validation_by_pick = payload.get("market_validation_by_pick")
-    if not isinstance(verdict_base, dict) or not isinstance(candidate_rows, list):
-        return {
-            "updated": True, "old_eligible": old_eligible,
-            "new_eligible": True, "rechecked": False,
-            "reason": "saved_value_inputs_invalid",
-        }
-
-    bank_value = payload.get("bank") if bank is None else bank
-    kelly_fraction = float(payload.get("kelly_frac") or 0.25)
-    min_probability = float(payload.get("min_prob") or 0.0)
-    min_edge = max(float(payload.get("min_edge") or 0.05), 0.05)
-    min_ev = max(float(payload.get("min_ev") or 0.05), 0.05)
-    best_by_market = best_value_markets(
-        copy.deepcopy(verdict_base),
-        candidate_rows,
-        selection_odds,
-        float(bank_value or 0.0),
-        kelly_fraction,
-        min_probability,
-        min_edge=min_edge,
-        min_ev=min_ev,
-        bookmaker_by_pick=bookmaker_by_pick,
-        market_validation_by_pick=market_validation_by_pick,
-        context_qualified=True,
-    )
-    chosen_verdict, best = best_value_market(
-        copy.deepcopy(verdict_base),
-        candidate_rows,
-        selection_odds,
-        float(bank_value or 0.0),
-        kelly_fraction,
-        min_probability,
-        min_edge=min_edge,
-        min_ev=min_ev,
-        bookmaker_by_pick=bookmaker_by_pick,
-        market_validation_by_pick=market_validation_by_pick,
-        context_qualified=True,
-    )
-
-    card["best_by_market"] = best_by_market
-    card["best"] = best
-    if best is not None and isinstance(chosen_verdict, dict):
-        card["verdict"] = chosen_verdict
-        sources = payload.get("market_source_by_pick")
-        sources = sources if isinstance(sources, dict) else {}
-        card["best_odds_source"] = str(sources.get(best[1]) or "sstats")
-    else:
-        rejected = copy.deepcopy(verdict_base)
-        rejected.update({
-            "context_quality": new_quality,
-            "real_odds": False,
-            "odd": None,
-            "ev": None,
-            "edge": None,
-            "stake": 0.0,
-            "is_bet": False,
-            "value_passed": False,
-        })
-        card["verdict"] = rejected
-        card["best"] = None
-        card["best_odds_source"] = "no_market"
-
-    # Inputs are a one-shot snapshot, not part of the permanent forecast card.
-    card.pop("_value_recheck", None)
-    return {
-        "updated": True,
-        "old_eligible": old_eligible,
-        "new_eligible": True,
-        "rechecked": True,
-        "approved": best is not None,
-        "best": best,
-        "reason": "value_gates_rechecked_with_priority_SStats_context",
-    }
-
-
-MAX_STAKE_PCT = MAX_DAILY_EXPOSURE_PCT  # Legacy name; enforced in betting.risk.
-AUTO_PORTFOLIO_MIN_PROB = STRONG_FORECAST_MIN_PROB  # Shared 65% gate; separate from Value proof.
 MARKET_FORECAST_DISPLAY_LIMIT = 20
-
-
-def _secondary_market_gate_passed(card: object) -> bool:
-    """Secondary-market promotion requires the explicit fixed 1X2 holdout PASS."""
-    return bool(
-        isinstance(card, dict)
-        and card.get("fixed_holdout_1x2_passed") is True
-    )
 
 
 def _runtime_secret(session_key: str, *names: str) -> str:
@@ -384,7 +218,6 @@ def _provider_api_key(provider: str) -> str:
 
 
 def _provider_display_name(provider: str) -> str:
-    from config import LLM_PROVIDERS
     base = str(LLM_PROVIDERS.get(provider, {}).get("base") or "").casefold()
     if "api.x.ai" in base:
         return "Grok"
@@ -400,45 +233,6 @@ def _runtime_int(session_key: str, *names: str, default: int, minimum: int = 0):
         return max(int(minimum), int(raw)) if raw else int(default)
     except (TypeError, ValueError, OverflowError):
         return int(default)
-
-
-def _scan_fixture_window(rows, scan_now, days):
-    """Choose local calendar dates before context fetching and prediction."""
-    today = scan_now.date()
-    end = today + timedelta(days=days)
-    timezone_name = getattr(scan_now.tzinfo, "key", None)
-    counts = dict.fromkeys((
-        "invalid_date", "outside_horizon", "past_kickoff",
-        "unknown_same_day_kickoff", "missing_teams", "inside_horizon",
-    ), 0)
-    selected = []
-    for row in rows:
-        kickoff = fixture_kickoff_local(row, timezone_name=timezone_name)
-        if kickoff is not None:
-            if kickoff <= scan_now:
-                counts["past_kickoff"] += 1
-                continue
-            match_date = kickoff.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
-            kickoff_text = kickoff.strftime("%H:%M")
-        else:
-            match_date = parse_date(row.get("Date") or row.get("date"))
-            if match_date is None:
-                counts["invalid_date"] += 1
-                continue
-            if match_date.date() == today:
-                counts["unknown_same_day_kickoff"] += 1
-                continue
-            kickoff_text = str(row.get("Time") or "").strip()
-        if not today <= match_date.date() < end:
-            counts["outside_horizon"] += 1
-            continue
-        if not all(str(row.get(key) or "").strip() for key in ("HomeTeam", "AwayTeam")):
-            counts["missing_teams"] += 1
-            continue
-        row["date_iso"] = match_date.date().isoformat()
-        selected.append((row, match_date, kickoff, kickoff_text))
-    counts["inside_horizon"] = len(selected)
-    return selected, counts
 
 
 def _render_context_comparison(card: dict) -> None:
@@ -577,160 +371,6 @@ def _render_context_comparison(card: dict) -> None:
                 + " · ".join(scenario_text)
                 + ". Требуются HTHG/HTAG и HTHC/HTAC; сценарии не подменяют предматчевую базу."
             )
-
-
-def _portfolio_auto_recommendation(card: object, market_family: str | None = None) -> dict | None:
-    """Return one conservative virtual-portfolio candidate for a fixture.
-
-    1X2 requires a complete, named single-bookmaker 1X2 line. Goals O/U is
-    allowed only on 2.5 and only after the separate paired bookmaker benchmark
-    passed. BTTS, corners and cards remain forecast-only until separately
-    validated against an untouched market benchmark.
-    """
-    if not isinstance(card, dict):
-        return None
-    # Legacy cached cards without a confirmed XI and referee are never
-    # grandfathered into the portfolio after the context gate is introduced.
-    if not bool((card.get("context_quality") or {}).get("strong_value_eligible")):
-        return None
-    recommendations = card.get("best_by_market") or {}
-    books = card.get("bookmaker_by_pick") or {}
-    candidates = []
-
-    eligible_families = (
-        ("winner", "goals") if _secondary_market_gate_passed(card) else ("winner",)
-    )
-    if market_family is not None and market_family not in eligible_families:
-        return None
-    families = (market_family,) if market_family else eligible_families
-    for family in families:
-        recommendation = recommendations.get(family)
-        if not isinstance(recommendation, dict):
-            continue
-        best = recommendation.get("best")
-        verdict = recommendation.get("verdict")
-        if (
-            not isinstance(best, (tuple, list))
-            or len(best) < 6
-            or not isinstance(verdict, dict)
-            or not verdict.get("real_odds")
-            or not verdict.get("value_passed")
-            or not verdict.get("is_bet")
-        ):
-            continue
-
-        market_code = str(best[0] or "").upper()
-        pick = str(best[1] or "")
-        if not pick or not str(books.get(pick) or "").strip():
-            continue
-
-        if family == "winner":
-            if market_code != "1X2":
-                continue
-            coherent_line = proportional_devig(
-                card.get("market_odds") or {},
-                ("П1", "X", "П2"),
-                bookmaker_by_pick=books,
-            )
-            if coherent_line is None:
-                continue
-        else:
-            if market_code != "OU" or not bool(card.get("total_market_validation")):
-                continue
-            line_match = re.fullmatch(r"Т[БМ]\s+(\d+(?:[.,]\d+)?)", pick, re.I)
-            if not line_match:
-                continue
-            try:
-                line = float(line_match.group(1).replace(",", "."))
-            except ValueError:
-                continue
-            if abs(line - 2.5) > 1e-9:
-                continue
-            coherent_line = proportional_devig(
-                card.get("total_market_odds") or {},
-                ("ТБ 2.5", "ТМ 2.5"),
-                bookmaker_by_pick=books,
-            )
-            if coherent_line is None:
-                continue
-
-        try:
-            odd, ev, probability, stake = map(
-                float, (best[2], best[3], best[4], best[5])
-            )
-            edge_value = float(verdict.get("edge"))
-        except (TypeError, ValueError):
-            continue
-        if (
-            odd < MIN_BET_ODDS
-            or not 0.0 < probability < 1.0
-            or ev < 0.05
-            or edge_value < 0.05
-            or stake <= 0.0
-        ):
-            continue
-        candidates.append({
-            "family": family,
-            "best": best,
-            "verdict": verdict,
-            "score": float(recommendation.get("score") or 0.0),
-        })
-
-    return max(candidates, key=lambda item: item["score"]) if candidates else None
-
-
-def _is_actionable_recommendation(card: object) -> bool:
-    """True only for a conservatively eligible, fully priced portfolio candidate."""
-    if not isinstance(card, dict):
-        return False
-    choice = _portfolio_auto_recommendation(card)
-    if not isinstance(choice, dict):
-        return False
-    verdict = choice.get("verdict") or {}
-    best = choice.get("best")
-    if not isinstance(best, (tuple, list)) or len(best) < 6:
-        return False
-    try:
-        odd, ev, probability, stake = map(float, (best[2], best[3], best[4], best[5]))
-        edge_value = float(verdict.get("edge"))
-    except (TypeError, ValueError):
-        return False
-    return (
-        bool(verdict.get("real_odds"))
-        and bool(verdict.get("value_passed"))
-        and bool(verdict.get("is_bet"))
-        and odd >= MIN_BET_ODDS
-        and 0.0 < probability < 1.0
-        and ev >= 0.05
-        and edge_value >= 0.05
-        and stake > 0.0
-    )
-
-
-def _qualified_bet_cards(cards: object) -> list[dict]:
-    """Build one conservative 1X2 pick per fixture before Model Lab promotion.
-
-    Validated O/U 2.5 may join only after the fixed 1X2 holdout gate is PASS.
-    BTTS/corners/cards remain forecast-only.
-    """
-    if not isinstance(cards, list):
-        return []
-    qualified = []
-    for card in cards:
-        choice = _portfolio_auto_recommendation(card)
-        if not choice or not _is_actionable_recommendation(card):
-            continue
-        item = dict(card)
-        item["best"] = choice["best"]
-        item["verdict"] = choice["verdict"]
-        pick = str(choice["best"][1])
-        item["best_odds_source"] = (
-            (card.get("market_odds_source_by_pick") or {}).get(pick)
-            or card.get("best_odds_source")
-            or card.get("odds_source", "unknown")
-        )
-        qualified.append(item)
-    return qualified
 
 
 def _stat_market_lines(odds: dict, prefix: str) -> list[float]:
@@ -1379,8 +1019,8 @@ def _render_manual_odds_block(
             )
         elif passed:
             kickoff = fixture_kickoff_local(c)
-            quote_at = (c.get("odds_received_at_by_pick") or {}).get(pick)
-            if kickoff is None or kickoff <= datetime.now(app_timezone()) or not quote_at:
+            now = datetime.now(app_timezone())
+            if kickoff is None or kickoff <= now or not fresh_card_price(c, pick, now):
                 col_btn.caption("Обновите скан для подтверждения времени матча и котировки.")
                 return
             existing = any(
@@ -1401,6 +1041,7 @@ def _render_manual_odds_block(
                     "market": market_type(pick), "pick": pick,
                     "odds": manual_odd,
                     "odds_received_at": (c.get("odds_received_at_by_pick") or {}).get(pick),
+                    "odds_provider_updated_at": c.get("odds_provider_updated_at") if pick in ("П1", "X", "П2") else None,
                     "kickoff_utc": c.get("kickoff_utc"),
                     "time": c.get("time"),
                     "prob": prob, "model_prob": model_prob,
@@ -1856,6 +1497,8 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 day = parse_date(card.get("date_iso") or card.get("date") or card.get("Date"))
                 if day is not None and day.date() > now.date():
                     visible_cards.append(card)
+    if visible_cards and not archive_view:
+        visible_cards = active_value_cards(visible_cards, now, DB_FILE)
     priced_count = sum(
         bool(c.get("market_odds")) and is_sstats_market_source(c.get("odds_source"))
         for c in visible_cards
@@ -2314,7 +1957,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             ]
             if history_status:
                 st.caption(" · ".join(history_status[-2:]))
-        with st.expander("🔌 Диагностика", expanded=history_is_unavailable):
+        with st.expander("Расширенная диагностика", expanded=False):
             for line in report_lines:
                 st.text(line)
 
@@ -3560,7 +3203,11 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         )
         return
 
-    # ==================== СКАН ====================
+    _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, schedule_preview, custom_historical_rows)
+
+
+def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, schedule_preview, custom_historical_rows):
+    """Run a requested scan independently of Streamlit control rendering."""
     st.session_state["_scan_in_progress"] = True
     explicit_history_refresh = bool(
         st.session_state.pop("_scanner_force_history_refresh_next", False)
@@ -3633,8 +3280,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         unique_fixture_count = len(schedule.rows)
         scan_fixtures, date_filter_counts = _scan_fixture_window(schedule.rows, scan_now, days)
         rows = [row for row, *_ in scan_fixtures]
-        if not rows and "ok" not in schedule.source_status.values():
-            raise ScheduleUnavailable()
+        schedule.require_coverage(rows)
         try:
             live_schedule = save_scan_schedule(scan_run_id, datetime.now(scan_timezone), scan_fixtures)
             _show_schedule_preview(schedule_preview, live_schedule)
@@ -3886,15 +3532,10 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             funnel_counts["model"] += 1
 
             try:
-                P = engine.predict(h_en, a_en, lg, match_date=d,
-                                   cup=lg in ("C1", "EL", "EC"))
+                P, joint_forecast = predict_fixture(engine, joint_poisson, h_en, a_en, lg, d)
             except Exception:
                 funnel_counts["skip"] += 1
                 continue
-            joint_forecast = (
-                joint_poisson.predict(lg, h_en, a_en)
-                if P.get("model_support_status") == "team_supported" else None
-            )
             model_forecast_at = datetime.now(scan_timezone)
             if kickoff_local is not None and kickoff_local <= model_forecast_at:
                 date_filter_counts["past_kickoff"] += 1
@@ -4518,7 +4159,6 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     or "not_available"
                 ),
                 "fixture_id": r.get("fixture_id"),
-                "sstats_game_id": r.get("sstats_game_id"),
                 "historical_stats": historical_stats,
                 "winner_market_validation": bool(getattr(engine, "winner_market_validation", False)),
                 "winner_market_validation_report": getattr(engine, "winner_market_validation_report", {}),
@@ -4532,7 +4172,6 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 "stat_market_validation": getattr(engine, "stat_market_validation", {}),
                 "stat_market_validation_report": getattr(engine, "stat_market_validation_report", {}),
                 "best_odds_source": best_odds_source,
-                "market_odds_source_by_pick": dict(market_source_by_pick),
                 "date_iso": d.strftime("%Y-%m-%d"),
                 "time": kickoff_time_text,
                 "kickoff_utc": r.get("kickoff_utc") or "",
@@ -4834,7 +4473,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                                 0, int(funnel_counts.get("model_only") or 0) - 1
                             )
                         logs.append(
-                            f"🏆 TOP SStats → VALUE: {card.get('match_ru') or match_name(card)} | "
+                            f"🏆 TOP SStats → VALUE: {card.get('match_ru') or card.get('match', 'Матч')} | "
                             f"XI={'подтверждён' if context_recheck.get('new_eligible') else 'нет'} · "
                             f"Value повторно проверен · "
                             + (
@@ -4844,7 +4483,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                         )
                     else:
                         logs.append(
-                            f"ℹ️ TOP SStats → VALUE: {card.get('match_ru') or match_name(card)} | "
+                            f"ℹ️ TOP SStats → VALUE: {card.get('match_ru') or card.get('match', 'Матч')} | "
                             f"новый контекст сохранён, но допуск не изменён: "
                             f"{context_recheck.get('reason') or 'не хватает подтверждений/истории'}."
                         )
@@ -5072,78 +4711,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         new_bets = []
         total_stake = 0.0
         if auto_add and forecasts_saved:
-            for card in cards:
-                # Add each independently validated family; size_bet applies the
-                # combined match and daily caps across the same scan batch.
-                for family_candidate in ("winner", "goals"):
-                    portfolio_choice = _portfolio_auto_recommendation(
-                        card, market_family=family_candidate
-                    )
-                    if portfolio_choice is None or not (card.get("market_forecast_keys") or {}).get(family_candidate):
-                        continue
-                    verdict_card = portfolio_choice["verdict"]
-                    best_card = portfolio_choice["best"]
-                    pick = str(best_card[1])
-                    market_code = str(best_card[0]).upper()
-                    market_family = portfolio_choice["family"]
-                    try:
-                        odds_value = float(best_card[2])
-                        probability = float(verdict_card.get("prob") or 0.0)
-                        ev_value = float(verdict_card.get("ev") or 0.0)
-                    except (TypeError, ValueError, IndexError):
-                        continue
-                    if probability < max(float(min_prob), AUTO_PORTFOLIO_MIN_PROB):
-                        continue
-                    new_bet = {
-                        "match": card.get("match", ""),
-                        "match_ru": card.get("match_ru", card.get("match", "")),
-                        "div": card.get("div", ""),
-                        "league": card.get("league", ""),
-                        "market": market_code,
-                        "pick": pick,
-                        "odds": odds_value,
-                        "odds_received_at": (card.get("odds_received_at_by_pick") or {}).get(pick),
-                        "time": card.get("time"),
-                        "prob": probability,
-                        "model_prob": verdict_card.get("model_prob"),
-                        "market_implied_raw": verdict_card.get("market_implied_raw"),
-                        "probability_method": verdict_card.get("probability_method", "market_blend_0.4_model_delta"),
-                        "status": "pending",
-                        "strat": "scanner_auto_" + market_code.casefold(),
-                        "odds_source": (
-                            (card.get("market_odds_source_by_pick") or {}).get(pick)
-                            or card.get("best_odds_source")
-                            or card.get("odds_source", "unknown")
-                        ),
-                        "mode": "real",
-                        "date": (parse_date(card.get("date_iso", "")) or datetime.now()).strftime("%d.%m.%Y"),
-                        "date_iso": card.get("date_iso"),
-                        "match_time": card.get("time", ""),
-                        "kickoff_utc": card.get("kickoff_utc") or None,
-                        "date_time": datetime.now(app_timezone()).strftime("%Y-%m-%d %H:%M"),
-                        "fixture_id": card.get("fixture_id"),
-                        "scan_run_id": card.get("scan_run_id") or scan_run_id,
-                        "forecast_key": card.get("main_forecast_key"),
-                        "sstats_game_id": card.get("sstats_game_id"),
-                        "market_forecast_key": (
-                            (card.get("market_forecast_keys") or {}).get(market_family)
-                            or (
-                                card.get("market_forecast_key")
-                                if card.get("best") and str(card["best"][1]) == pick
-                                else None
-                            )
-                        ),
-                        "score": None,
-                        "ev": ev_value,
-                        "kelly_fraction": KELLY_FRACTION,
-                        "risk_policy": {
-                            "max_market_pct": MAX_MARKET_STAKE_PCT,
-                            "max_match_pct": MAX_MATCH_EXPOSURE_PCT,
-                            "max_daily_pct": MAX_DAILY_EXPOSURE_PCT,
-                        },
-                    }
-                    candidates.append(new_bet)
-
+            candidates = portfolio_candidates(cards, min_prob, scan_run_id)
         if candidates:
             D, new_bets = usage.add_portfolio_bets(D, candidates, event="scan")
             st.session_state.data = D
@@ -5280,7 +4848,9 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         log_ph.empty()
     except Exception as exc:
         # Provider exceptions can include request URLs or credentials.
+        partial = isinstance(exc, ScheduleUnavailable) and exc.partial
         message = (
+            "Расписание неполное. Сохранены результаты предыдущего скана." if partial else
             "Источники расписания недоступны или вернули неполное расписание."
             if isinstance(exc, ScheduleUnavailable)
             else f"Сканирование прервано: {type(exc).__name__}."
@@ -5292,7 +4862,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         if active_run:
             try:
                 failed_ledger = ScanLedger(DB_FILE)
-                failed_ledger.mark_run_failed(active_run, message)
+                failed_ledger.mark_run_failed(active_run, message, partial=partial)
                 failed_run = failed_ledger.get_run(active_run) or failed_run
                 partial_cards = failed_ledger.cards_for_run(active_run)
             except Exception as partial_exc:
@@ -5301,9 +4871,16 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             st.session_state.get("data") or D, message,
             run=failed_run, recovered_cards=partial_cards, logs=logs, days=days,
         )
+        if isinstance(exc, ScheduleUnavailable):
+            D2["scan_failure"].update(
+                status="partial" if partial else "failed", source_status=exc.source_status,
+                attempted_at=datetime.now(app_timezone()).isoformat(), scan_run_id=active_run,
+            )
         st.session_state.data = D2
         try:
-            saved = usage.set_local_data(D2)
+            saved = usage.set_local_data(D2, schedule_failure_only=isinstance(exc, ScheduleUnavailable))
+            if isinstance(saved, dict):
+                st.session_state.data = saved["data"]
             if saved and active_run and _runtime_secret("github_token_input", "GITHUB_TOKEN"):
                 from storage.remote_backup import backup_database_to_gist
                 backup_database_to_gist(DB_FILE)

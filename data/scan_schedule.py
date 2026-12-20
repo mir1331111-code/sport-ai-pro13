@@ -1,5 +1,9 @@
 """Fetch and merge the live schedule for one scanner run."""
 from dataclasses import dataclass
+from datetime import timedelta
+
+from data.fixture_time import fixture_kickoff_local
+from data.sources import parse_date
 
 from data.fixture_merge import (
     enforce_sstats_odds_only, enrich_fixture_visual_metadata, merge_fixture_sources,
@@ -8,7 +12,12 @@ from data.prematch_context import link_fdorg_context_ids
 
 
 class ScheduleUnavailable(RuntimeError):
-    """No provider confirmed an empty schedule for the requested window."""
+    """An incomplete feed cannot confirm an empty schedule."""
+
+    def __init__(self, source_status):
+        super().__init__("Incomplete schedule")
+        self.source_status = dict(source_status)
+        self.partial = any(s in {"ok", "partial"} for s in source_status.values())
 
 
 @dataclass
@@ -17,6 +26,11 @@ class ScanSchedule:
     source_rows: int
     source_counts: dict[str, int]
     source_status: dict[str, str]
+
+    def require_coverage(self, fixtures):
+        configured = set(self.source_status.values()) - {"not_configured"}
+        if not fixtures and configured != {"ok"}:
+            raise ScheduleUnavailable(self.source_status)
 
 
 def load_scan_schedule(days, logs, *, sstats_key, fdorg_token,
@@ -76,3 +90,42 @@ def load_scan_schedule(days, logs, *, sstats_key, fdorg_token,
     if fdorg:
         link_fdorg_context_ids(rows, fdorg)
     return ScanSchedule(rows, len(source_rows), counts, status)
+
+
+def _scan_fixture_window(rows, scan_now, days):
+    """Choose local calendar dates before context fetching and prediction."""
+    today = scan_now.date()
+    end = today + timedelta(days=days)
+    timezone_name = getattr(scan_now.tzinfo, "key", None)
+    counts = dict.fromkeys((
+        "invalid_date", "outside_horizon", "past_kickoff",
+        "unknown_same_day_kickoff", "missing_teams", "inside_horizon",
+    ), 0)
+    selected = []
+    for row in rows:
+        kickoff = fixture_kickoff_local(row, timezone_name=timezone_name)
+        if kickoff is not None:
+            if kickoff <= scan_now:
+                counts["past_kickoff"] += 1
+                continue
+            match_date = kickoff.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+            kickoff_text = kickoff.strftime("%H:%M")
+        else:
+            match_date = parse_date(row.get("Date") or row.get("date"))
+            if match_date is None:
+                counts["invalid_date"] += 1
+                continue
+            if match_date.date() == today:
+                counts["unknown_same_day_kickoff"] += 1
+                continue
+            kickoff_text = str(row.get("Time") or "").strip()
+        if not today <= match_date.date() < end:
+            counts["outside_horizon"] += 1
+            continue
+        if not all(str(row.get(key) or "").strip() for key in ("HomeTeam", "AwayTeam")):
+            counts["missing_teams"] += 1
+            continue
+        row["date_iso"] = match_date.date().isoformat()
+        selected.append((row, match_date, kickoff, kickoff_text))
+    counts["inside_horizon"] = len(selected)
+    return selected, counts

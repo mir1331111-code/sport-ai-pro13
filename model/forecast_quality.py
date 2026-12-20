@@ -5,7 +5,8 @@ from collections import defaultdict
 from math import sqrt
 
 from model.forecast_ledger import OUTCOMES, _probabilities
-from model.independent_forecasts import _fixture_identity, _observed_time
+from model.independent_forecasts import _fixture_identity
+from model.error_learner import verified_learning_times
 
 
 FAVORITE_RELIABILITY_MIN = 50
@@ -17,19 +18,28 @@ def favorite_bucket(probability):
 
 def verified_forecast(row):
     """Return original probabilities and time bounds for one verified FT pair."""
-    kickoff, predicted, saved, settled = (_observed_time(row.get(field)) for field in (
-        "kickoff_at", "forecast_at", "created_at", "settled_at",
-    ))
-    if (not row.get("timing_verified") or row.get("result") not in OUTCOMES
-            or row.get("home_score") is None or row.get("away_score") is None
-            or not all((kickoff, predicted, saved, settled))
-            or not predicted <= saved < kickoff < settled):
+    times = verified_learning_times(row)
+    if times is None:
         return None
+    _, saved, kickoff, settled = times
     try:
         probabilities = _probabilities(row["probabilities"])
     except (TypeError, KeyError, ValueError):
         return None
     return probabilities, kickoff, saved, settled
+
+
+def verified_results(rows, *, now=None):
+    """Count the first verified result for each fixture in a single model cohort."""
+    seen = set()
+    for row in rows:
+        identity = row.get("fixture_id")
+        if not identity or identity in seen:
+            continue
+        checked = verified_forecast(row)
+        if checked and (now is None or checked[3] <= now):
+            seen.add(identity)
+            yield row
 
 
 def league_favorite_reliability(forecasts):

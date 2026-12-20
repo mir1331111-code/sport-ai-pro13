@@ -877,11 +877,12 @@ model_health = _model_health(D)
 
 TERMINAL_SECTIONS = {
     "🏠 Дашборд": ("Обзор матчей", ""),
+    "⭐ Лучшие прогнозы": ("Лучшие прогнозы", ""),
     "🏟 Сканер матчей": (
         "Сканер матчей", "Расписание, коэффициенты и Value-сигналы",
     ),
     "📊 Прогнозы": (
-        "Прогнозы", "Вероятности модели и фактические результаты",
+        "Статистика", "Вероятности модели и фактические результаты",
     ),
     "🤖 ИИ-анализ": (
         "ИИ-анализ", "Независимые разборы топ-матчей и результаты прогнозов ИИ",
@@ -902,7 +903,7 @@ TERMINAL_SECTIONS = {
         "Model Lab", "Предматчевая проверка 1X2 и калибровка вероятностей",
     ),
     "⚙️ API Center": (
-        "API Center", "Подключения источников и дневные квоты",
+        "Настройки", "Подключения источников и дневные квоты",
     ),
     "🧰 Инструменты": (
         "Инструменты", "Калькулятор вероятностей и исторический бэктест",
@@ -1523,10 +1524,10 @@ with st.sidebar:
 # ==================== ACTIVE WORKSPACE ====================
 _primary_navigation = {
     "🏠 Дашборд": "Матчи",
-    "🏟 Сканер матчей": "Сканер",
-    "📊 Прогнозы": "Прогнозы",
-    "🧭 Качество данных": "Качество данных",
-    "🧪 Model Lab": "Model Lab",
+    "⭐ Лучшие прогнозы": "Лучшие прогнозы",
+    "💎 Value / портфель": "Портфель",
+    "📊 Прогнозы": "Статистика",
+    "⚙️ API Center": "Настройки",
 }
 
 
@@ -1556,8 +1557,13 @@ with st.container(key="mc_nav", horizontal=True, vertical_alignment="center", ga
         width="content",
     )
 
-if active_section == "🏠 Дашборд":
-    dashboard.render(matrix_n)
+if active_section in {"🏠 Дашборд", "⭐ Лучшие прогнозы"}:
+    with st.container(horizontal=True, gap="small"):
+        st.button("Сканер матчей", key="mc_open_scanner", icon=":material/radar:",
+                  on_click=_navigate_workspace, args=("🏟 Сканер матчей",))
+        st.button("Качество данных", key="mc_open_quality", icon=":material/fact_check:",
+                  on_click=_navigate_workspace, args=("🧭 Качество данных",))
+    dashboard.render(matrix_n, best_only=active_section == "⭐ Лучшие прогнозы")
 else:
     with st.container(key="mc_section"):
         st.html(theme.workspace_heading(*TERMINAL_SECTIONS[active_section]))
@@ -1578,6 +1584,11 @@ else:
         elif active_section == "🧪 Model Lab":
             analytics.render_model_lab(matrix_n)
         elif active_section == "⚙️ API Center":
+            st.caption("Ключи API, лимиты риска и резервные копии доступны в боковой панели.")
+            with st.container(horizontal=True):
+                for key in ("🧠 Обучение", "🧪 Model Lab", "🛡️ Риск"):
+                    st.button(TERMINAL_SECTIONS[key][0], key=f"settings_{key}",
+                              on_click=_navigate_workspace, args=(key,))
             analytics.render_api_center()
         else:
             calculator.render(matrix_n)

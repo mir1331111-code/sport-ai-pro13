@@ -7,6 +7,7 @@ import streamlit as st
 
 from storage import sqlite_store as db
 from storage import usage
+from model.prematch_refresh import active_value_cards
 from ui.cards import translate_match, day_label
 from data.fixture_time import app_timezone
 from betting.settlement import determine_stat_outcome
@@ -242,7 +243,7 @@ def _latest_value_signals(D: dict) -> list[dict]:
     must never become automatic portfolio candidates through this compatibility
     path.
     """
-    from ui.tabs.scanner import _portfolio_auto_recommendation
+    from betting.scan_recommendations import _portfolio_auto_recommendation
 
     existing_match_picks = set()
     existing_fixture_picks = set()
@@ -333,14 +334,15 @@ def _latest_value_signals(D: dict) -> list[dict]:
     return rows
 
 def _render_latest_signals(D: dict) -> int:
-    rows = _latest_value_signals(D)
+    now = datetime.now(app_timezone())
+    cards = active_value_cards(D.get("cards") or [], now, db.DB_FILE)
+    rows = _latest_value_signals({**D, "cards": cards})
     if not rows:
         return 0
     st.subheader("🎯 Сигналы последнего сканирования — ещё не ставки")
     st.caption(
-        "Это сигналы последнего скана, а не открытые позиции. Строки из старых карточек "
-        "показаны только для истории; автоматический допуск выполняется только по строгим "
-        "текущим market-family гейтам. Банк и экспозиция от этого списка не меняются."
+        "Сигналы действуют до обновления линии или истечения 30 минут. "
+        "На баланс влияют только добавленные позиции."
     )
     display_rows = [{
         "Дата": row["Дата"], "Матч": row["Матч"], "Лига": row["Лига"],

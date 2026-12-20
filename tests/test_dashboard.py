@@ -221,6 +221,7 @@ class DashboardHelperTests(unittest.TestCase):
             return value
 
         approved = card("Approved FC", .68, approved=True, goals=True)
+        approved["odds_received_at_by_pick"] = dict.fromkeys(approved["market_odds"], now.isoformat())
         strong = card("Strong FC", .70)
         near = card("Near FC", .61)
         background = card("Background FC", .50)

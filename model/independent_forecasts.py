@@ -599,6 +599,7 @@ def record_independent_ai_forecasts(cards, *, db_path=DB_FILE, now=None) -> int:
     """Append manual pre-match AI forecasts without replaying the scanner or learner."""
     ledger = ForecastLedger(db_path)
     existing = ledger.keys()
+    live = now is None
     now = now or datetime.now(timezone.utc)
     pending = []
     for card in cards:
@@ -619,7 +620,7 @@ def record_independent_ai_forecasts(cards, *, db_path=DB_FILE, now=None) -> int:
         if record["forecast_key"] not in existing:
             pending.append(record)
             existing.add(record["forecast_key"])
-    return len(ledger.record_predictions_batch(pending))
+    return len(ledger.record_predictions_batch(pending, live=live))
 
 
 def record_scan_forecasts(
@@ -693,7 +694,7 @@ def record_scan_forecasts(
         legacy_timing = legacy_clock and not any(
             field in card for field in ("model_forecast_at", "ai_forecast_at", "market_forecast_at")
         )
-        if legacy_timing and kickoff <= now:
+        if kickoff <= now:
             stats["skipped_started"] += 1
             continue
 
@@ -875,31 +876,33 @@ def record_scan_forecasts(
     def _flush_batch(
         pending: list[dict[str, Any]],
         batch_writer,
-        single_writer,
         counter: str,
     ) -> None:
         if not pending:
             return
         try:
-            inserted = batch_writer(pending)
+            inserted = batch_writer(pending, live=not legacy_clock)
             stats[counter] += len(inserted)
+            stats["skipped_started"] += len(pending) - len(inserted)
         except (ValueError, TypeError):
             # Preserve per-record error accounting if one malformed legacy card
             # prevents a whole batch from passing its immutable-payload checks.
             for record in pending:
                 try:
-                    single_writer(**record)
-                    stats[counter] += 1
+                    if batch_writer([record], live=not legacy_clock):
+                        stats[counter] += 1
+                    else:
+                        stats["skipped_started"] += 1
                 except (ValueError, TypeError):
                     stats["invalid"] += 1
 
     _flush_batch(
         pending_main, ledger.record_predictions_batch,
-        ledger.record_prediction, "main_recorded",
+        "main_recorded",
     )
     _flush_batch(
         pending_joint_poisson, ledger.record_predictions_batch,
-        ledger.record_prediction, "joint_poisson_recorded",
+        "joint_poisson_recorded",
     )
     recorded_at = now if legacy_clock else datetime.now(timezone.utc)
     snapshots = [
@@ -916,11 +919,11 @@ def record_scan_forecasts(
         stats["market_snapshot_errors"] = len(snapshots)
     _flush_batch(
         pending_ai, ledger.record_predictions_batch,
-        ledger.record_prediction, "ai_recorded",
+        "ai_recorded",
     )
     _flush_batch(
         pending_market, market_ledger.record_recommendations_batch,
-        market_ledger.record_recommendation, "market_recorded",
+        "market_recorded",
     )
 
     # Keep calibration history isolated to the primary model. LLM forecasts
@@ -1403,10 +1406,11 @@ def compare_forecast_rows(rows: list[dict], *, verified_timing_only: bool = Fals
     ai = [r for r in rows if str(r.get("model_version") or "").startswith("independent-llm-")]
     settled_main = [r for r in main if r.get("result") in OUTCOMES]
     settled_ai = [r for r in ai if r.get("result") in OUTCOMES]
-    unverified_timing = sum(not row.get("timing_verified") for row in [*settled_main, *settled_ai])
+    from model.forecast_quality import verified_forecast
+    unverified_timing = sum(not verified_forecast(row) for row in [*settled_main, *settled_ai])
     if verified_timing_only:
-        settled_main = [r for r in settled_main if r.get("timing_verified")]
-        settled_ai = [r for r in settled_ai if r.get("timing_verified")]
+        settled_main = [r for r in settled_main if verified_forecast(r)]
+        settled_ai = [r for r in settled_ai if verified_forecast(r)]
     main_by_fixture: dict[str, list[dict]] = defaultdict(list)
     for row in settled_main:
         main_by_fixture[str(row.get("fixture_id") or "")].append(row)
@@ -1427,6 +1431,10 @@ def compare_forecast_rows(rows: list[dict], *, verified_timing_only: bool = Fals
             main_row = min(candidates, key=lambda r: abs(
                 _timestamp_distance(ai_at, str(r.get("forecast_at") or ""))
             ))
+            if verified_timing_only and any(
+                main_row[k] != ai_row[k] for k in ("kickoff_at", "result", "home_score", "away_score")
+            ):
+                continue
             pairs.append((main_row, ai_row))
         main_metrics = _metrics([p[0] for p in pairs])
         ai_metrics = _metrics([p[1] for p in pairs])

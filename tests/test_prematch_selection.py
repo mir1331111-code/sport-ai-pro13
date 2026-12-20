@@ -7,7 +7,7 @@ from streamlit.testing.v1 import AppTest
 
 from model.prematch_challenger import VERSION
 from model.prematch_selection import (
-    HIGH_FAVORITE_PROBABILITY, SELECTION_LABEL, TOP_MARKET_PROBABILITY, evaluate_live_selection, qualifying_favorite,
+    HIGH_FAVORITE_PROBABILITY, SELECTION_LABEL, TOP_MARKET_LABEL, TOP_MARKET_PROBABILITY, evaluate_live_selection, qualifying_favorite,
     verified_market_probabilities,
 )
 from ui.tabs.dashboard import _focus_fixtures, _preferred_board_forecast
@@ -19,7 +19,7 @@ ODDS = {"H": 1.15, "D": 7.5, "A": 14.0}
 
 
 class PrematchSelectionTests(unittest.TestCase):
-    def test_dashboard_uses_saved_catboost_when_a_current_market_is_unavailable(self):
+    def test_experimental_catboost_does_not_replace_baseline_without_a_current_market(self):
         card = {
             "fixture_id": "test", "kickoff_utc": KICKOFF.isoformat(),
             "home_team": "Arsenal", "away_team": "Liverpool", "div": "E0",
@@ -29,9 +29,9 @@ class PrematchSelectionTests(unittest.TestCase):
         }
         fixture, = _focus_fixtures([card], NOW).values()
         shown = _preferred_board_forecast(fixture, NOW)
-        self.assertEqual(shown["display_source"], "catboost")
-        self.assertAlmostEqual(shown["forecast"]["П1"], .56)
-        self.assertAlmostEqual(fixture["forecast"]["П1"], .62)
+        self.assertIs(shown, fixture)
+        self.assertAlmostEqual(shown["forecast"]["П1"], .62)
+        self.assertAlmostEqual(shown["card"]["challenger_forecast"]["probabilities"]["H"], .56)
         self.assertEqual(shown["model_for_audit"], {"H": .62, "D": .20, "A": .18})
         card["model_forecast_at"] = (NOW + timedelta(minutes=5)).isoformat()
         self.assertIs(_preferred_board_forecast(fixture, NOW), fixture)
@@ -116,8 +116,11 @@ class PrematchSelectionTests(unittest.TestCase):
             app.button_group(key="mc_match_filter").set_value("Топ").run()
             self.assertFalse(app.exception)
             top = app.dataframe[0].value
-            self.assertEqual(top[SELECTION_LABEL].tolist(), [fixture["selection_summary"], "—"])
-            self.assertAlmostEqual(top.iloc[0]["П1"], fixture["verified_forecast"]["П1"])
+            self.assertEqual(top[SELECTION_LABEL].tolist(), ["—"])
+            self.assertAlmostEqual(top.iloc[0]["П1"], .70)
+            app.button_group(key="mc_match_filter").set_value(TOP_MARKET_LABEL).run()
+            self.assertEqual(app.dataframe[0].value[SELECTION_LABEL].tolist(), [fixture["selection_summary"]])
+            self.assertAlmostEqual(app.dataframe[0].value.iloc[0]["П1"], fixture["verified_forecast"]["П1"])
             row_key = app.dataframe[0].proto.id.rsplit("-", 1)[-1]
             app.session_state[row_key] = {"selection": {"rows": [0], "columns": [], "cells": []}}
             app.run()
@@ -130,8 +133,8 @@ class PrematchSelectionTests(unittest.TestCase):
             self.assertEqual(app.dataframe[0].value[SELECTION_LABEL].tolist(), ["—"])
             app.button_group(key="mc_match_filter").set_value(SELECTION_LABEL).run()
             self.assertFalse(app.exception)
-            self.assertIn("лучшие прогнозы с историей команд", app.caption[-1].value)
-            self.assertEqual(app.dataframe[0].value["Фаворит"].tolist(), ["П1 · 70,0%"])
+            self.assertFalse(app.dataframe)
+            self.assertIn("от 75%", app.info[-1].value)
 
             near = {"П1": 1.50, "X": 4.0, "П2": 7.0}
             near_card = dict(card, market_odds=near, one_x_two_diagnostics={
@@ -141,6 +144,5 @@ class PrematchSelectionTests(unittest.TestCase):
             clock.now.return_value = NOW
             app.run()
             self.assertFalse(app.exception)
-            self.assertIn("Отбор 75% · 0", app.caption[-1].value)
-            self.assertIn("по свежим линиям без маржи", app.caption[-1].value)
-            self.assertEqual(app.dataframe[0].value["Фаворит"].tolist(), ["П1 · 62,9%"])
+            self.assertFalse(app.dataframe)
+            self.assertIn("от 75%", app.info[-1].value)

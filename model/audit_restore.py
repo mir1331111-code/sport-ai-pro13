@@ -163,6 +163,7 @@ def restore_audit_export_bytes(
         raise ValueError("unsupported audit archive schema version")
 
     forecasts = _require_list(payload, "forecasts")
+    board_forecasts = _require_list(payload, "board_forecasts")
     market_snapshots = _require_list(payload, "forecast_market_snapshots")
     market_forecasts = _require_list(payload, "market_forecasts")
     paper_bets = _require_list(payload, "paper_bets")
@@ -214,6 +215,11 @@ def restore_audit_export_bytes(
                     conn, "forecasts", FORECAST_FIELDS, forecast_rows,
                     json_fields=("probabilities_json", "entry_odds_json", "closing_odds_json", "challenger_json"),
                 )
+                board_count = _insert_rows(
+                    conn, "board_forecasts",
+                    ("id", "fixture_id", "kickoff_at", "model_version", "shown_at", "payload"),
+                    board_forecasts, json_fields=("payload",),
+                )
                 snapshot_count = _insert_rows(
                     conn, "forecast_market_snapshots", MARKET_SNAPSHOT_FIELDS, market_snapshots,
                     json_fields=("probabilities_json", "odds_json", "market_context_json"),
@@ -262,6 +268,7 @@ def restore_audit_export_bytes(
             "restored": True,
             "source_generated_at": payload.get("generated_at_utc"),
             "forecasts": forecast_count,
+            "board_forecasts": board_count,
             "forecast_market_snapshots": snapshot_count,
             "market_forecasts": market_count,
             "paper_bets": bet_count,

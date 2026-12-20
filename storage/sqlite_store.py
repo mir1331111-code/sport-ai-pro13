@@ -431,19 +431,26 @@ def load_app_state() -> dict | None:
 def save_app_state(data: dict, updated_at_ns: int, *, preserve_portfolio=False) -> dict:
     """Persist non-secret app state and preserve concurrent portfolio changes."""
     with _write_transaction() as conn:
-        current = _load_app_state(conn)
-        if preserve_portfolio and current:
-            data = dict(data)
-            for key in PORTFOLIO_FIELDS:
-                if key in current["data"]:
-                    data[key] = current["data"][key]
-            current_meta = current["data"].get("meta") or {}
-            if "initial_bank" in current_meta:
-                data["meta"] = {**(data.get("meta") or {}), "initial_bank": current_meta["initial_bank"]}
-            updated_at_ns = max(updated_at_ns, current["updated_at_ns"] + 1)
-        elif current and updated_at_ns <= current["updated_at_ns"]:
-            return current
-        return _write_app_state(conn, data, updated_at_ns)
+        return save_state_in_transaction(conn, data, updated_at_ns, preserve_portfolio=preserve_portfolio)
+
+
+def save_state_in_transaction(conn, data, updated_at_ns, *, preserve_portfolio):
+    """Update the app snapshot under the caller's SQLite write lock."""
+    if not conn.in_transaction:
+        raise RuntimeError("an open write transaction is required")
+    current = _load_app_state(conn)
+    if preserve_portfolio and current:
+        data = dict(data)
+        for key in PORTFOLIO_FIELDS:
+            if key in current["data"]:
+                data[key] = current["data"][key]
+        current_meta = current["data"].get("meta") or {}
+        if "initial_bank" in current_meta:
+            data["meta"] = {**(data.get("meta") or {}), "initial_bank": current_meta["initial_bank"]}
+        updated_at_ns = max(updated_at_ns, current["updated_at_ns"] + 1)
+    elif current and updated_at_ns <= current["updated_at_ns"]:
+        return current
+    return _write_app_state(conn, data, updated_at_ns)
 
 
 class PortfolioConflict(RuntimeError):
@@ -455,6 +462,7 @@ def add_portfolio_bets(fallback, candidates, *, event):
     from datetime import datetime
 
     from betting.risk import _same_fixture, size_bet
+    from betting.market_consensus import fresh_quote
     from data.fixture_time import app_timezone, fixture_kickoff_local
 
     with _write_transaction() as conn:
@@ -463,18 +471,24 @@ def add_portfolio_bets(fallback, candidates, *, event):
         bets = list(state.get("bets") or [])
         bank = float(state.get("bank") or 0)
         placed = []
+        snapshots = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='forecast_market_snapshots'"
+        ).fetchone()
         for candidate in candidates:
             now = datetime.now(app_timezone())
             kickoff = fixture_kickoff_local(candidate)
-            try:
-                received_at = datetime.fromisoformat(str(candidate.get("odds_received_at")))
-            except (TypeError, ValueError):
-                continue
-            if (
-                kickoff is None or kickoff <= now
-                or received_at.utcoffset() is None or received_at > now
+            if kickoff is None or kickoff <= now or not fresh_quote(
+                candidate.get("odds_received_at"), now, candidate.get("odds_provider_updated_at"),
             ):
                 continue
+            if snapshots and candidate.get("market") == "1X2" and candidate.get("forecast_key"):
+                # A line can change in another session between display and click.
+                latest = conn.execute(
+                    "SELECT MAX(odds_received_at) FROM forecast_market_snapshots WHERE forecast_key=?",
+                    (candidate["forecast_key"],),
+                ).fetchone()[0]
+                if latest and datetime.fromisoformat(latest) > datetime.fromisoformat(str(candidate["odds_received_at"])):
+                    continue
             if any(
                 bet.get("status") == "pending"
                 and bet.get("market") == candidate.get("market")

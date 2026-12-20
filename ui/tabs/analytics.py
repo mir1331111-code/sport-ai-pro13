@@ -190,6 +190,7 @@ def render_scan_history():
         "completed": "🟢 Завершено",
         "running": "🟠 Не завершено / статус не подтверждён",
         "failed": "🔴 Прервано",
+        "partial": "🟠 Неполное расписание",
     }
     summary = []
     for run in runs:
@@ -312,9 +313,9 @@ def render_learning_center():
     active_version = f"main-model-v{APP_VERSION}"
     try:
         ledger = ForecastLedger(DB_FILE)
-        metrics = ledger.metrics(model_version=active_version)
+        metrics = ledger.metrics(model_version=active_version, verified_only=True)
         rows = ledger.rows(settled_only=True, model_version=active_version)
-        market = MarketForecastLedger(DB_FILE).metrics(model_version=active_version)
+        market = MarketForecastLedger(DB_FILE).metrics(model_version=active_version, verified_only=True)
         learning = production_forecast_learning(ledger)
         learning_status = learning.status(as_of=datetime.now(timezone.utc))
         all_rows = ledger.rows()
@@ -323,7 +324,7 @@ def render_learning_center():
         return
     total_forecasts = sum(row["model_version"] == active_version for row in all_rows)
     settled_forecasts = int(metrics.get("n", 0) or 0)
-    pending_forecasts = max(0, total_forecasts - settled_forecasts)
+    pending_forecasts = total_forecasts - len(rows)
     a, b, c, d = st.columns(4)
     a.metric("Прогнозов текущей версии", total_forecasts)
     b.metric("Ожидают подтверждённого FT", pending_forecasts)
@@ -1360,9 +1361,9 @@ def render_model_lab(matrix_n=12):
     try:
         ledger = ForecastLedger(DB_FILE)
         active_version = f"main-model-v{APP_VERSION}"
-        metrics = ledger.metrics(model_version=active_version)
-        reliability = ledger.reliability_bins(bins=10, model_version=active_version)
-        market_metrics = MarketForecastLedger(DB_FILE).metrics(model_version=active_version)
+        metrics = ledger.metrics(model_version=active_version, verified_only=True)
+        reliability = ledger.reliability_bins(verified_only=True, bins=10, model_version=active_version)
+        market_metrics = MarketForecastLedger(DB_FILE).metrics(model_version=active_version, verified_only=True)
     except Exception as exc:
         st.error(f"Ошибка чтения модельного аудита: {type(exc).__name__}")
         return
@@ -1376,7 +1377,7 @@ def render_model_lab(matrix_n=12):
         st.caption("Журнал для проверки вклада составов временно недоступен.")
     n = int(metrics.get("n", 0) or 0)
     total_forecasts = len(all_forecasts)
-    pending_forecasts = max(0, total_forecasts - n)
+    pending_forecasts = sum(row.get("result") is None for row in all_forecasts)
     xg = metrics.get("xg_usage") or {}
     c1,c2,c3,c4 = st.columns(4)
     c1.metric("Всего pre-match прогнозов", total_forecasts)

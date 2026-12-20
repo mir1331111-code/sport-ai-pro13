@@ -176,3 +176,49 @@ def refresh_market_lines(ledger, cards, api_key, attempts, *, now, limit=4, cloc
         "checked": checked, "stored": ledger.record_market_snapshots(pending), "status": dict(status),
         "matches": sorted(details, key=lambda row: row["kickoff"]),
     }
+
+
+def active_value_cards(cards, now, db_path):
+    """Hide expired and superseded recommendations without rewriting archived scans."""
+    from betting.market_consensus import fresh_card_price
+    from model.forecast_ledger import ForecastLedger
+    import sqlite3
+
+    try:
+        updates = recent_refreshes(ForecastLedger(db_path), now)
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        updates = None
+
+    def current(card, best):
+        if not isinstance(best, (list, tuple)) or len(best) < 3:
+            return False
+        pick = best[1]
+        kickoff = fixture_kickoff_local(card)
+        if not kickoff or kickoff <= now or not fresh_card_price(card, pick, now):
+            return False
+        if pick not in PICKS:
+            return True
+        if updates is None or (card.get("market_odds") or {}).get(pick) != best[2]:
+            return False
+        update = updates.get(card.get("forecast_fixture_id") or card.get("fixture_id"))
+        return not newer_line(card, update, kickoff)
+
+    active = []
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        kept = {family: item for family, item in (card.get("best_by_market") or {}).items()
+                if isinstance(item, dict) and current(card, item.get("best"))}
+        view = {**card, "best_by_market": kept}
+        if not current(card, card.get("best")):
+            view.update(best=None, verdict={})
+        active.append(view)
+    return active
+
+
+def newer_line(card, update, kickoff):
+    if not update or update["kickoff"] != kickoff:
+        return False
+    provider = _observed_time(card.get("odds_provider_updated_at"))
+    receipt = _observed_time((card.get("odds_received_at_by_pick") or {}).get("П1"))
+    return provider is None or update["rank"] > (provider, receipt or provider)
