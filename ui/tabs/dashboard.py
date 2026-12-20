@@ -30,8 +30,10 @@ from betting.market_math import PRODUCTION_MODEL_WEIGHT, blend_probability, prop
 from data.context_data import fixture_row_key
 from data.fixture_merge import is_sstats_market_source
 from data.fixture_time import app_timezone, fixture_kickoff_local
+from data.sources import espn_matches
+from storage.scan_state import load_scan_schedule_snapshot, schedule_preview_rows
 from config import (
-    APP_VERSION, DB_FILE, LLM_PROVIDERS, MIN_FAVORITE_HISTORY,
+    APP_VERSION, DB_FILE, DEFAULT_SCAN_HORIZON_DAYS, LLM_PROVIDERS, MIN_FAVORITE_HISTORY,
     STRONG_FORECAST_MIN_PROB,
 )
 from betting.risk import MIN_BET_ODDS
@@ -1766,14 +1768,7 @@ def dashboard_schedule_diagnostics(
         league = str(card.get("league") or card.get("div") or "").strip()
         if selected_league and selected_league != "Все турниры" and league != selected_league:
             continue
-        identity = str(card.get("fixture_id") or "").strip()
-        if not identity:
-            identity = "|".join((
-                str(card.get("date_iso") or card.get("date") or "")[:10],
-                str(card.get("home_team") or card.get("home") or "").casefold(),
-                str(card.get("away_team") or card.get("away") or "").casefold(),
-            ))
-        identity = identity or match_name(card).casefold()
+        identity = _dashboard_fixture_identity(card)
         if identity in seen:
             continue
         seen.add(identity)
@@ -1920,7 +1915,7 @@ def _focus_fixtures(cards, now, refreshes=None):
         if use_refresh:
             card = {**card, **update["fields"]}
         model = None
-        if model_favorite(card):
+        if card.get("model_support_status") not in {"prior_only", "league_only"} and model_favorite(card):
             values = [float(card[key]) for key in ("p1", "px", "p2")]
             model = {pick: value / sum(values) for pick, value in zip(picks, values)}
         quotes = {
@@ -2817,6 +2812,90 @@ def refresh_live_data():
         st.rerun()
 
 
+def _request_dashboard_scan():
+    """Only an explicit click starts the scanner, once, on the next rerun."""
+    st.session_state["scanner_horizon_days_v6"] = DEFAULT_SCAN_HORIZON_DAYS
+    st.session_state["_scanner_autostart_next"] = True
+    st.session_state["_pending_terminal_navigation_v16"] = "🏟 Сканер матчей"
+
+
+@st.cache_data(ttl=120, max_entries=8, show_spinner=False)
+def _public_schedule(day):
+    results = []
+    matches = espn_matches(1, start_date=day, preview=True, request_results=results)
+    return matches, bool(results and all(results))
+
+
+def _preview_schedule(cards, now, *, saved_only=False):
+    """Offer fixtures without creating model results, odds or portfolio entries."""
+    saved = []
+    for card in cards:
+        kickoff = fixture_kickoff_local(card, timezone_name=getattr(now.tzinfo, "key", None))
+        if kickoff and kickoff > now:
+            saved.append((kickoff, match_name(card), card.get("league") or card.get("div") or ""))
+    if saved or saved_only:
+        return sorted(saved), "Карточки последнего скана"
+    try:
+        snapshot = load_scan_schedule_snapshot()
+        pending = schedule_preview_rows(snapshot, now=now)
+        if pending:
+            return [(kickoff, f"{row['home']} — {row['away']}", row["league"])
+                    for kickoff, row in pending], "Сохранённое расписание"
+    except (OSError, sqlite3.Error, TypeError, KeyError, ValueError):
+        pass
+
+    # Recheck kickoff after reading the cache. An old fixture must never return
+    # to the upcoming list just because the cache is still valid.
+    for offset in range(2):
+        matches, ok = _public_schedule(now.date() + timedelta(days=offset))
+        items = []
+        for row in matches:
+            kickoff = fixture_kickoff_local(row, timezone_name=getattr(now.tzinfo, "key", None))
+            if kickoff and kickoff > now and (kickoff.date() - now.date()).days in (0, 1):
+                items.append((kickoff, f"{row['HomeTeam']} — {row['AwayTeam']}", row.get("League") or ""))
+        if items or not ok:
+            return sorted(items), "ESPN" if items else None
+    return [], "ESPN"
+
+
+@st.fragment(run_every="5m")
+def _schedule_preview(cards, *, saved_only=False):
+    now = datetime.now(app_timezone())
+    with st.spinner("Проверяю расписание…"):
+        items, source = _preview_schedule(cards, now, saved_only=saved_only)
+    if items:
+        st.subheader(f"Ближайшие матчи · {len(items)}")
+        st.caption(f"{source} · время {now:%Z} · расписание без прогнозов и ставок")
+        st.dataframe([{"Начало": kickoff.strftime("%d.%m %H:%M"), "Матч": match,
+                       "Турнир": league if league != "Soccer" else "—"}
+                      for kickoff, match, league in items],
+                     hide_index=True, width="stretch", height=min(460, 40 + 36 * len(items)))
+    elif saved_only:
+        st.caption("Все игры этой группы уже начались.")
+    elif source:
+        st.info("В ближайшем расписании ESPN пока нет игр с подтверждённым временем начала.")
+    else:
+        st.warning("Не удалось получить расписание ESPN. Сканер также проверит другие источники.")
+
+
+def _empty_dashboard(data, cards, now):
+    counts = dashboard_schedule_diagnostics(cards, now=now)
+    if dashboard_needs_fresh_schedule(counts):
+        st.info(f"Все матчи прошлого скана уже начались или завершились. Всего в скане — {counts['total']}.")
+    elif counts["total"]:
+        st.info(f"В скане {counts['total']} матчей. Уже начались — {counts['already_started']}, "
+                f"без времени начала — {counts['missing_kickoff']}, впереди без прогноза — {counts['in_period']}.")
+    else:
+        st.info("Сохранённых прогнозов на ближайшие матчи пока нет.")
+    completed = _observed_time((data.get("scan_meta") or {}).get("scan_completed_at"))
+    if completed and not data.get("scan_failure"):
+        st.caption(f"Последнее обновление прогноза · {completed.astimezone(now.tzinfo):%d.%m.%Y %H:%M %Z}")
+    st.button("Обновить матчи и прогнозы", key="mc_scan_now", type="primary",
+              on_click=_request_dashboard_scan, disabled=bool(st.session_state.get("_scan_in_progress")))
+    st.caption(f"Скан на {DEFAULT_SCAN_HORIZON_DAYS} дня с настроенными API. Автодобавление в портфель отключено.")
+    _schedule_preview(cards)
+
+
 def render(matrix_n=12, *, best_only=False):
     data = st.session_state.get("data") or {}
     cards = [card for card in (data.get("cards") or []) if isinstance(card, dict)]
@@ -2853,8 +2932,15 @@ def render(matrix_n=12, *, best_only=False):
             st.caption(f"Показаны данные от {previous.astimezone(now.tzinfo):%d.%m.%Y %H:%M %Z}")
     if fixtures:
         _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, best_only=best_only)
+        if not best_only:
+            upcoming = [card for card in cards if _dashboard_fixture_identity(card) not in fixtures
+                        and (kickoff := fixture_kickoff_local(card)) and kickoff > now]
+            if upcoming:
+                with st.expander(f"Расписание без прогноза · {len(upcoming)}"):
+                    st.caption("Для этих матчей пока недостаточно данных о командах или линии 1X2.")
+                    _schedule_preview(upcoming, saved_only=True)
     else:
-        st.info("Предстоящих матчей с прогнозом пока нет. Расписание обновляется в разделе «Сканер матчей».")
+        _empty_dashboard(data, cards, now)
 
 
 def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_only=False):

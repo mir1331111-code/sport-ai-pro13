@@ -16,6 +16,38 @@ class _Response:
 
 class SourceOptimizationTests(unittest.TestCase):
 
+    @patch("data.sources.cache_get", return_value=None)
+    @patch("data.sources.cache_put")
+    @patch("data.sources._public_get")
+    def test_espn_all_soccer_resolves_competition_and_skips_unavailable_games(self, get, *_):
+        comp = {"competitors": [{"team": {"displayName": "A"}, "homeAway": "home"},
+                                {"team": {"displayName": "B"}, "homeAway": "away"}]}
+        event = {"id": 42, "date": "2026-12-20T14:00Z", "uid": "s:600~l:700~e:42",
+                 "status": {"type": {"state": "pre", "name": "STATUS_SCHEDULED"}},
+                 "competitions": [comp]}
+        get.return_value = _Response({"events": [
+            event, dict(event, competitions=[dict(comp, timeValid=False)]),
+            dict(event, status={"type": {"name": "STATUS_POSTPONED", "state": "pre"}}),
+            dict(event, status={"type": {"state": "in"}}),
+        ]})
+        status = []
+        rows = sources.espn_matches(1, preview=True, request_results=status)
+        self.assertEqual(status, [True])
+        self.assertEqual([row["Div"] for row in rows], ["E0"])
+        self.assertEqual(rows[0]["kickoff_utc"], event["date"])
+        self.assertTrue(get.call_args.kwargs["fast"])
+
+    @patch("data.sources.cache_get", return_value=None)
+    @patch("data.sources.cache_put")
+    @patch("data.sources._public_get")
+    def test_sportsdb_uses_utc_date_and_time_not_host_clock(self, get, *_):
+        event = {"idEvent": 1, "dateEvent": "2026-12-20", "strTime": "17:00:00",
+                 "strTimestamp": "2026-12-20T17:00:00", "strTimeLocal": "18:00:00",
+                 "strHomeTeam": "A", "strAwayTeam": "B", "strStatus": "NS"}
+        get.return_value = _Response({"events": [event, dict(event, strStatus="FT")]})
+        rows = sources.tsdb_matches(1)
+        self.assertEqual([row["kickoff_utc"] for row in rows], ["2026-12-20T17:00:00Z"])
+
     @patch("data.sources.cache_get", side_effect=[None, None])
     @patch("data.sources.cache_put")
     @patch("data.sources._sess.get")
@@ -118,7 +150,7 @@ class SourceOptimizationTests(unittest.TestCase):
         self.assertEqual(rows[0]["away_team_tsdb_id"], "133602")
         self.assertIn("/api/v1/json/123/eventsday.php", get_mock.call_args.args[0])
         self.assertTrue(any(
-            call.args[0].startswith("tsdb_day_v14_")
+            call.args[0].startswith("tsdb_day_v15_")
             for call in _cache_put.call_args_list
         ))
 

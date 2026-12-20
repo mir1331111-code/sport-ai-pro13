@@ -25,6 +25,9 @@ from datetime import date as dt_date, datetime, time as dt_time, timedelta, time
 
 import streamlit as st
 
+# Resolve routing for public feeds before clearing proxies for private clients.
+import data.public_http  # noqa: F401
+
 if os.environ.get("NEURO_KEEP_PROXY") != "1":
     for _k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
                "ALL_PROXY", "all_proxy", "FTP_PROXY", "ftp_proxy"]:
@@ -944,6 +947,7 @@ with st.sidebar:
         _backup_label = "Резервная копия · ошибка / нет подтверждения"
     else:
         _backup_label = "Резервная копия · проверка ещё не выполнена"
+    _schedule_counts = dashboard.dashboard_schedule_diagnostics(D.get("cards") or [])
     _model_health_label = {
         "OK": "Портфель · контроль в норме",
         "ATTENTION": "Портфель · требуется внимание",
@@ -952,7 +956,7 @@ with st.sidebar:
     st.markdown(
         "<div class='neo-side-status'><div class='neo-side-status-head'>"
         "<i class='neo-side-status-dot'></i> Система активна</div>"
-        f"<small>{_model_health_label}<br/>Матчей в скане: {len(D.get('cards') or [])}"
+        f"<small>{_model_health_label}<br/>Впереди в скане: {_schedule_counts['in_period']} из {_schedule_counts['total']}"
         f"<br/>{_backup_label}<br/>Устаревших ставок: {stale_count}"
         f"<br/>Версия: {APP_VERSION} · сборка: {APP_BUILD_ID}</small></div>",
         unsafe_allow_html=True,

@@ -343,6 +343,10 @@ def _valid_probabilities(values: dict[str, Any]) -> dict[str, float] | None:
     total = sum(result.values())
     if total <= 0:
         return None
+    # Keep the exact vector seen by the calibration preview when the only
+    # discrepancy is floating-point summation at machine precision.
+    if abs(total - 1.0) <= 1e-15:
+        return result
     return {key: value / total for key, value in result.items()}
 
 

@@ -1,6 +1,6 @@
 """Live fixture feeds, historical results and team logos. SStats supplies all live prices."""
 from __future__ import annotations
-import csv, io, re, logging, hashlib, math
+import csv, io, re, logging, hashlib, math, os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -13,8 +13,10 @@ try:
 except Exception:
     _HAS_RETRY = False
 
-from config import (CACHE_TTL, FOOTBALL_DATA_ORG_HOST,
+from config import (CACHE_TTL, DIV_NAMES, FOOTBALL_DATA_ORG_HOST,
                     DIV_TO_FDORG, FDORG_TO_DIV)
+from data.fixture_time import app_timezone
+from data.public_http import public_proxies
 from security import cache_get, cache_put
 from storage import usage
 
@@ -474,7 +476,7 @@ def load_seasonal(
         return cached if isinstance(cached, list) else []
     url = f"https://www.football-data.co.uk/mmz4281/{season}/{div}.csv"
     try:
-        r = _sess.get(url, timeout=25, proxies=NO_PROXY)
+        r = _public_get(url, params=None, timeout=25)
         if r.status_code != 200 or not r.content:
             return []
         text = r.content.decode("utf-8", errors="ignore").lstrip("\ufeff")
@@ -618,6 +620,18 @@ def _tsdb_league_meta(league_name: str):
     return (div, "club", False, False)
 
 
+def _public_get(url, *, params, timeout, fast=False):
+    """Allow a host proxy only for public fixtures and venues, without account credentials."""
+    proxies = public_proxies(url)
+    verify = os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("CURL_CA_BUNDLE") or True
+    if fast:
+        # Keep the dashboard independent of the full scanner's retry policy.
+        with requests.Session() as session:
+            session.trust_env = False
+            return session.get(url, params=params, timeout=(2, 4), proxies=proxies, verify=verify)
+    return _sess.get(url, params=params, timeout=timeout, proxies=proxies, verify=verify)
+
+
 def _tsdb_venue_metadata(venue_id: str, logs=None) -> dict:
     """Return venue name and its own stadium image, cached to avoid repeat requests."""
     venue_id = str(venue_id or "").strip()
@@ -628,9 +642,9 @@ def _tsdb_venue_metadata(venue_id: str, logs=None) -> dict:
     if isinstance(cached, dict):
         return cached
     try:
-        response = _sess.get(
+        response = _public_get(
             "https://www.thesportsdb.com/api/v1/json/123/lookupvenue.php",
-            params={"id": venue_id}, timeout=(3, 6), proxies=NO_PROXY,
+            params={"id": venue_id}, timeout=(3, 6),
         )
         if response.status_code != 200:
             return {}
@@ -677,7 +691,7 @@ def _tsdb_kickoff_utc(value) -> str:
 
 def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None = None) -> list:
     """Сбор матчей из TheSportsDB на N дней вперёд."""
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today = datetime.now(app_timezone()).date()
     out = []
     total_days = min(max(1, int(days)), 14)
     venue_lookup_budget = 6
@@ -687,7 +701,7 @@ def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None
         dstr = d.strftime("%Y-%m-%d")
         if request_results is not None:
             request_results.append(False)
-        ck = f"tsdb_day_v14_{dstr}"
+        ck = f"tsdb_day_v15_{dstr}"
         cached = cache_get(ck, 1800)
         if cached is not None:
             if isinstance(cached, list):
@@ -698,10 +712,10 @@ def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None
                     logs.append(f"TSDB {dstr}: {len(cached)} (cached)")
             continue
         try:
-            r = _sess.get(
+            r = _public_get(
                 "https://www.thesportsdb.com/api/v1/json/123/eventsday.php",
                 params={"d": dstr, "s": "Soccer"},
-                timeout=15, proxies=NO_PROXY)
+                timeout=(3, 6))
             if r.status_code != 200:
                 if logs:
                     logs.append(f"TSDB {dstr}: HTTP {r.status_code}")
@@ -716,6 +730,10 @@ def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None
             rows = []
             for e in ev:
                 if not isinstance(e, dict):
+                    continue
+                if str(e.get("strStatus") or "").upper() in {
+                    "FT", "AET", "PEN", "PST", "CANC", "ABD", "SUSP", "POSTPONED", "CANCELLED",
+                }:
                     continue
                 h = e.get("strHomeTeam")
                 a = e.get("strAwayTeam")
@@ -738,7 +756,11 @@ def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None
                     "League": league,
                     "Date": (e.get("dateEvent") or "")[:10],
                     "Time": (e.get("strTime") or "")[:5],
-                    "kickoff_utc": _tsdb_kickoff_utc(e.get("strTimestamp")),
+                    # dateEvent and strTime are the UTC pair. The separate
+                    # dateEventLocal / strTimeLocal fields refer to the venue.
+                    "kickoff_utc": _tsdb_kickoff_utc(e.get("strTimestamp")) or _tsdb_kickoff_utc(
+                        f"{e.get('dateEvent')}T{e.get('strTime')}Z"
+                    ),
                     "HomeTeam": h,
                     "AwayTeam": a,
                     "fixture_id": e.get("idEvent"),
@@ -795,15 +817,25 @@ _ESPN_DIVS = {
     "uefa.europa": "EL", "uefa.europa.conf": "EC",
 }
 
-def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = None) -> list:
+# The all-competitions feed often exposes the league only in s:600~l:<id>~e:<id>.
+# These IDs come from each competition's own ESPN scoreboard.
+_ESPN_LEAGUE_SLUGS = {
+    "700": "eng.1", "710": "fra.1", "720": "ger.1", "730": "ita.1", "740": "esp.1",
+    "3914": "eng.2", "3921": "esp.2", "3931": "ita.2", "3927": "ger.2", "3926": "fra.2",
+    "775": "uefa.champions", "776": "uefa.europa", "20296": "uefa.europa.conf",
+}
+
+
+def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = None,
+                 start_date=None, preview=False) -> list:
     out = []
-    start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    start = start_date or datetime.now(app_timezone()).date()
     for i in range(max(1, min(int(days), 14))):
         d = start + timedelta(days=i)
         dstr = d.strftime("%Y%m%d")
         if request_results is not None:
             request_results.append(False)
-        ck = f"espn_soccer_v5_{dstr}"
+        ck = f"espn_soccer_v8_{dstr}"
         cached = cache_get(ck, 900)
         if cached is not None:
             if isinstance(cached, list):
@@ -814,9 +846,9 @@ def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = N
                     logs.append(f"ESPN {dstr}: {len(cached)} (cached)")
             continue
         try:
-            r = _sess.get(
+            r = _public_get(
                 "https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard",
-                params={"dates": dstr}, timeout=15, proxies=NO_PROXY,
+                params={"dates": dstr}, timeout=(3, 6), fast=preview,
             )
             if r.status_code != 200:
                 if logs:
@@ -828,6 +860,11 @@ def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = N
             rows = []
             for event in payload.get("events") or []:
                 comp = (event.get("competitions") or [{}])[0]
+                status = (event.get("status") or comp.get("status") or {}).get("type") or {}
+                if (status.get("state") not in (None, "pre") or status.get("completed")
+                        or status.get("name") not in (None, "STATUS_SCHEDULED")
+                        or comp.get("timeValid") is False):
+                    continue
                 competitors = comp.get("competitors") or []
                 if len(competitors) < 2:
                     continue
@@ -838,8 +875,15 @@ def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = N
                 if not hn or not an:
                     continue
                 league_obj = event.get("league") or {}
-                league = league_obj.get("name") or league_obj.get("abbreviation") or "Soccer"
-                slug = str(league_obj.get("slug") or "")
+                uid = re.match(r"^s:600~l:(\d+)~", str(event.get("uid") or ""))
+                slug = str(league_obj.get("slug") or (_ESPN_LEAGUE_SLUGS.get(uid[1]) if uid else "") or "")
+                season = str((event.get("season") or {}).get("slug") or "")
+                season_name = ""
+                if re.match(r"^\d{4}-", season):
+                    season_name = re.sub(r"^\d{4}(?:-\d{2})?-", "", season).replace("-", " ")
+                division_name = DIV_NAMES.get(_ESPN_DIVS.get(slug), "").partition(" ")[2]
+                league = (league_obj.get("name") or league_obj.get("abbreviation")
+                          or division_name or season_name.title() or "Soccer")
                 # Fail closed on contaminated/stale non-soccer ESPN payloads.
                 sport_obj = event.get("sport") or {}
                 sport_name = str(sport_obj.get("name") or sport_obj.get("slug") or "").lower()
@@ -1214,11 +1258,10 @@ def team_badge_url_by_id(team_id: str | int, logs=None) -> Optional[str]:
         return None
 
     try:
-        response = _sess.get(
+        response = _public_get(
             _TSDB_TEAM_LOOKUP_URL,
             params={"id": requested_id},
             timeout=(3, 8),
-            proxies=NO_PROXY,
         )
         if response.status_code != 200:
             note(f"lookupteam HTTP {response.status_code}; повторный запрос не блокируется кэшем")

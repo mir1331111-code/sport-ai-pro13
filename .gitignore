@@ -15,6 +15,7 @@ neuro.db
 *.pkl.gz
 .cache/
 cache/
+neuro_cache/
 __pycache__/
 *.py[cod]
 .pytest_cache/

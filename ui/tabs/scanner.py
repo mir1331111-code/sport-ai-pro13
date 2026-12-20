@@ -1917,7 +1917,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                 key="scanner_auto_add_qualified_v4",
                 help="Добавляются только прогнозы с реальными коэффициентами, прошедшие value-фильтры. Реальные ставки не размещаются.",
             )
-    auto_add = st.session_state.get("scanner_auto_add_qualified_v4", False)
+    auto_add = not dashboard_auto_start and st.session_state.get("scanner_auto_add_qualified_v4", False)
 
     if not scan:
         fn = D.get("funnel")
