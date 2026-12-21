@@ -1,4 +1,4 @@
-"""Paired pre-match comparison for the joint Poisson experiment."""
+"""Paired pre-match comparisons for parallel 1X2 estimators."""
 from model.forecast_quality import verified_forecast
 from model.independent_forecasts import _observed_time
 from model.joint_poisson import JOINT_POISSON_VERSION
@@ -6,8 +6,12 @@ from model.prematch_calibration import MIN_EVALUATION_DAYS, MIN_EVALUATION_MATCH
 from model.walk_forward import _metrics, _paired_differences
 
 
-def evaluate_joint_poisson(ledger, main_version):
-    candidates = ledger.rows(model_version=JOINT_POISSON_VERSION)
+def evaluate_joint_poisson(ledger, main_version, *, as_of=None):
+    return evaluate_candidate(ledger, main_version, JOINT_POISSON_VERSION, as_of=as_of)
+
+
+def evaluate_candidate(ledger, main_version, candidate_version, *, as_of=None):
+    candidates = ledger.rows(model_version=candidate_version)
     originals = {row["fixture_id"]: row for row in ledger.rows(model_version=main_version)} if candidates else {}
     groups = {"all": ([], []), "balanced": ([], [])}
     recorded = 0
@@ -26,7 +30,10 @@ def evaluate_joint_poisson(ledger, main_version):
         ):
             continue
         recorded += 1
-        if not verified_forecast(baseline) or not verified_forecast(candidate):
+        base_ft, candidate_ft = verified_forecast(baseline), verified_forecast(candidate)
+        if not base_ft or not candidate_ft:
+            continue
+        if as_of is not None and max(base_ft[3], candidate_ft[3]) > as_of:
             continue
         if (baseline["result"], baseline["home_score"], baseline["away_score"]) != (
             candidate["result"], candidate["home_score"], candidate["away_score"],

@@ -16,6 +16,18 @@ class _Response:
 
 class SourceOptimizationTests(unittest.TestCase):
 
+    @patch("data.sources.cache_get", side_effect=[None, None, [{"fixture_id": "cached"}]])
+    @patch("data.sources._sess.get", return_value=Mock(status_code=429))
+    def test_tsdb_rate_limit_keeps_cached_days_without_blocking_other_feeds(self, get, _cache):
+        attempts = []
+        matches = sources.tsdb_matches(3, request_results=attempts)
+        self.assertEqual(matches, [{"fixture_id": "cached"}])
+        self.assertEqual(attempts, [False, False, True])
+        get.assert_called_once()
+        adapter = sources._sess.get_adapter(get.call_args.args[0])
+        self.assertEqual(adapter.max_retries.total, 0)
+
+
     @patch("data.sources.cache_get", return_value=None)
     @patch("data.sources.cache_put")
     @patch("data.sources._public_get")

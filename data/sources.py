@@ -1,6 +1,6 @@
 """Live fixture feeds, historical results and team logos. SStats supplies all live prices."""
 from __future__ import annotations
-import csv, io, re, logging, hashlib, math, os
+import csv, io, re, logging, hashlib, math
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -16,7 +16,8 @@ except Exception:
 from config import (CACHE_TTL, DIV_NAMES, FOOTBALL_DATA_ORG_HOST,
                     DIV_TO_FDORG, FDORG_TO_DIV)
 from data.fixture_time import app_timezone
-from data.public_http import public_proxies
+from data.score_status import espn_result_status
+from data.public_http import public_ca_bundle, public_proxies
 from security import cache_get, cache_put
 from storage import usage
 
@@ -78,6 +79,9 @@ def _session() -> requests.Session:
         ad = HTTPAdapter(max_retries=r, pool_connections=20, pool_maxsize=20)
         s.mount("https://", ad)
         s.mount("http://", ad)
+        # A rate-limited public feed must not block independent schedule providers.
+        for host in ("www.thesportsdb.com", "site.api.espn.com"):
+            s.mount(f"https://{host}/", HTTPAdapter(max_retries=0))
     s.headers.update({"User-Agent": "Mozilla/5.0 Chrome/120.0"})
     s.trust_env = False
     s.proxies = {"http": None, "https": None}
@@ -623,7 +627,7 @@ def _tsdb_league_meta(league_name: str):
 def _public_get(url, *, params, timeout, fast=False):
     """Allow a host proxy only for public fixtures and venues, without account credentials."""
     proxies = public_proxies(url)
-    verify = os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("CURL_CA_BUNDLE") or True
+    verify = public_ca_bundle()
     if fast:
         # Keep the dashboard independent of the full scanner's retry policy.
         with requests.Session() as session:
@@ -695,6 +699,7 @@ def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None
     out = []
     total_days = min(max(1, int(days)), 14)
     venue_lookup_budget = 6
+    rate_limited = False
 
     for off in range(total_days):
         d = today + timedelta(days=off)
@@ -711,13 +716,16 @@ def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None
                 if logs:
                     logs.append(f"TSDB {dstr}: {len(cached)} (cached)")
             continue
+        if rate_limited:
+            continue
         try:
             r = _public_get(
                 "https://www.thesportsdb.com/api/v1/json/123/eventsday.php",
                 params={"d": dstr, "s": "Soccer"},
                 timeout=(3, 6))
             if r.status_code != 200:
-                if logs:
+                rate_limited = r.status_code == 429
+                if logs is not None:
                     logs.append(f"TSDB {dstr}: HTTP {r.status_code}")
                 continue
             payload = r.json()
@@ -835,7 +843,7 @@ def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = N
         dstr = d.strftime("%Y%m%d")
         if request_results is not None:
             request_results.append(False)
-        ck = f"espn_soccer_v8_{dstr}"
+        ck = f"espn_soccer_v9_{dstr}"
         cached = cache_get(ck, 900)
         if cached is not None:
             if isinstance(cached, list):
@@ -848,7 +856,7 @@ def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = N
         try:
             r = _public_get(
                 "https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard",
-                params={"dates": dstr}, timeout=(3, 6), fast=preview,
+                params={"dates": dstr, "limit": 500}, timeout=(3, 6), fast=preview,
             )
             if r.status_code != 200:
                 if logs:
@@ -908,6 +916,9 @@ def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = N
                     mapped_div if (mapped_women or mapped_national)
                     else _ESPN_DIVS.get(slug, mapped_div)
                 )
+                # ESPN shortens this name to a generic word in the Spanish top flight.
+                if div_code == "SP1":
+                    hn, an = ("Deportivo La Coruña" if name == "Deportivo" else name for name in (hn, an))
                 rows.append({
                     "Div": div_code,
                     "League": league, "competition": slug,
@@ -943,9 +954,9 @@ def tsdb_match_result(match_id, logs=None) -> Optional[dict]:
     if cached is not None:
         return cached or None
     try:
-        r = _sess.get(
+        r = _public_get(
             "https://www.thesportsdb.com/api/v1/json/123/lookupevent.php",
-            params={"id": str(match_id)}, timeout=15, proxies=NO_PROXY,
+            params={"id": str(match_id)}, timeout=15,
         )
         if r.status_code != 200:
             return None
@@ -975,29 +986,6 @@ def tsdb_match_result(match_id, logs=None) -> Optional[dict]:
         return None
 
 
-def _source_espn_non_regulation_status(status_type: dict) -> bool:
-    """Recognize ESPN extra-time and shootout states in event-ID lookups."""
-    if not isinstance(status_type, dict):
-        return False
-    try:
-        status_id = int(str(status_type.get("id") or "").strip())
-    except (TypeError, ValueError, OverflowError):
-        status_id = None
-    if status_id in {44, 45, 46, 47, 48, 49}:
-        return True
-    details = " ".join(
-        str(status_type.get(field) or "")
-        for field in (
-            "name", "description", "detail", "shortDetail", "abbreviation", "text",
-        )
-    ).casefold()
-    return any(token in details for token in (
-        "aet", "after extra", "extra time", "after golden",
-        "after penalty", "after penalties", "penalty shootout",
-        "penalties", "shootout", "ft-pens", "ft pens",
-    ))
-
-
 def espn_match_result(fixture_id, date_iso="", logs=None) -> Optional[dict]:
     """Find an ESPN score by event ID without confusing ET/shootouts with 90-min FT."""
     event_id = str(fixture_id or "")
@@ -1005,8 +993,8 @@ def espn_match_result(fixture_id, date_iso="", logs=None) -> Optional[dict]:
         event_id = event_id.split(":", 1)[1]
     if not event_id:
         return None
-    # v3 invalidates v2 entries that labeled every completed event as FT.
-    ck = f"espn_result_v3_{event_id}"
+    # Only explicitly recognized final statuses can settle a prediction.
+    ck = f"espn_result_v4_{event_id}"
     cached = cache_get(ck, 86400)
     if cached is not None:
         return cached or None
@@ -1021,9 +1009,9 @@ def espn_match_result(fixture_id, date_iso="", logs=None) -> Optional[dict]:
         dates = [datetime.now().strftime("%Y%m%d")]
     try:
         for day_text in dates:
-            response = _sess.get(
+            response = _public_get(
                 "https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard",
-                params={"dates": day_text}, timeout=15, proxies=NO_PROXY,
+                params={"dates": day_text, "limit": 500}, timeout=15,
             )
             if response.status_code != 200:
                 continue
@@ -1042,9 +1030,9 @@ def espn_match_result(fixture_id, date_iso="", logs=None) -> Optional[dict]:
                 home_score, away_score = home.get("score"), away.get("score")
                 if home_score is None or away_score is None:
                     return None
-                result_status = (
-                    "AET" if _source_espn_non_regulation_status(status) else "FT"
-                )
+                result_status = espn_result_status(status)
+                if not result_status:
+                    return None
                 result = {
                     "home": int(float(home_score)),
                     "away": int(float(away_score)),

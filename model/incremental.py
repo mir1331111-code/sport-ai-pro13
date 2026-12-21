@@ -13,6 +13,7 @@ from typing import Any
 
 from config import APP_VERSION, DATA_VERSION
 from model.engine import _norm, _row_xg_pair
+from model.holdout import TOP_FIVE_LEAGUES
 from model.training import _parse_match_date, prepare_completed_training_rows, train_engine_chronologically
 
 _STABLE_SCHEMA = "neuro-engine-stable-v2"
@@ -44,8 +45,23 @@ def training_manifest(rows: list[dict]) -> list[tuple[str, str]]:
     return sorted(_manifest_entry(item) for item in rows)
 
 
+def _comparison_rows(rows):
+    """Keep the minimal completed-game fields needed by the other 1X2 estimators."""
+    for item in rows:
+        if item["league"] not in TOP_FIVE_LEAGUES:
+            continue
+        row = item["row"]
+        yield {
+            "Div": item["league"], "Date": item["match_date"].date(),
+            "HomeTeam": item["home"], "AwayTeam": item["away"],
+            "FTHG": item["home_goals"], "FTAG": item["away_goals"],
+            **{k: row[k] for k in ("AvgH", "AvgD", "AvgA") if k in row},
+        }
+
+
 def record_training_manifest(engine: Any, rows: list[dict]) -> None:
     manifest = training_manifest(rows)
+    engine.comparison_rows = list(_comparison_rows(rows))
     engine._incremental_manifest = manifest
     engine._incremental_cutoff = max((entry[0] for entry in manifest), default=None)
 
@@ -158,6 +174,7 @@ def append_recent_training_rows(engine: Any, rows: list[dict]) -> None:
     train_engine_chronologically(
         engine, engine.match_stats, rows, processed_offset=before, total_count=before + len(rows),
     )
+    engine.comparison_rows = [*getattr(engine, "comparison_rows", []), *_comparison_rows(rows)]
     manifest = sorted([*engine._incremental_manifest, *training_manifest(rows)])
     engine._incremental_manifest = manifest
     engine._incremental_cutoff = manifest[-1][0]

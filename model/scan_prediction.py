@@ -1,5 +1,32 @@
 """Calculate scanner predictions without requiring a Streamlit context."""
 import logging
+from itertools import chain
+
+from model.joint_poisson import JointPoisson
+from model.team_ratings import TeamRatings
+
+
+def comparison_models(engine, custom_rows, *, as_of, divisions):
+    """Use the same trained archive on cold, cached and incremental starts."""
+    archive = getattr(engine, "comparison_rows", None)
+    if not isinstance(archive, (list, tuple)):
+        archive = ()
+    joint = JointPoisson(chain(archive, custom_rows or ()), as_of=as_of, divisions=divisions)
+    ratings = TeamRatings()
+    for row in archive:
+        if row["Div"] in divisions:
+            ratings.add(row)
+    return joint, ratings
+
+
+def rating_prediction(ratings, prediction, division, home, away, *, as_of):
+    if prediction.get("model_support_status") != "team_supported":
+        return None
+    try:
+        return ratings.predict(division, home, away, as_of=as_of)
+    except (ValueError, ArithmeticError, TypeError):
+        logging.getLogger(__name__).warning("Team ratings unavailable for %s", division)
+        return None
 
 
 def predict_fixture(engine, joint, home, away, division, match_date):

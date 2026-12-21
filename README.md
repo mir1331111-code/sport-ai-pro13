@@ -4,6 +4,8 @@ Football match probability forecasting with a Poisson/Dixon–Coles score model,
 
 [Проверка сканера, показанных прогнозов и сравнение шести вариантов 1X2](docs/SCAN_AUDIT.md)
 
+[Рейтинг команд для 1X2 и проверка на матчах пяти лиг](docs/TEAM_RATINGS.md)
+
 ## LLM provider routing and API-key trust
 
 LLM requests are sent directly from the app host to the endpoint shown for the selected provider over HTTPS. The app does **not** route user LLM API keys through an author-controlled proxy. The default Groq provider uses Groq's official OpenAI-compatible endpoint, `https://api.groq.com/openai/v1`; other providers use their configured provider endpoints. The selected provider receives the API key and prompt content, so review that provider's own terms and privacy policy before enabling it. Do not enter credentials for a provider unless you trust that provider.

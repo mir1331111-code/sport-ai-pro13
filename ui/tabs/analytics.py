@@ -25,7 +25,8 @@ from model.prematch_benchmark import (
     pooled_prematch_cohort, prematch_cohorts,
 )
 from model.prematch_challenger import archive_report, evaluate_live_challenger
-from model.joint_poisson_validation import evaluate_joint_poisson
+from model.joint_poisson_validation import evaluate_joint_poisson, evaluate_candidate
+from model.team_ratings import VERSION as RATING_VERSION
 from model.prematch_selection import (
     ARCHIVE_RESULTS, HIGH_FAVORITE_PROBABILITY, MIN_FAVORITE_PROBABILITY,
     TOP_MARKET_ARCHIVE, evaluate_live_selection,
@@ -1126,13 +1127,22 @@ def _render_prematch_benchmark(ledger, model_version):
     _render_calibration_experiment(all_leagues, selected_league)
 
 
-def _render_joint_poisson(ledger, model_version):
-    with st.expander("Модель Пуассона с учётом соперников · 1X2", expanded=True):
-        st.caption(
-            "Оценивает атаку и защиту команд по завершённым матчам с учётом соперников и давности игр. "
-            "Сканер записывает прогнозы для проверки параллельно с основной моделью."
-        )
-        report = evaluate_joint_poisson(ledger, model_version)
+def _render_parallel_model(ledger, model_version, *, rating=False):
+    title = "Рейтинг команд по прошлым линиям" if rating else "Модель Пуассона с учётом соперников"
+    with st.expander(f"{title} · 1X2", expanded=True):
+        if rating:
+            st.caption(
+                "Рейтинг учитывает линии предыдущих игр, соперников и преимущество своего поля. "
+                "В пяти ведущих лигах он может заменить обычный базовый прогноз на экране. "
+                "Для оценки Value и расчёта ставок используется прежняя модель."
+            )
+            report = evaluate_candidate(ledger, model_version, RATING_VERSION, as_of=datetime.now(timezone.utc))
+        else:
+            st.caption(
+                "Оценивает атаку и защиту команд по завершённым матчам с учётом соперников и давности игр. "
+                "Сканер записывает прогнозы для проверки параллельно с основной моделью."
+            )
+            report = evaluate_joint_poisson(ledger, model_version, as_of=datetime.now(timezone.utc))
         st.caption(f"Предматчевых пар в журнале · {report['recorded']}")
         if not report["all"]["matches"]:
             st.info("Сравнение появится после первых подтверждённых результатов.")
@@ -1142,7 +1152,7 @@ def _render_joint_poisson(ledger, model_version):
             data = report[group]
             if not data["matches"]:
                 continue
-            for key, model in (("baseline", "Основная модель"), ("candidate", "Пуассон с учётом соперников")):
+            for key, model in (("baseline", "Основная модель"), ("candidate", title)):
                 score = data["scores"][key]
                 comparison.append({
                     "Матчи": name, "Вариант": model, "События": data["matches"],
@@ -1352,7 +1362,8 @@ def render_model_lab(matrix_n=12):
     try:
         ledger = ForecastLedger(DB_FILE)
         model_version = f"main-model-v{APP_VERSION}"
-        _render_joint_poisson(ledger, model_version)
+        _render_parallel_model(ledger, model_version, rating=True)
+        _render_parallel_model(ledger, model_version)
         _render_challenger(ledger, model_version)
         _render_prematch_benchmark(ledger, model_version)
     except Exception as exc:

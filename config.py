@@ -4,8 +4,8 @@ import os
 
 APP_VERSION = "14.4.19"
 # Display-only deployment marker; deliberately excluded from model cache fingerprints.
-APP_BUILD_ID = "2026.12.20-live-schedule"
-DATA_VERSION = 18
+APP_BUILD_ID = "2026.12.21-team-ratings"
+DATA_VERSION = 19
 
 # The favorites panel targets seven forecasts when the schedule contains them.
 # Lower-history items remain forecast-only.

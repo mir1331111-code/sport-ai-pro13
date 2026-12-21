@@ -51,6 +51,7 @@ from model.independent_forecasts import (
 from model.opponent_form import live_opponent_form
 from model.prematch_challenger import display_model_weight
 from model.display_audit import record_board, display_source
+from model.team_ratings import saved_rating
 from model.prematch_refresh import PICKS as MARKET_PICKS, PROVIDER_BLOCKS, recent_refreshes, refresh_market_lines, newer_line
 from model.prematch_selection import (
     SELECTION_LABEL, TOP_MARKET_LABEL, TOP_MARKET_PROBABILITY, qualifying_favorite, verified_selection_line,
@@ -2053,7 +2054,14 @@ def _preferred_board_forecast(fixture, now):
                 **fixture, "forecast": {OUTCOME_LABELS[key]: calibrated[key] for key in OUTCOMES},
                 "forecast_model_weight": None, "display_source": "calibrated", "calculated_at": model_at,
             }
-    # Experimental scores stay available in the audit, never as an implicit fallback.
+    # Only replace a plain model estimate. Existing context, validated blends,
+    # promoted calibrations and current verified lines keep their own policies.
+    rating = saved_rating(card)
+    if rating and fixture.get("forecast_model_weight") is None:
+        return {
+            **fixture, "forecast": {OUTCOME_LABELS[key]: rating[key] for key in OUTCOMES},
+            "display_source": "rating", "calculated_at": model_at,
+        }
     return fixture
 
 
@@ -2091,7 +2099,7 @@ def _board_rows(fixtures, value_signals, now):
             "Начало": kickoff.strftime("%H:%M" if kickoff.date() == now.date() else "%d.%m %H:%M"),
             "Матч": match_name(card),
             "Прогноз": _board_favorite(fixture["forecast"]),
-            "Источник": {"market": "Рынок", "calibrated": "Калибровка",
+            "Источник": {"market": "Рынок", "calibrated": "Калибровка", "rating": "Рейтинг",
                          "context": "Контекст", "blend": "Смесь", "base": "Модель"}[display_source(fixture)],
             "Коэф.": quote["odds"] if quote else None,
             "Линия 1X2": " / ".join(
@@ -2222,7 +2230,7 @@ def _overview_metrics(rows, now):
     return (
         "<div class='mc-performance-shell'>"
         "<section class='mc-performance' aria-labelledby='mc-performance-title'>"
-        "<h2 id='mc-performance-title'>Статистика прогнозов <small>За всё время</small></h2>"
+        "<h2 id='mc-performance-title'>Статистика прогнозов <small>Базовая модель · за всё время</small></h2>"
         f"{cards}<details class='mc-performance-trend' open><summary>Точность по дням</summary>"
         f"{trend}</details></section></div>"
     )
@@ -2448,7 +2456,7 @@ def _overview_history(row_data, fixture):
     if time_labels:
         markup += f"<p class='mc-muted'>{' · '.join(time_labels)}</p>"
     if first and fixture.get("display_source"):
-        source = {"base": "базовая модель", "calibrated": "модель с поправкой", "market": "проверенная линия"}[
+        source = {"base": "базовая модель", "rating": "рейтинг команд", "calibrated": "модель с поправкой", "market": "проверенная линия"}[
             fixture["display_source"]
         ]
         markup += f"<p class='mc-muted'>Первый прогноз базовой модели · текущая оценка — {source}.</p>"
@@ -2477,6 +2485,11 @@ def _overview_history(row_data, fixture):
 
 
 def _overview_reliability(fixture, ledger_rows, league):
+    if fixture.get("display_source") == "rating":
+        return (
+            "<div class='mc-verdict mc-evidence'><span>Рейтинг учитывает силу соперников "
+            "и давность прошлых матчей. Линия текущей игры в расчёт не входит.</span></div>"
+        )
     model = fixture.get("model_for_audit")
     if not model:
         return ""
@@ -2516,6 +2529,7 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
     kind = (
         "Линия без маржи · отбор 75%" if fixture.get("selected_market_forecast") else
         "Проверенная линия без маржи" if fixture.get("display_source") == "market" else
+        "Рейтинг команд по линиям прошлых матчей" if fixture.get("display_source") == "rating" else
         "Модель с поправкой" if fixture.get("display_source") == "calibrated" else
         "Оценка по рынку" if fixture["market_only"] else
         "С составами и линией" if fixture.get("context_adjusted") and fixture.get("forecast_model_weight") is not None else

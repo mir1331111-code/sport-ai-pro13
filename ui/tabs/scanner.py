@@ -53,8 +53,8 @@ from model.context_model import (
 )
 from model.forecast_ledger import ForecastLedger
 from model.prematch_challenger import challenger_forecast
-from model.joint_poisson import JointPoisson
-from model.scan_prediction import predict_fixture
+from model.team_ratings import VERSION as RATING_VERSION
+from model.scan_prediction import comparison_models, predict_fixture, rating_prediction
 from model.prematch_refresh import active_value_cards
 from model.learning_service import production_forecast_learning
 from model.market_models import (
@@ -3464,8 +3464,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             )
 
         update_loader("🧠 Анализ матчей...", 0.80, logs)
-        joint_poisson = JointPoisson(
-            custom_historical_rows, as_of=scan_now.date(), divisions=set(scan_divisions),
+        joint_poisson, ratings = comparison_models(
+            engine, custom_historical_rows, as_of=scan_now.date(), divisions=set(scan_divisions),
         )
         scan_learning_service = None
         try:
@@ -3536,6 +3536,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             except Exception:
                 funnel_counts["skip"] += 1
                 continue
+            rating = rating_prediction(ratings, P, lg, h_en, a_en, as_of=scan_now.date())
             model_forecast_at = datetime.now(scan_timezone)
             if kickoff_local is not None and kickoff_local <= model_forecast_at:
                 date_filter_counts["past_kickoff"] += 1
@@ -4198,6 +4199,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 "raw_model_probabilities": raw_model_probabilities,
                 "challenger_forecast": challenger_forecast(P, lg, matrix_n=matrix_n),
                 "joint_poisson_forecast": joint_forecast,
+                "rating_forecast": rating,
+                "rating_version": RATING_VERSION if rating else None,
                 "model_forecast_at": model_forecast_at.isoformat(),
                 "market_forecast_at": datetime.now(scan_timezone).isoformat(),
                 "odds_received_at_by_pick": quote_received_at,
@@ -4690,6 +4693,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 "📚 Журнал прогнозов: "
                 f"модель +{tracked['main_recorded']}, ИИ +{tracked['ai_recorded']}, "
                 f"Пуассон +{tracked['joint_poisson_recorded']}, "
+                f"рейтинг команд +{tracked['rating_recorded']}, "
                 f"рынки +{tracked['market_recorded']}, "
                 f"предматчевые снимки 1X2 +{tracked['market_snapshots_recorded']}, "
                 f"ошибок записи снимков {tracked['market_snapshot_errors']}, "

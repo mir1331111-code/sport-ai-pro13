@@ -13,13 +13,14 @@ from model.forecast_ledger import OUTCOMES, _odds, _probabilities, _timestamp
 from model.forecast_quality import verified_forecast
 from model.independent_forecasts import _observed_time, structured_ai_probabilities
 from model.prematch_challenger import archived_challenger_probabilities
+from model.team_ratings import saved_rating
 
 BASE_VERSION = f"main-model-v{APP_VERSION}"
 PICKS = dict(zip(OUTCOMES, ("П1", "X", "П2")))
 NAMES = {
     "base": "Базовая модель", "display": "Прогноз на экране", "market": "Рынок без маржи",
     "joint": "Joint Poisson", "catboost": "CatBoost", "calibrated": "Модель с поправкой",
-    "ai": "Независимый ИИ",
+    "ai": "Независимый ИИ", "rating": "Рейтинг команд · прошлые линии",
 }
 
 
@@ -46,6 +47,7 @@ def _snapshot(fixture, now):
         for name, value in (
             ("base", fixture.get("model_for_audit")),
             ("joint", card.get("joint_poisson_forecast")),
+            ("rating", saved_rating(card)),
             ("catboost", archived_challenger_probabilities(card.get("challenger_forecast"))),
             ("calibrated", decision.get("probabilities") if calibrated else None),
         ):

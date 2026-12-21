@@ -472,6 +472,7 @@ class ScanLedger:
                 (card.get("main_forecast_key"), "main_1x2"),
                 (card.get("ai_forecast_key"), "independent_ai_1x2"),
                 (card.get("joint_poisson_forecast_key"), "joint_poisson_1x2"),
+                (card.get("rating_forecast_key"), "rating_1x2"),
             ]
             market_keys = dict(card.get("market_forecast_keys") or {})
             keys.extend(

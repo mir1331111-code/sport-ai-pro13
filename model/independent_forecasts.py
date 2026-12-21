@@ -634,10 +634,11 @@ def record_scan_forecasts(
 ) -> dict[str, int]:
     """Save one immutable pre-kickoff forecast per fixture/model; repeated scans are safe."""
     from model.joint_poisson import JOINT_POISSON_VERSION
+    from model.team_ratings import VERSION as RATING_VERSION, saved_rating
 
     stats = {
         "main_recorded": 0, "ai_recorded": 0, "market_recorded": 0,
-        "joint_poisson_recorded": 0,
+        "joint_poisson_recorded": 0, "rating_recorded": 0,
         "market_snapshots_recorded": 0, "market_snapshot_errors": 0,
         "learning_recorded": 0, "learning_promoted": 0, "learning_errors": 0,
         "prior_only_skipped": 0, "unsupported_history_skipped": 0,
@@ -669,6 +670,7 @@ def record_scan_forecasts(
     existing_market = market_ledger.keys()
     pending_main: list[dict[str, Any]] = []
     pending_joint_poisson: list[dict[str, Any]] = []
+    pending_ratings = []
     learning_previews = {}
     pending_ai: list[dict[str, Any]] = []
     pending_market: list[dict[str, Any]] = []
@@ -746,18 +748,18 @@ def record_scan_forecasts(
                     **common,
                 })
                 existing.add(key)
-                candidate = _valid_probabilities(card.get("joint_poisson_forecast"))
-                candidate_key = f"{fixture_id}|{JOINT_POISSON_VERSION}"
-                if candidate is not None and main_at is not None and now < kickoff and candidate_key not in existing:
-                    card["joint_poisson_forecast_key"] = candidate_key
-                    pending_joint_poisson.append({
-                        "forecast_key": candidate_key,
-                        "model_version": JOINT_POISSON_VERSION,
-                        "probabilities": candidate,
-                        "forecast_at": main_at,
-                        "timing_verified": True,
-                        "xg_used": False,
-                        **common,
+                for version, field, candidate, pending in (
+                    (JOINT_POISSON_VERSION, "joint_poisson_forecast_key",
+                     _valid_probabilities(card.get("joint_poisson_forecast")), pending_joint_poisson),
+                    (RATING_VERSION, "rating_forecast_key", saved_rating(card), pending_ratings),
+                ):
+                    candidate_key = f"{fixture_id}|{version}"
+                    if candidate is None or main_at is None or now >= kickoff or candidate_key in existing:
+                        continue
+                    card[field] = candidate_key
+                    pending.append({
+                        "forecast_key": candidate_key, "model_version": version, "probabilities": candidate,
+                        "forecast_at": main_at, "timing_verified": True, "xg_used": False, **common,
                     })
                     existing.add(candidate_key)
             if main_at is not None and now < kickoff:
@@ -908,6 +910,7 @@ def record_scan_forecasts(
         pending_joint_poisson, ledger.record_predictions_batch,
         "joint_poisson_recorded",
     )
+    _flush_batch(pending_ratings, ledger.record_predictions_batch, "rating_recorded")
     recorded_at = now if legacy_clock else datetime.now(timezone.utc)
     snapshots = [
         dict(record, recorded_at=recorded_at) for record in pending_snapshots
