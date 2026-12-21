@@ -4,8 +4,8 @@ import os
 
 APP_VERSION = "14.4.19"
 # Display-only deployment marker; deliberately excluded from model cache fingerprints.
-APP_BUILD_ID = "2026.12.21-team-ratings"
-DATA_VERSION = 19
+APP_BUILD_ID = "2026.12.21-verified-leagues"
+DATA_VERSION = 20
 
 # The favorites panel targets seven forecasts when the schedule contains them.
 # Lower-history items remain forecast-only.
@@ -169,6 +169,7 @@ NATIONAL_TEAM_LEAGUES = {
 
 DIV_NAMES = {
     "E0": "🏴󠁧󠁢󠁥󠁮󠁧󠁿 АПЛ", "E1": "🏴󠁧󠁢󠁥󠁮󠁧󠁿 Чемпионшип",
+    "E2": "🏴 Англия · Лига 1", "E3": "🏴 Англия · Лига 2",
     "D1": "🇩🇪 Бундеслига", "D2": "🇩🇪 2.Бундеслига",
     "I1": "🇮🇹 Серия A", "I2": "🇮🇹 Серия B",
     "SP1": "🇪🇸 Ла Лига", "SP2": "🇪🇸 Сегунда",

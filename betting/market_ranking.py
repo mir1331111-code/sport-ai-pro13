@@ -192,7 +192,8 @@ def market_forecast_summary(card: object, family: str) -> dict | None:
     summary["home_team_sample"] = home_sample
     summary["away_team_sample"] = away_sample
     summary["history_sufficient"] = (
-        home_sample >= MIN_FAVORITE_HISTORY
+        not card.get("model_history_stale")
+        and home_sample >= MIN_FAVORITE_HISTORY
         and away_sample >= MIN_FAVORITE_HISTORY
     )
     summary["strong_forecast"] = (

@@ -2609,6 +2609,10 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
         "partial_history": "Частичная история команд",
         "prior_only": "Средние по футболу",
     }.get(card.get("model_support_status"), "Поддержка модели не указана")
+    if card.get("last_league_result"):
+        support += " · по " + esc(str(card["last_league_result"]))
+    if card.get("model_history_stale"):
+        support = "Устаревшие данные · " + support
     goals, distribution = _overview_goals(card, home, away)
     details = _overview_panel(
         "details", "Основа прогноза",

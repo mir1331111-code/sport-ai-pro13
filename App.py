@@ -43,6 +43,7 @@ from llm.deep_analysis import check_provider_connection  # noqa: E402
 from storage import sqlite_store as db  # noqa: E402
 from storage import usage  # noqa: E402
 from storage.secret_store import load_local_secrets, save_local_secrets  # noqa: E402
+from ui.backup_status import backup_label
 from storage.remote_backup import (
     backup_database_to_gist, create_sqlite_backup_bytes,
     remote_backup_status, restore_database_if_empty,
@@ -934,19 +935,8 @@ with st.sidebar:
         "Рабочая область", list(TERMINAL_SECTIONS.keys()),
         label_visibility="collapsed", key="terminal_navigation_v16",
     )
-    _backup_state = (
-        st.session_state.get("_sqlite_backup_status")
-        or st.session_state.get("_sqlite_remote_status_check")
-        or {}
-    )
-    if _backup_state.get("ok"):
-        _backup_label = "Резервная копия · проверена"
-    elif _backup_state.get("state") == "not_configured":
-        _backup_label = "Резервная копия · GITHUB_TOKEN не задан"
-    elif _backup_state:
-        _backup_label = "Резервная копия · ошибка / нет подтверждения"
-    else:
-        _backup_label = "Резервная копия · проверка ещё не выполнена"
+    _backup_state = st.session_state.get("_sqlite_backup_status") or {}
+    _backup_label = backup_label(_backup_state)
     _schedule_counts = dashboard.dashboard_schedule_diagnostics(D.get("cards") or [])
     _model_health_label = {
         "OK": "Портфель · контроль в норме",
@@ -1353,8 +1343,16 @@ with st.sidebar:
                     + str(_remote_state.get("bytes") or 0)
                     + " байт"
                 )
-            elif _remote_state.get("state") == "backup_error":
-                st.error(str(_remote_state.get("message") or "Ошибка резервного копирования."))
+            elif _remote_state.get("state") == "local_different":
+                st.warning(
+                    "Удалённая копия прошла проверку, но отличается от локальной базы. "
+                    "Перед обновлением скачайте SQLite и проверьте последнюю запись в журнале."
+                )
+                if _remote_state.get("backup_at"):
+                    st.caption("Дата удалённой копии · " + str(_remote_state["backup_at"]))
+            elif _remote_state and _remote_state.get("state") != "not_configured":
+                st.error(backup_label(_remote_state))
+                st.caption("До перезапуска сохраните файл SQLite. Кнопка скачивания находится ниже.")
 
             st.caption(
                 "Для автоматической резервной копии достаточно одного секрета Streamlit: "
@@ -1367,20 +1365,24 @@ with st.sidebar:
 
             _b1, _b2 = st.columns(2)
             if _b1.button("Проверить удалённую копию", key="check_neuro_remote_backup"):
-                st.session_state["_sqlite_remote_status_check"] = remote_backup_status()
-            _checked_remote = st.session_state.get("_sqlite_remote_status_check") or {}
-            if _checked_remote:
-                if _checked_remote.get("ok"):
-                    st.success(str(_checked_remote.get("message") or "Удалённая копия доступна."))
-                    if _checked_remote.get("backup_at"):
-                        st.caption("Дата проверенной копии в Gist · " + str(_checked_remote["backup_at"]))
-                else:
-                    st.warning(str(_checked_remote.get("message") or "Удалённая копия не настроена."))
+                with st.spinner("Сверяю удалённую копию и локальную SQLite…"):
+                    result = remote_backup_status(DB_FILE)
+                    st.session_state["_sqlite_backup_status"] = {
+                        **result, "checked_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                st.rerun()
 
             if _b2.button("Сохранить SQLite в Secret Gist", key="backup_neuro_sqlite_now"):
                 with st.spinner("Создаю и проверяю зашифрованную копию SQLite…"):
-                    st.session_state["_sqlite_backup_status"] = backup_database_to_gist(DB_FILE)
+                    result = backup_database_to_gist(DB_FILE)
+                    st.session_state["_sqlite_backup_status"] = {
+                        **result, "checked_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    st.session_state["_last_sqlite_backup_ts"] = time.time()
+                st.rerun()
+            st.caption("Файл для скачивания содержит журнал и портфель. Это сжатая копия без шифрования. Храните её в защищённом месте.")
             if st.button("Подготовить резервную копию SQLite для скачивания", key="prepare_neuro_sqlite_download"):
+                st.session_state.pop("_sqlite_manual_backup_bytes", None)
                 try:
                     st.session_state["_sqlite_manual_backup_bytes"] = create_sqlite_backup_bytes(DB_FILE)
                     st.session_state["_sqlite_manual_backup_name"] = (

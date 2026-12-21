@@ -16,6 +16,7 @@ except Exception:
 from config import (CACHE_TTL, DIV_NAMES, FOOTBALL_DATA_ORG_HOST,
                     DIV_TO_FDORG, FDORG_TO_DIV)
 from data.fixture_time import app_timezone
+from data.seasonal import COUNTRY_FILES, SEASON_FILES, country_seasons
 from data.score_status import espn_result_status
 from data.public_http import public_ca_bundle, public_proxies
 from security import cache_get, cache_put
@@ -24,26 +25,17 @@ from storage import usage
 
 log = logging.getLogger(__name__)
 
-MSK_OFFSET_HOURS = 3
 
-
-# ============ ВРЕМЯ ============
-def _msk_date(utc_iso: str) -> str:
+def _local_kickoff(utc_iso):
+    """Use the configured display day even when the fixture crosses midnight."""
     try:
-        dt = datetime.strptime(utc_iso[:19], "%Y-%m-%dT%H:%M:%S")
-        msk = dt + timedelta(hours=MSK_OFFSET_HOURS)
-        return msk.strftime("%Y-%m-%d")
-    except Exception:
-        return utc_iso[:10] if utc_iso else ""
-
-
-def _msk_time(utc_iso: str) -> str:
-    try:
-        dt = datetime.strptime(utc_iso[:19], "%Y-%m-%dT%H:%M:%S")
-        msk = dt + timedelta(hours=MSK_OFFSET_HOURS)
-        return msk.strftime("%H:%M")
-    except Exception:
-        return utc_iso[11:16] if len(utc_iso) >= 16 else ""
+        stamp = datetime.fromisoformat(str(utc_iso).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        local = stamp.astimezone(app_timezone())
+        return local.date().isoformat(), local.strftime("%H:%M")
+    except (ValueError, TypeError, OverflowError):
+        return "", ""
 
 
 def parse_date(s) -> Optional[datetime]:
@@ -469,33 +461,76 @@ def footballapi_xg_history(
 
 
 # ============ FOOTBALL-DATA.CO.UK ============
+def load_country_archive(div, *, force_refresh=False, cache_age=None):
+    """Fetch one verified multi-season country file, including on forced refresh."""
+    code, country, league = COUNTRY_FILES[div]
+    key = f"fd_country_v1_{code}_{div}"
+    ttl = CACHE_TTL["seasonal"] if cache_age is None else cache_age
+    cached = None if force_refresh else cache_get(key, ttl)
+    if isinstance(cached, dict) and cached.get("source") == [country, league]:
+        return cached.get("seasons") or {}
+    try:
+        r = _public_get(f"https://www.football-data.co.uk/new/{code}.csv", params=None, timeout=25)
+        if r.status_code != 200 or not r.content:
+            return {}
+        seasons = country_seasons(div, csv.DictReader(io.StringIO(r.content.decode("utf-8-sig", errors="replace"))))
+        if seasons:
+            cache_put(key, {"source": [country, league], "seasons": seasons})
+        return seasons
+    except (requests.RequestException, csv.Error, ValueError, TypeError):
+        log.warning("Country archive unavailable for %s", div)
+        return {}
+
+
 def load_seasonal(
     div: str, season: str, *, force_refresh: bool = False, cache_age: int | None = None,
 ) -> list:
-    """Load one historical CSV; normal callers reuse the durable source cache."""
-    ck = f"fd_{div}_{season}"
+    """Only accept explicitly mapped competitions with matching provider identity."""
+    if not re.fullmatch(r"[0-9]{4}", str(season)):
+        return []
+    year = 2000 + int(str(season)[:2])
+    if season_str(year) != str(season):
+        return []
+    if div in COUNTRY_FILES:
+        seasons = load_country_archive(div, force_refresh=force_refresh, cache_age=cache_age)
+        return seasons.get(str(year), [])
+    code = SEASON_FILES.get(div)
+    if not code:
+        return []
+    # Do not reuse old entries keyed by the application's unrelated division IDs.
+    ck = f"fd_season_v2_{code}_{season}"
     ttl = CACHE_TTL["seasonal"] if cache_age is None else cache_age
-    cached = None if force_refresh else cache_get(ck, ttl)
-    if cached is not None:
-        return cached if isinstance(cached, list) else []
-    url = f"https://www.football-data.co.uk/mmz4281/{season}/{div}.csv"
+    records = None if force_refresh else cache_get(ck, ttl)
     try:
-        r = _public_get(url, params=None, timeout=25)
-        if r.status_code != 200 or not r.content:
-            return []
-        text = r.content.decode("utf-8", errors="ignore").lstrip("\ufeff")
+        if records is None:
+            url = f"https://www.football-data.co.uk/mmz4281/{season}/{code}.csv"
+            r = _public_get(url, params=None, timeout=25)
+            if r.status_code != 200 or not r.content:
+                return []
+            text = r.content.decode("utf-8-sig", errors="replace")
+            rows = csv.DictReader(io.StringIO(text))
+        else:
+            rows = records if isinstance(records, list) else []
         out = []
-        for row in csv.DictReader(io.StringIO(text)):
-            if not isinstance(row, dict):
-                continue
-            if not row.get("HomeTeam") or not row.get("AwayTeam"):
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("HomeTeam") or not row.get("AwayTeam"):
                 continue
             if row.get("FTHG") in (None, "") or row.get("FTAG") in (None, ""):
                 continue
+            if str(row.get("Div") or "").strip() != code:
+                log.warning("Rejected seasonal archive for %s: competition mismatch", div)
+                return []
+            stamp = parse_date(row.get("Date"))
+            if not stamp or stamp.year not in (year, year + 1):
+                continue
             out.append(row)
-        cache_put(ck, out)
+        if records is None and out:
+            cache_put(ck, out)
+        if div != code:
+            return [dict(row, Div=div) for row in out]
         return out
-    except Exception:
+    except (requests.RequestException, csv.Error, ValueError, TypeError):
+        log.warning("Seasonal archive unavailable for %s", div)
         return []
 
 
@@ -513,8 +548,15 @@ def _tsdb_league_meta(league_name: str):
     )
     age_code = re.sub(r"[^0-9]", "", age)
     women = any(token in ln for token in ("women", "womens", "ladies", "female", "женск"))
-    national = bool(age) or any(token in ln for token in (
-        "national", "international", "world cup", "euro", "nations league",
+    if not age and not women:
+        if "club friendl" in ln:
+            return ("CLUB_FR", "club", False, False)
+        if "europa conference league" in ln:
+            return ("EC", "club", False, False)
+        if "uefa europa league" in ln:
+            return ("EL", "club", False, False)
+    national = bool(age) or bool(re.search(r"\beuro(?:\s|$)", ln)) or any(token in ln for token in (
+        "national team", "international", "world cup", "uefa euro ", "european championship", "nations league",
         "friendl", "fifa", "copa america", "africa cup", "afcon",
         "afc asian", "qualifier", "qualification",
     ))
@@ -570,6 +612,19 @@ def _tsdb_league_meta(league_name: str):
             competition = hashlib.sha1(ln.encode("utf-8")).hexdigest()[:10].upper()
         return (f"NT_{competition}"[:24], "national", False, True)
 
+    # Specific competitions precede generic tags, e.g. "2. Bundesliga".
+    exact = {
+        "scottish premiership": "SC1", "scottish premier league": "SC1",
+        "austrian bundesliga": "AT1", "swiss super league": "CH1",
+        "norwegian eliteserien": "NO1", "swedish allsvenskan": "SE1",
+        "danish superliga": "DK1", "polish ekstraklasa": "PL1",
+        "brazilian serie a": "BR1", "brazilian campeonato brasileiro serie a": "BR1",
+        "argentine liga profesional": "AR1", "japanese j1 league": "JP1",
+        "mexican liga mx": "MX1", "liga mx": "MX1", "mls": "MLS1",
+        "american major league soccer": "MLS1", "major league soccer": "MLS1",
+    }
+    if ln in exact:
+        return (exact[ln], "club", False, False)
     # Non-English "Championship" leagues must be classified before generic mappings.
     if "usl" in ln or "united soccer league" in ln:
         return ("US_L1" if "league one" in ln else "US_USL", "club", False, False)
@@ -597,12 +652,12 @@ def _tsdb_league_meta(league_name: str):
         (("efl championship", "english championship", "sky bet championship"), "E1"),
         (("efl league one", "english league one", "sky bet league one"), "E2"),
         (("efl league two", "english league two", "sky bet league two"), "E3"),
+        (("spanish segunda", "segunda division", "laliga 2", "la liga 2", "laliga2"), "SP2"),
         (("spanish la liga", "la liga", "laliga"), "SP1"),
-        (("spanish segunda", "segunda division", "laliga 2"), "SP2"),
         (("italian serie a", "serie a"), "I1"),
         (("italian serie b", "serie b"), "I2"),
+        (("2. bundesliga", "2 bundesliga", "german 2"), "D2"),
         (("german bundesliga", "bundesliga"), "D1"),
-        (("2. bundesliga", "german 2"), "D2"),
         (("3. liga", "german 3"), "D3"),
         (("french ligue 1", "ligue 1"), "F1"),
         (("french ligue 2", "ligue 2"), "F2"),
@@ -706,7 +761,7 @@ def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None
         dstr = d.strftime("%Y-%m-%d")
         if request_results is not None:
             request_results.append(False)
-        ck = f"tsdb_day_v15_{dstr}"
+        ck = f"tsdb_day_v16_{dstr}"
         cached = cache_get(ck, 1800)
         if cached is not None:
             if isinstance(cached, list):
@@ -823,6 +878,11 @@ _ESPN_DIVS = {
     "esp.2": "SP2", "ita.2": "I2", "ger.2": "D2",
     "fra.2": "F2", "uefa.champions": "C1",
     "uefa.europa": "EL", "uefa.europa.conf": "EC",
+    "eng.3": "E2", "eng.4": "E3", "ned.1": "N1", "bel.1": "B1",
+    "por.1": "P1", "tur.1": "T1", "gre.1": "G1", "sco.1": "SC1",
+    "rus.1": "R1", "usa.1": "MLS1", "bra.1": "BR1", "arg.1": "AR1",
+    "aut.1": "AT1", "sui.1": "CH1", "nor.1": "NO1", "swe.1": "SE1",
+    "den.1": "DK1", "jpn.1": "JP1", "mex.1": "MX1",
 }
 
 # The all-competitions feed often exposes the league only in s:600~l:<id>~e:<id>.
@@ -830,6 +890,11 @@ _ESPN_DIVS = {
 _ESPN_LEAGUE_SLUGS = {
     "700": "eng.1", "710": "fra.1", "720": "ger.1", "730": "ita.1", "740": "esp.1",
     "3914": "eng.2", "3921": "esp.2", "3931": "ita.2", "3927": "ger.2", "3926": "fra.2",
+    "3915": "eng.3", "3916": "eng.4", "725": "ned.1", "3901": "bel.1",
+    "715": "por.1", "3946": "tur.1", "3955": "gre.1", "735": "sco.1",
+    "3939": "rus.1", "770": "usa.1", "630": "bra.1", "745": "arg.1",
+    "3907": "aut.1", "3944": "sui.1", "3960": "nor.1", "3945": "swe.1",
+    "3913": "den.1", "750": "jpn.1", "760": "mex.1",
     "775": "uefa.champions", "776": "uefa.europa", "20296": "uefa.europa.conf",
 }
 
@@ -843,7 +908,7 @@ def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = N
         dstr = d.strftime("%Y%m%d")
         if request_results is not None:
             request_results.append(False)
-        ck = f"espn_soccer_v9_{dstr}"
+        ck = f"espn_soccer_v10_{app_timezone()}_{dstr}"
         cached = cache_get(ck, 900)
         if cached is not None:
             if isinstance(cached, list):
@@ -906,8 +971,12 @@ def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = N
                 if sport_name and sport_name not in ("soccer", "football"):
                     continue
                 logos = league_obj.get("logos") or []
+                # Team names can contain competition words (e.g. Internacional).
+                # Use only the competition and explicit youth/women markers.
+                markers = re.findall(r"\b(?:women|ladies|u-?\d{2})\b", str(event.get("name") or ""), re.I)
+                label = league if league != "Soccer" else (slug or (f"ESPN league {uid[1]}" if uid else league))
                 mapped_div, mapped_kind, mapped_women, mapped_national = _tsdb_league_meta(
-                    f"{league} {slug} {event.get('name') or ''}"
+                    " ".join([label, *markers])
                 )
                 # Prefer the stable existing ESPN competition mapping for major
                 # club leagues; use shared gender/age-aware classification for
@@ -919,11 +988,11 @@ def espn_matches(days: int, logs=None, *, request_results: list[bool] | None = N
                 # ESPN shortens this name to a generic word in the Spanish top flight.
                 if div_code == "SP1":
                     hn, an = ("Deportivo La Coruña" if name == "Deportivo" else name for name in (hn, an))
+                local_day, local_time = _local_kickoff(event.get("date"))
                 rows.append({
                     "Div": div_code,
                     "League": league, "competition": slug,
-                    "Date": _msk_date(event.get("date") or ""),
-                    "Time": _msk_time(event.get("date") or ""),
+                    "Date": local_day, "Time": local_time,
                     "kickoff_utc": event.get("date") or "",
                     "HomeTeam": hn, "AwayTeam": an,
                     "fixture_id": f"espn:{event.get('id')}",
@@ -1078,7 +1147,7 @@ def _fdorg_get(endpoint: str, params: dict, token: str) -> Optional[dict]:
 def fdorg_matches(days: int, token: str, logs=None, *, request_results: list[bool] | None = None) -> list:
     if not token:
         return []
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today = datetime.now(app_timezone()).date()
     d_from = today.strftime("%Y-%m-%d")
     d_to = (today + timedelta(days=days)).strftime("%Y-%m-%d")
 
@@ -1093,7 +1162,7 @@ def fdorg_matches(days: int, token: str, logs=None, *, request_results: list[boo
         div_code = FDORG_TO_DIV.get(comp, "G")
         if request_results is not None:
             request_results.append(False)
-        ck = f"fdorg_v14_{comp}_{d_from}_{d_to}"
+        ck = f"fdorg_v15_{app_timezone()}_{comp}_{d_from}_{d_to}"
         cached = cache_get(ck, 1800)
         if cached is not None:
             if isinstance(cached, list):
@@ -1126,12 +1195,12 @@ def fdorg_matches(days: int, token: str, logs=None, *, request_results: list[boo
                 if not home or not away:
                     continue
                 utc_date = m.get("utcDate") or ""
+                local_day, local_time = _local_kickoff(utc_date)
                 rows.append({
                     "Div": div_code,
                     "League": (m.get("competition") or {}).get("name") or comp,
                     "competition": comp,
-                    "Date": _msk_date(utc_date),
-                    "Time": _msk_time(utc_date),
+                    "Date": local_day, "Time": local_time,
                     "kickoff_utc": utc_date,
                     "HomeTeam": home,
                     "AwayTeam": away,

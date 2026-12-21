@@ -136,8 +136,8 @@ class HistoricalRefreshLifecycleTests(unittest.TestCase):
         response = type("Response", (), {
             "status_code": 200,
             "content": (
-                b"Date,HomeTeam,AwayTeam,FTHG,FTAG\n"
-                b"01/01/2026,Home, Away,2,1\n"
+                b"Div,Date,HomeTeam,AwayTeam,FTHG,FTAG\n"
+                b"E0,01/01/2026,Home, Away,2,1\n"
             ),
         })()
         with (

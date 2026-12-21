@@ -54,7 +54,9 @@ from model.context_model import (
 from model.forecast_ledger import ForecastLedger
 from model.prematch_challenger import challenger_forecast
 from model.team_ratings import VERSION as RATING_VERSION
-from model.scan_prediction import comparison_models, predict_fixture, rating_prediction
+from model.scan_prediction import (
+    comparison_models, latest_league_dates, predict_fixture, rating_prediction, stale_history,
+)
 from model.prematch_refresh import active_value_cards
 from model.learning_service import production_forecast_learning
 from model.market_models import (
@@ -3464,6 +3466,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             )
 
         update_loader("🧠 Анализ матчей...", 0.80, logs)
+        last_results = latest_league_dates(engine, scan_divisions)
         joint_poisson, ratings = comparison_models(
             engine, custom_historical_rows, as_of=scan_now.date(), divisions=set(scan_divisions),
         )
@@ -3564,8 +3567,10 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             # match-specific forecast. Keep it visible as a coverage diagnostic,
             # but do not let online correction, market selection or the ledger
             # turn it into an apparently informed P1/X/P2 pick.
+            last_result = last_results.get(lg)
+            history_stale = stale_history(last_result, scan_now.date())
             model_bet_history_ready = bool(
-                model_support_status == "team_supported"
+                not history_stale and model_support_status == "team_supported"
                 and int(P.get("league_history_matches") or 0) >= 20
                 and int(P.get("home_venue_history_matches") or 0) >= MIN_FAVORITE_HISTORY
                 and int(P.get("away_venue_history_matches") or 0) >= MIN_FAVORITE_HISTORY
@@ -4103,7 +4108,9 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                     f"({best[0]} · {best_odds_source})"
                 )
             else:
-                if not model_bet_history_ready:
+                if history_stale:
+                    no_best_reason = f"устарела история лиги, последний результат за {last_result}"
+                elif not model_bet_history_ready:
                     no_best_reason = (
                         "нет достаточной истории модели: нужны ≥20 матчей лиги и "
                         f"≥{MIN_FAVORITE_HISTORY} домашних игр хозяев / гостевых игр гостей; "
@@ -4137,6 +4144,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 "verdict": verdict, "best": best,
                 "best_by_market": best_by_market,
                 "model_bet_history_ready": bool(model_bet_history_ready),
+                "model_history_stale": history_stale,
+                "last_league_result": last_result.isoformat() if last_result else None,
                 "_value_recheck": value_recheck_inputs,
                 "games": P["games"], "fh": fh, "fa": fa,
                 "model_support_status": model_support_status,

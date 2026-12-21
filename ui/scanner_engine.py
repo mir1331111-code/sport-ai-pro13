@@ -17,15 +17,15 @@ from config import (
     APP_VERSION, DATA_VERSION, DIV_NAMES, DIV_TO_TSDB, DISK_CACHE_DIR,
 )
 from model.engine_cache import engine_cache_fingerprint
-from data.sources import load_seasonal, season_str, parse_date
+from data.sources import load_seasonal, load_country_archive, season_str, parse_date
+from data.seasonal import COUNTRY_FILES, SUPPORTED_ARCHIVES, season_start
 from model.engine import Engine, _norm, _row_xg_pair
 from data.team_names import normalize_team
 from data.fixture_time import app_timezone
-from model.holdout import TOP_FIVE_LEAGUES
 from model.shot_xg import enrich_history_with_shot_xg
 from model.validation_cache import select_validation_rows, validation_cache_key
 from model.training import (
-    prepare_completed_training_rows, train_engine_chronologically,
+    _parse_match_date, prepare_completed_training_rows, train_engine_chronologically,
 )
 
 # Keep validation leagues module-scoped: training and validation are separate
@@ -45,12 +45,12 @@ _HISTORY_SNAPSHOT_LOCK = threading.RLock()
 
 def _history_catalog():
     """Return the fixed training catalogue without reading historical rows."""
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today = datetime.now(app_timezone()).date()
     cur_year = today.year if today.month >= 7 else today.year - 1
     history_years = list(range(cur_year - 4, cur_year + 1))
     priority_divs = list(_PRIORITY_DIVS)
-    supported_divs = list(DIV_TO_TSDB.keys()) + ["E2", "E3", "D3"]
-    train_divs = list(dict.fromkeys(priority_divs + supported_divs))
+    supported_divs = list(DIV_TO_TSDB.keys()) + ["E2", "E3"]
+    train_divs = [div for div in dict.fromkeys(priority_divs + supported_divs) if div in SUPPORTED_ARCHIVES]
     return history_years, train_divs
 
 
@@ -161,8 +161,13 @@ def _validation_divisions(train_divs):
 def _load_seasonal_history(logs, update_loader, *, force_refresh=False):
     """Load the assembled history snapshot; ordinary scans must never call this."""
     history_years, train_divs = _history_catalog()
-    cache_key = (DATA_VERSION, tuple(history_years), tuple(train_divs))
+    today = datetime.now(app_timezone()).date()
+    cache_key = (DATA_VERSION, today, tuple(history_years), tuple(train_divs))
     now_mono = time.monotonic()
+
+    def years_for(division):
+        latest = season_start(division, today)
+        return range(latest - len(history_years) + 1, latest + 1)
 
     with _HISTORY_SNAPSHOT_LOCK:
         cached = None if force_refresh else _HISTORY_SNAPSHOT_CACHE.get(cache_key)
@@ -185,7 +190,7 @@ def _load_seasonal_history(logs, update_loader, *, force_refresh=False):
                     pct, logs,
                 )
                 seasons = history.get(division, [])
-                for year, rows in zip(history_years, seasons):
+                for year, rows in zip(years_for(division), seasons):
                     if rows:
                         logs.append(
                             f"  {season_str(year)}: {len(rows)} матчей (memory)"
@@ -205,12 +210,13 @@ def _load_seasonal_history(logs, update_loader, *, force_refresh=False):
 
         def _load_one_division(division):
             seasons = []
-            for year in history_years:
-                rows = load_seasonal(division, season_str(year), force_refresh=force_refresh)
-                rows = sorted(
-                    rows,
-                    key=lambda row: parse_date(row.get("Date", "")) or datetime.min,
-                )
+            archive = (load_country_archive(division, force_refresh=force_refresh)
+                       if division in COUNTRY_FILES else None)
+            for year in years_for(division):
+                rows = (archive.get(str(year), []) if archive is not None else
+                        load_seasonal(division, season_str(year), force_refresh=force_refresh))
+                rows = [row for row in rows if row.get("Div", division) == division]
+                rows.sort(key=lambda row: parse_date(row.get("Date", "")) or datetime.min)
                 seasons.append(rows)
             return division, seasons
 
@@ -227,7 +233,7 @@ def _load_seasonal_history(logs, update_loader, *, force_refresh=False):
                 f"{DIV_NAMES.get(division, division)}",
                 pct, logs,
             )
-            for year, rows in zip(history_years, seasons):
+            for year, rows in zip(years_for(division), seasons):
                 if rows:
                     logs.append(f"  {season_str(year)}: {len(rows)} матчей")
             league_rows = sum(len(rows) for rows in seasons)
@@ -259,16 +265,31 @@ def _prepare_training_history(
     custom_historical_rows=None, logs=None,
 ):
     """Apply custom rows and dated xG enrichment identically on full/delta paths."""
-    history_years = list(seasonal_snapshot["history_years"])
     train_divs = list(seasonal_snapshot["train_divs"])
-    history = copy.deepcopy(seasonal_snapshot["history"])
+    if logs is None:
+        logs = []
+    # Keep the shared snapshot immutable. Do not train on an unfinished date,
+    # even if a feed or imported file already contains a provisional score.
+    today = datetime.now(app_timezone()).date()
+
+    def historical(row):
+        if not isinstance(row, dict):
+            return False
+        day = _parse_match_date(row.get("Date") or row.get("date"))
+        return day is not None and day < today
+
+    history = {
+        div: [[dict(row) for row in season if historical(row) and row.get("Div", div) == div]
+              for season in seasons]
+        for div, seasons in seasonal_snapshot["history"].items()
+    }
     # Optional user-supplied histories extend base training to competitions
     # not covered by football-data.co.uk (women's leagues, national teams, etc.).
     # They are kept in their own Div namespace and excluded from the existing
     # major-league bookmaker validation sample until separately benchmarked.
     custom_by_division = {}
     for row in custom_historical_rows or []:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or not historical(row):
             continue
         division = str(row.get("Div") or "").strip()
         if division:
@@ -417,7 +438,7 @@ def _refresh_engine_market_validation(
     # fixtures through eight chronological model arms on the first cold start.
     # The global >=500 paired-observation promotion gates remain unchanged.
     # Freeze recent validation data in fixed 48-hour epochs.
-    today = datetime.now().date()
+    today = datetime.now(app_timezone()).date()
     epoch_start = today - timedelta(days=today.toordinal() % 2)
     freeze_day = epoch_start - timedelta(days=2)
 
@@ -849,6 +870,8 @@ def _train_engine(
     training_rows, skipped_rows = prepare_completed_training_rows(
         history, train_divs,
     )
+    # Training rows contain independent copies of the source fields.
+    del history
     if not training_rows:
         raise RuntimeError(
             "Не найдено ни одного исторического матча с валидной датой, "
@@ -994,14 +1017,14 @@ def has_cached_engine(
 
 
 def _refresh_recent_league_results(engine, stable_key, today, logs):
-    """Update a warm engine from the current season's five small CSVs."""
+    """Update existing leagues from completed games in their own current seasons."""
     from concurrent.futures import ThreadPoolExecutor
 
     from model.cache_locks import get_keyed_lock
     from model.incremental import append_recent_training_rows, recent_training_rows
 
     league_dates = getattr(engine, "lg_hg_dates", {})
-    divisions = [division for division in TOP_FIVE_LEAGUES if league_dates.get(division)]
+    divisions = sorted(div for div in SUPPORTED_ARCHIVES if league_dates.get(div))
     if not divisions:
         return engine
     shared = _shared_engine_cache()
@@ -1017,10 +1040,15 @@ def _refresh_recent_league_results(engine, stable_key, today, logs):
         if last_check and last_check[0] == today and now < last_check[1]:
             return engine
 
-        season = season_str(today.year if today.month >= 7 else today.year - 1)
-        with ThreadPoolExecutor(max_workers=len(divisions)) as pool:
-            latest = list(pool.map(lambda div: load_seasonal(div, season, cache_age=24 * 3600), divisions))
+        def latest_season(div):
+            return load_seasonal(div, season_str(season_start(div, today)), cache_age=24 * 3600)
+
+        with ThreadPoolExecutor(max_workers=min(len(divisions), 6)) as pool:
+            latest = list(pool.map(latest_season, divisions))
         delta = recent_training_rows(engine, {div: [rows] for div, rows in zip(divisions, latest)}, today)
+        if not all(latest):
+            missing = ", ".join(div for div, rows in zip(divisions, latest) if not rows)
+            logs.append(f"⚠️ Не удалось подтвердить свежие результаты для {missing}. Сохранена прежняя история.")
         if delta:
             candidate = copy.deepcopy(engine)
             append_recent_training_rows(candidate, delta)
