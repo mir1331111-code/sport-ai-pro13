@@ -3274,7 +3274,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             "footballapi_key_input", "FOOTBALLAPI_KEY", "footballapi_key"
         )
         schedule = load_scan_schedule(
-            days, logs, sstats_key=sstats_key, fdorg_token=token,
+            days, logs, scan_now=scan_now, sstats_key=sstats_key, fdorg_token=token,
             sstats_matches=sstats_upcoming_matches, tsdb_matches=tsdb_matches,
             espn_matches=espn_matches, fdorg_matches=fdorg_matches,
         )

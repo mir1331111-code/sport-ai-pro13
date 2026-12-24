@@ -211,7 +211,7 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     patch.object(scanner, "_runtime_secret", side_effect=lambda _, key, *a: "mock" if key == "SSTATS_API_KEY" else ""),
                     patch.object(scanner, "sstats_upcoming_matches", return_value=rows) as schedule,
                     patch.object(scanner, "enrich_match_context", return_value=({}, [])) as enrich,
-                    patch.object(scanner, "tsdb_matches", return_value=[]),
+                    patch.object(scanner, "tsdb_matches", return_value=[]) as tsdb,
                     patch.object(scanner, "espn_matches", return_value=[]),
                     patch.object(scanner, "sstats_historical_matches_for_fixtures", return_value=[]) as history,
                     patch.object(scanner, "_load_engine", return_value=engine) as load_engine,
@@ -234,6 +234,7 @@ class ScanUIRecoveryTests(unittest.TestCase):
                     next(b for b in app.button if b.label == "⚡ Запустить сканирование").click().run()
                     self.assertFalse(app.exception)
                     self.assertEqual(schedule.call_args.args[0], days)
+                    self.assertEqual(tsdb.call_args.kwargs["scan_now"], now)
                     self.assertEqual(load_engine.call_args.kwargs["refresh_history"], refresh)
                     self.assertFalse(load_engine.call_args.kwargs["run_market_validation"])
                     if refresh:

@@ -33,7 +33,7 @@ class ScanSchedule:
             raise ScheduleUnavailable(self.source_status)
 
 
-def load_scan_schedule(days, logs, *, sstats_key, fdorg_token,
+def load_scan_schedule(days, logs, *, scan_now, sstats_key, fdorg_token,
                        sstats_matches, tsdb_matches, espn_matches, fdorg_matches):
     counts = dict.fromkeys(("SStats", "TheSportsDB", "ESPN", "football-data.org"), 0)
     status = dict.fromkeys(counts, "not_configured")
@@ -61,7 +61,7 @@ def load_scan_schedule(days, logs, *, sstats_key, fdorg_token,
         fetch("SStats", sstats_matches, sstats_key, force_refresh=True)
         if sstats_key else []
     )
-    tsdb = fetch("TheSportsDB", tsdb_matches)
+    tsdb = fetch("TheSportsDB", tsdb_matches, scan_now=scan_now)
     espn = fetch("ESPN", espn_matches)
     fdorg = fetch("football-data.org", fdorg_matches, fdorg_token) if fdorg_token else []
     if primary:

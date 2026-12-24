@@ -1,7 +1,10 @@
 import unittest
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from unittest.mock import Mock, patch
 
 from data import sources
+from data.scan_schedule import _scan_fixture_window
 
 
 class _Response:
@@ -20,7 +23,8 @@ class SourceOptimizationTests(unittest.TestCase):
     @patch("data.sources._sess.get", return_value=Mock(status_code=429))
     def test_tsdb_rate_limit_keeps_cached_days_without_blocking_other_feeds(self, get, _cache):
         attempts = []
-        matches = sources.tsdb_matches(3, request_results=attempts)
+        matches = sources.tsdb_matches(3, request_results=attempts,
+                                       scan_now=datetime(2026, 12, 20, 12, tzinfo=timezone.utc))
         self.assertEqual(matches, [{"fixture_id": "cached"}])
         self.assertEqual(attempts, [False, False, True])
         get.assert_called_once()
@@ -57,8 +61,46 @@ class SourceOptimizationTests(unittest.TestCase):
                  "strTimestamp": "2026-12-20T17:00:00", "strTimeLocal": "18:00:00",
                  "strHomeTeam": "A", "strAwayTeam": "B", "strStatus": "NS"}
         get.return_value = _Response({"events": [event, dict(event, strStatus="FT")]})
-        rows = sources.tsdb_matches(1)
+        rows = sources.tsdb_matches(1, scan_now=datetime(2026, 12, 20, 12, tzinfo=timezone.utc))
         self.assertEqual([row["kickoff_utc"] for row in rows], ["2026-12-20T17:00:00Z"])
+
+    def test_sportsdb_utc_days_cover_local_horizon_near_midnight(self):
+        zone = ZoneInfo("Asia/Yekaterinburg")
+        now = datetime(2026, 12, 24, 0, 10, tzinfo=zone)
+
+        for days in (1, 3, 7):
+            with self.subTest(days=days):
+                end = now.replace(hour=0, minute=0) + timedelta(days=days)
+                events = []
+                for fixture_id, kickoff in (
+                    ("past", now - timedelta(minutes=1)),
+                    ("previous-utc-day", now.replace(hour=1, minute=0)),
+                    ("last-day", end - timedelta(minutes=1)),
+                    ("outside", end),
+                ):
+                    utc = kickoff.astimezone(timezone.utc)
+                    events.append({"idEvent": fixture_id, "dateEvent": utc.date().isoformat(),
+                                   "strTime": utc.strftime("%H:%M:%S"), "strStatus": "NS",
+                                   "strHomeTeam": fixture_id, "strAwayTeam": "Other"})
+
+                def fetch(_url, *, params, **_kwargs):
+                    return _Response({"events": [e for e in events if e["dateEvent"] == params["d"]]})
+
+                with (patch.object(sources, "app_timezone", return_value=zone),
+                      patch.object(sources, "datetime", wraps=datetime) as clock,
+                      patch.object(sources, "cache_get", return_value=None),
+                      patch.object(sources, "cache_put"),
+                      patch.object(sources, "_public_get", side_effect=fetch) as get):
+                    clock.now.return_value = now
+                    status = []
+                    rows = sources.tsdb_matches(days, request_results=status)
+                    requested = [call.kwargs["params"]["d"] for call in get.call_args_list]
+                expected = [(now.date() - timedelta(days=1) + timedelta(days=i)).isoformat()
+                            for i in range(days + 1)]
+                self.assertEqual(requested, expected)
+                self.assertEqual(status, [True] * len(expected))
+                selected, _ = _scan_fixture_window(rows, now, days)
+                self.assertEqual([row[0]["fixture_id"] for row in selected], ["previous-utc-day", "last-day"])
 
     @patch("data.sources.cache_get", side_effect=[None, None])
     @patch("data.sources.cache_put")
@@ -143,7 +185,8 @@ class SourceOptimizationTests(unittest.TestCase):
             "stadium_image": f"enriched:{venue_id}"
         }
 
-        rows = sources.tsdb_matches(days=1, logs=[])
+        rows = sources.tsdb_matches(days=1, logs=[],
+                                    scan_now=datetime(2026, 11, 16, 12, tzinfo=timezone.utc))
 
         self.assertEqual(
             [row["fixture_id"] for row in rows],

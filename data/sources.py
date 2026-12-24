@@ -748,16 +748,24 @@ def _tsdb_kickoff_utc(value) -> str:
         return ""
 
 
-def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None = None) -> list:
-    """Сбор матчей из TheSportsDB на N дней вперёд."""
-    today = datetime.now(app_timezone()).date()
+def tsdb_matches(days: int = 7, logs=None, *, request_results: list[bool] | None = None,
+                 scan_now: datetime | None = None) -> list:
+    """Fetch UTC provider dates intersecting the remaining local scan window."""
+    now = scan_now if scan_now is not None else datetime.now(app_timezone())
+    if now.utcoffset() is None:
+        raise ValueError("TheSportsDB scan time must be timezone-aware")
     out = []
     total_days = min(max(1, int(days)), 14)
+    local_end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=total_days)
+    first_utc_day = now.astimezone(timezone.utc).date()
+    last_utc_day = (local_end.astimezone(timezone.utc) - timedelta(microseconds=1)).date()
     venue_lookup_budget = 6
     rate_limited = False
 
-    for off in range(total_days):
-        d = today + timedelta(days=off)
+    # Cache keys remain UTC provider dates. The scanner applies its local
+    # calendar and kickoff filter after merging providers.
+    for off in range((last_utc_day - first_utc_day).days + 1):
+        d = first_utc_day + timedelta(days=off)
         dstr = d.strftime("%Y-%m-%d")
         if request_results is not None:
             request_results.append(False)
