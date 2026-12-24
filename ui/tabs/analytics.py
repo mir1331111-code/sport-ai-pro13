@@ -27,9 +27,13 @@ from model.prematch_benchmark import (
 from model.prematch_challenger import archive_report, evaluate_live_challenger
 from model.joint_poisson_validation import evaluate_joint_poisson, evaluate_candidate
 from model.team_ratings import VERSION as RATING_VERSION
+from model.selective_ensemble import (
+    VERSION as SELECTIVE_ENSEMBLE_VERSION, MIN_PROBABILITY as ENSEMBLE_THRESHOLD,
+    MIN_SETTLED as ENSEMBLE_MIN_SETTLED, MIN_MATCHDAYS as ENSEMBLE_MIN_DAYS, TARGET_ACCURACY,
+)
 from model.prematch_selection import (
     ARCHIVE_RESULTS, HIGH_FAVORITE_PROBABILITY, MIN_FAVORITE_PROBABILITY,
-    TOP_MARKET_ARCHIVE, evaluate_live_selection,
+    TOP_MARKET_ARCHIVE, TOP_MARKET_PROBABILITY, evaluate_live_selection,
 )
 from model.prematch_calibration import (
     MIN_EVALUATION_DAYS, MIN_EVALUATION_MATCHES, MIN_FIT_MATCHES, evaluate_calibration_experiment,
@@ -999,7 +1003,7 @@ def _render_adaptive_market(cohorts, selected):
 
 def _render_accuracy_selection(snapshots):
     with st.expander("Отбор 75% · попадания и охват"):
-        st.caption("Пять ведущих лиг. В «Топ» попадают фавориты от 70% по свежей линии без маржи. Для «Отбора 75%» действует порог 75%.")
+        st.caption("Пять ведущих лиг. «Рынок от 70%» — фавориты свежей линии без маржи; «Топ модели» — отдельный модельный отбор. Для «Отбора 75%» действует порог 75%.")
         st.markdown("**Архивная проверка**")
         top = {row["book"]: row for row in TOP_MARKET_ARCHIVE}
         st.dataframe([
@@ -1022,7 +1026,7 @@ def _render_accuracy_selection(snapshots):
         st.markdown("**Рабочая проверка по сохранённым снимкам с 12 декабря**")
         st.caption("Для каждого матча оценивается первый подходящий снимок, сохранённый до стартового свистка.")
         live = []
-        for minimum in (MIN_FAVORITE_PROBABILITY, HIGH_FAVORITE_PROBABILITY):
+        for minimum in (TOP_MARKET_PROBABILITY, MIN_FAVORITE_PROBABILITY, HIGH_FAVORITE_PROBABILITY):
             report = evaluate_live_selection(snapshots, minimum=minimum)
             live.append({
                 "Порог": f"{minimum:.0%}", "Матчей в отборе": report["selected"],
@@ -1171,6 +1175,40 @@ def _render_parallel_model(ledger, model_version, *, rating=False):
                 f"Интервал разницы появится от {MIN_EVALUATION_MATCHES} пар "
                 f"за {MIN_EVALUATION_DAYS} игровых дней."
             )
+
+
+def _render_selective_ensemble(ledger, model_version):
+    with st.expander("Теневой ансамбль 1X2 · контроль цели 70%", expanded=True):
+        st.caption("25% базовой модели и 75% рейтинга по прошлым линиям. "
+                   "Пять ведущих лиг, одинаковая достаточная история команд; "
+                   "фиксированный отбор при вероятности от 65%. Ставки и прогнозы на экране не меняются.")
+        report = evaluate_candidate(ledger, model_version, SELECTIVE_ENSEMBLE_VERSION,
+                                    as_of=datetime.now(timezone.utc), minimum=ENSEMBLE_THRESHOLD)
+        subset = report["selected"]
+        selected, settled = report["selected_recorded"], subset["matches"]
+        candidate, base = subset["scores"]["candidate"], subset["scores"]["baseline"]
+        st.caption(f"Предматчевых пар: {report['recorded']} · В отборе: {selected} · "
+                   f"С подтверждённым итогом: {settled} · Ожидают/не подтверждены: {selected-settled} · "
+                   f"Игровых дней: {subset['days']}")
+        coverage = report["selection_coverage"]
+        if coverage is not None:
+            st.caption(f"Охват допустимых пар: {coverage:.1%}")
+        if not settled:
+            st.info("Нет завершённых пар; 70% фактических попаданий ещё не подтверждены.")
+            return
+        hits = round(settled * candidate["accuracy"])
+        st.metric("Фактические попадания ансамбля", f"{hits}/{settled} · {candidate['accuracy']:.1%}")
+        st.caption(f"Базовая модель на тех же матчах: {round(settled * base['accuracy'])}/{settled} · {base['accuracy']:.1%}")
+        bounds = candidate["confidence_intervals_95"].get("accuracy")
+        if bounds and bounds.get("low") is not None and bounds.get("high") is not None:
+            st.caption(f"95% интервал по игровым дням: {bounds['low']:.1%}–{bounds['high']:.1%}")
+        if (settled >= ENSEMBLE_MIN_SETTLED and subset["days"] >= ENSEMBLE_MIN_DAYS
+                and bounds and bounds.get("low") is not None and bounds["low"] >= TARGET_ACCURACY):
+            st.success("В накопленной выборке нижняя граница достигла 70%. "
+                       "Перед изменением рабочей модели потребуется отдельный нетронутый период.")
+        else:
+            st.info(f"Цель не подтверждена: нужно не менее {ENSEMBLE_MIN_SETTLED} пар за "
+                    f"{ENSEMBLE_MIN_DAYS} игровых дней и нижняя граница интервала от 70%.")
 
 
 def _render_challenger(ledger, model_version):
@@ -1362,6 +1400,7 @@ def render_model_lab(matrix_n=12):
     try:
         ledger = ForecastLedger(DB_FILE)
         model_version = f"main-model-v{APP_VERSION}"
+        _render_selective_ensemble(ledger, model_version)
         _render_parallel_model(ledger, model_version, rating=True)
         _render_parallel_model(ledger, model_version)
         _render_challenger(ledger, model_version)
