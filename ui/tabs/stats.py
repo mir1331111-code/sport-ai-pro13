@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 import os
+import sqlite3
 
 import streamlit as st
 
@@ -15,6 +16,8 @@ from config import DB_FILE
 from model.independent_forecasts import _observed_time, comparison_report, parse_llm_probabilities
 from model.forecast_ledger import ForecastLedger, MarketForecastLedger, OUTCOMES
 from model.audit_export import build_audit_export
+from model.display_audit import NAMES, board_rows, compare_board
+from model.forecast_quality import verified_forecast
 from model.independent_forecasts import compare_forecast_rows
 from model.prematch_challenger import archived_challenger_probabilities
 from model.prematch_selection import (
@@ -178,10 +181,13 @@ def _render_forecast_journal(D):
             row for row in rows
             if str(row.get("model_version") or "").startswith("independent-llm-")
         ]
-        settled_main = sum(row.get("result") in {"H", "D", "A"} for row in main_rows)
-        settled_ai = sum(row.get("result") in {"H", "D", "A"} for row in ai_rows)
-        pending_main = len(main_rows) - settled_main
-        pending_ai = len(ai_rows) - settled_ai
+        settled_main = sum(bool(verified_forecast(row)) for row in main_rows)
+        settled_ai = sum(bool(verified_forecast(row)) for row in ai_rows)
+        pending_main = sum(row.get("result") is None for row in main_rows)
+        pending_ai = sum(row.get("result") is None for row in ai_rows)
+        excluded = len(main_rows) + len(ai_rows) - settled_main - settled_ai - pending_main - pending_ai
+        if excluded:
+            st.caption(f"Из оценки исключены записи без подтверждённого времени или счёта · {excluded}")
         journal_columns = st.columns(6)
         journal_columns[0].metric("Журнал · модель", len(main_rows))
         journal_columns[1].metric("Модель · FT подтверждены", settled_main)
@@ -211,7 +217,7 @@ def _render_forecast_journal(D):
             f"Из них статистические рынки (угловые/карточки) ожидают SStats: {stat_market_pending}."
         )
         if rows:
-            calibration = ForecastLedger(DB_FILE).reliability_bins(
+            calibration = ForecastLedger(DB_FILE).reliability_bins(verified_only=True,
                 model_version_prefix="main-model-", bins=10,
             )
             if calibration.get("rows"):
@@ -244,15 +250,11 @@ def _render_forecast_journal(D):
             try:
                 market_ledger = MarketForecastLedger(DB_FILE)
                 market_rows = market_ledger.rows()
-                market_report = market_ledger.metrics()
+                market_report = market_ledger.metrics(verified_only=True)
                 exported_keys = {row["forecast_key"] for row in rows}
                 market_snapshots = [
                     row for row in ForecastLedger(DB_FILE).market_snapshot_rows()
                     if row["forecast_key"] in exported_keys
-                ]
-                settled_main_rows = [
-                    row for row in main_rows
-                    if row.get("result") in {"H", "D", "A"}
                 ]
                 xg_usage = {
                     "total_main_forecasts": len(main_rows),
@@ -276,16 +278,14 @@ def _render_forecast_journal(D):
                         "paper_bets": len(db.fetch_bets(limit=100000)),
                         "bank_history": len(db.bank_history(limit=100000)),
                         "main_forecasts": len(main_rows),
-                        "main_settled": len(settled_main_rows),
+                        "main_settled": settled_main,
                         "llm_forecasts": len(ai_rows),
-                        "llm_settled": sum(
-                            row.get("result") in {"H", "D", "A"} for row in ai_rows
-                        ),
+                        "llm_settled": settled_ai,
                         "market_forecasts": len(market_rows),
                         "xg_usage": xg_usage,
                     },
                     "main_reliability_bins": calibration,
-                    "main_settled_metrics": ForecastLedger(DB_FILE).metrics(
+                    "main_settled_metrics": ForecastLedger(DB_FILE).metrics(verified_only=True,
                         model_version=(
                             sorted({str(row.get("model_version")) for row in main_rows})[-1]
                             if main_rows else None
@@ -294,6 +294,7 @@ def _render_forecast_journal(D):
                     "main_vs_llm_paired_comparison": compare_forecast_rows(rows, verified_timing_only=True),
                     "market_ledger_metrics": market_report,
                     "forecasts": rows,
+                    "board_forecasts": board_rows(ForecastLedger(DB_FILE)),
                     "forecast_market_snapshots": market_snapshots,
                     "market_forecasts": market_rows,
                     "paper_bets": db.fetch_bets(limit=100000),
@@ -664,7 +665,7 @@ def _render_market_audit():
         "Одна лучшая pre-match рекомендация на матч. ROI рассчитан на фиксированную "
         "единичную ставку и не является доходностью фактического банка."
     )
-    report = MarketForecastLedger(DB_FILE).metrics()
+    report = MarketForecastLedger(DB_FILE).metrics(verified_only=True)
     overall = report["overall"]
     if not overall["n"]:
         st.info("Пока нет рекомендаций, прошедших проверку цены и рынка.")
@@ -693,11 +694,40 @@ def _render_market_audit():
         )
 
 
+def _render_comparison():
+    st.subheader("Сравнение прогнозов 1X2")
+    st.caption("Берём первый показ матча в таблице и подтверждённый итоговый счёт. "
+               "Все выбранные источники сравниваются на одних и тех же матчах.")
+    selected = st.multiselect("Источники прогноза", list(NAMES), default=["base", "display"],
+                              format_func=NAMES.get, key="display_audit_sources")
+    if not selected:
+        st.info("Выберите хотя бы один источник.")
+        return
+    try:
+        scores = compare_board(ForecastLedger(DB_FILE), selected)
+    except (OSError, sqlite3.Error):
+        st.warning("Не удалось прочитать журнал показов.")
+        return
+    if not scores[0]["n"]:
+        st.info("Общих завершённых матчей пока нет. Прогнозы сохраняются при показе в расписании.")
+        return
+    st.dataframe([{
+        "Источник": NAMES[row["name"]], "Матчей": row["n"], "Точность": row["accuracy"],
+        "Brier": row["brier"], "Log Loss": row["log_loss"], "С ценой": row["priced"], "ROI": row["roi"],
+    } for row in scores], hide_index=True, width="stretch", column_config={
+        name: st.column_config.NumberColumn(format="percent") for name in ("Точность", "ROI")
+    })
+    st.caption("Меньшие Brier и Log Loss лучше. Для расчёта ROI берём по одной условной единице "
+               "на самый вероятный исход каждого источника по общей проверенной линии на момент показа. "
+               "Число таких матчей указано в графе «С ценой». Это моделирование, а не доход портфеля.")
+
+
 def render():
     D = st.session_state.data
     tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
         ["📊 Обзор", "🏆 По лигам", "📅 По дням", "🎯 По рынкам", "🤖 ИИ против модели", "⚽ Результаты"])
     with tab1:
+        _render_comparison()
         _render_overview(D)
     with tab2:
         _render_by_league(D)

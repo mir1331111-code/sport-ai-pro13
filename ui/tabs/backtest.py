@@ -1,10 +1,18 @@
 """ui/tabs/backtest.py — walk-forward бэктест."""
 from __future__ import annotations
 
+from datetime import datetime
+from itertools import groupby
+import math
+
 import streamlit as st
 
 from config import DIV_NAMES
-from data.sources import load_seasonal, parse_date
+from data.fixture_time import app_timezone
+from data.seasonal import SEASON_FILES, season_start
+from data.sources import load_seasonal, season_str
+from model.training import prepare_completed_training_rows
+from model.shot_xg import enrich_history_with_shot_xg
 from model.engine import Engine
 from betting.kelly import edge, expected_value, kelly
 
@@ -16,7 +24,7 @@ def _f(value):
 
         value = float(value)
 
-        if value <= 0:
+        if not math.isfinite(value) or value <= 1:
             return None
 
         return value
@@ -59,40 +67,12 @@ def _max_drawdown(equity_curve):
 
 
 def _pick_historical_odds(row):
-    """
-    Берём реальные исторические букмекерские odds.
-
-    Приоритет:
-    Pinnacle -> Bet365.
-
-    Возвращаем:
-        {
-            "П1": ...,
-            "X": ...,
-            "П2": ...
-        }
-    """
-
-    p1 = (
-        _f(row.get("PSH"))
-        or _f(row.get("B365H"))
-    )
-
-    draw = (
-        _f(row.get("PSD"))
-        or _f(row.get("B365D"))
-    )
-
-    p2 = (
-        _f(row.get("PSA"))
-        or _f(row.get("B365A"))
-    )
-
-    return {
-        "П1": p1,
-        "X": draw,
-        "П2": p2,
-    }
+    """Require all three outcomes at the same bookmaker."""
+    for prefix in ("PS", "B365"):
+        line = [_f(row.get(prefix + pick)) for pick in "HDA"]
+        if all(line):
+            return dict(zip(("П1", "X", "П2"), line))
+    return {}
 
 
 def _best_signal(P, odds, min_edge, min_ev):
@@ -166,30 +146,69 @@ def _best_signal(P, odds, min_edge, min_ev):
     return candidates[0]
 
 
+def _simulate(engine, games, *, min_train, min_edge, min_ev, mode, flat_pct, kelly_frac,
+              initial_bank, progress):
+    """All forecasts and stake sizes on a date use only earlier dates."""
+    bank = initial_bank
+    equity = [bank]
+    log = []
+    processed = 0
+    for day, group in groupby(games, key=lambda item: item["match_date"].date()):
+        batch = list(group)
+        # Engine.learn_batch returns predictions made before learning this date.
+        predictions = engine.learn_batch(batch)
+        day_bank = remaining = bank
+        if processed >= min_train:
+            for game, prediction in zip(batch, predictions, strict=True):
+                if prediction.get("model_support_status") != "team_supported":
+                    continue
+                odds = _pick_historical_odds(game["row"])
+                signal = _best_signal(prediction, odds, min_edge, min_ev)
+                if not signal:
+                    continue
+                pick, prob, odd = signal["pick"], signal["prob"], signal["odd"]
+                size = (kelly(prob=prob, odds=odd, bank=day_bank, frac=kelly_frac, cap=0.05)
+                        if mode == "Kelly" else day_bank * flat_pct / 100)
+                stake = round(min(size, day_bank * 0.05, remaining), 2)
+                if stake <= 0:
+                    continue
+                remaining -= stake
+                won = _result(pick, game["home_goals"], game["away_goals"])
+                pnl = round(stake * (odd - 1.0) if won else -stake, 2)
+                bank = round(bank + pnl, 2)
+                log.append({
+                    "date": day.isoformat(), "home": game["home"], "away": game["away"],
+                    "pick": pick, "prob": round(prob, 4), "odd": round(odd, 3),
+                    "edge": round(signal["edge"], 4), "ev": round(signal["ev"], 4),
+                    "stake": stake, "won": won, "pnl": pnl, "bank": bank,
+                })
+        processed += len(batch)
+        equity.append(bank)
+        progress(processed / len(games))
+    return log, equity
+
+
 def render(matrix_n):
     st.header("Бэктест (walk-forward)")
 
     st.caption(
-        "Исторические букмекерские коэффициенты. "
-        "Модель не видит результат матча до формирования сигнала."
+        "Базовая модель 1X2. Все прогнозы и размеры ставок за день используют данные до начала дня. "
+        "Учитываются матчи с историей обеих команд и полной линией одного букмекера. "
+        "Точное время получения архивных цен неизвестно."
     )
 
     b1, b2, b3, b4 = st.columns(4)
 
     bt_div = b1.selectbox(
         "Лига",
-        list(DIV_NAMES.keys()),
+        [key for key in DIV_NAMES if key in SEASON_FILES],
         format_func=lambda k: DIV_NAMES[k],
     )
 
+    year = season_start(bt_div, datetime.now(app_timezone()).date())
     bt_season = b2.selectbox(
-        "Сезон",
-        [
-            "2526",
-            "2425",
-            "2324",
-        ],
-        index=1,
+        "Сезон", [season_str(year - offset) for offset in range(5)], index=1,
+        format_func=lambda season: f"20{season[:2]}/{season[2:]}",
     )
 
     bt_edge = b3.slider(
@@ -251,286 +270,28 @@ def render(matrix_n):
         bt_season,
     )
 
-    rows_all = [
-        r
-        for r in rows_all
-        if r.get("FTHG") not in (None, "")
-        and r.get("FTAG") not in (None, "")
-        and parse_date(
-            r.get("Date", "")
-        )
-    ]
-
-    rows_all.sort(
-        key=lambda r: parse_date(
-            r.get("Date", "")
-        )
-    )
-
-    if len(rows_all) < 150:
-        st.error(
-            "Мало матчей для бэктеста. "
-            "Нужно минимум 150."
-        )
+    history = {bt_div: [rows_all]}
+    enrich_history_with_shot_xg(history, [bt_div])
+    games, _ = prepare_completed_training_rows(history, [bt_div])
+    today = datetime.now(app_timezone()).date()
+    games = [game for game in games if game["match_date"].date() < today]
+    if len(games) < 150:
+        st.error("Для проверки нужно минимум 150 завершённых матчей. Выберите более ранний сезон.")
         return
 
-    # ================================================================
-    # Параметры
-    # ================================================================
-
     INITIAL_BANK = 10000.0
-    MIN_TRAIN_MATCHES = 120
-
-    engine = Engine(
-        matrix_n=matrix_n
+    progress = st.progress(0.0)
+    log, equity_curve = _simulate(
+        Engine(matrix_n=matrix_n), games, min_train=120, min_edge=bt_edge, min_ev=bt_ev,
+        mode=bt_mode, flat_pct=flat_pct, kelly_frac=kelly_frac,
+        initial_bank=INITIAL_BANK, progress=progress.progress,
     )
-
-    bank = INITIAL_BANK
-
-    log = []
-    equity_curve = [
-        bank
-    ]
-
-    peak_bank = bank
-
-    progress = st.progress(
-        0.0
-    )
-
-    total = len(rows_all)
-
-    # ================================================================
-    # WALK-FORWARD
-    # ================================================================
-
-    for j, r in enumerate(rows_all):
-        h = (
-            r.get("HomeTeam")
-            or ""
-        ).strip()
-
-        a = (
-            r.get("AwayTeam")
-            or ""
-        ).strip()
-
-        if not h or not a:
-            continue
-
-        try:
-            hg = float(
-                r["FTHG"]
-            )
-
-            ag = float(
-                r["FTAG"]
-            )
-
-        except (
-            TypeError,
-            ValueError,
-        ):
-            continue
-
-        md = parse_date(
-            r.get("Date", "")
-        )
-
-        if not md:
-            continue
-
-        # ------------------------------------------------------------
-        # После начального training window начинаем тестировать.
-        #
-        # ВАЖНО:
-        # predict вызывается ДО learn_step текущего матча.
-        # Значит результат текущего матча не попадает в модель.
-        # ------------------------------------------------------------
-
-        if j >= MIN_TRAIN_MATCHES:
-            try:
-                P = engine.predict(
-                    h,
-                    a,
-                    bt_div,
-                    match_date=md,
-                    cup=bt_div in (
-                        "C1",
-                        "EL",
-                        "EC",
-                    ),
-                )
-
-            except Exception:
-                P = None
-
-            if P:
-                historical_odds = (
-                    _pick_historical_odds(r)
-                )
-
-                signal = _best_signal(
-                    P,
-                    historical_odds,
-                    bt_edge,
-                    bt_ev,
-                )
-
-                if signal is not None:
-                    pick = signal["pick"]
-                    prob = signal["prob"]
-                    odd = signal["odd"]
-                    market_edge = signal["edge"]
-                    ev = signal["ev"]
-
-                    # ------------------------------------------------
-                    # Размер ставки
-                    # ------------------------------------------------
-
-                    if bt_mode == "Kelly":
-                        stake = kelly(
-                            prob=prob,
-                            odds=odd,
-                            bank=bank,
-                            frac=kelly_frac,
-                            cap=0.05,
-                        )
-
-                    else:
-                        stake = round(
-                            bank
-                            * (
-                                flat_pct
-                                / 100.0
-                            ),
-                            2,
-                        )
-
-                    # Без отрицательных/нулевых ставок.
-                    stake = max(
-                        0.0,
-                        float(stake),
-                    )
-
-                    # Абсолютный safety cap:
-                    # максимум 5% банка.
-                    stake = round(
-                        min(
-                            stake,
-                            bank * 0.05,
-                        ),
-                        2,
-                    )
-
-                    if stake > 0:
-                        won = _result(
-                            pick,
-                            hg,
-                            ag,
-                        )
-
-                        if won:
-                            pnl = (
-                                stake
-                                * (odd - 1.0)
-                            )
-
-                        else:
-                            pnl = -stake
-
-                        bank += pnl
-
-                        equity_curve.append(
-                            bank
-                        )
-
-                        peak_bank = max(
-                            peak_bank,
-                            bank,
-                        )
-
-                        log.append(
-                            {
-                                "date": md.strftime(
-                                    "%Y-%m-%d"
-                                ),
-                                "home": h,
-                                "away": a,
-                                "pick": pick,
-                                "prob": round(
-                                    prob,
-                                    4,
-                                ),
-                                "odd": round(
-                                    odd,
-                                    3,
-                                ),
-                                "edge": round(
-                                    market_edge,
-                                    4,
-                                ),
-                                "ev": round(
-                                    ev,
-                                    4,
-                                ),
-                                "stake": round(
-                                    stake,
-                                    2,
-                                ),
-                                "won": won,
-                                "pnl": round(
-                                    pnl,
-                                    2,
-                                ),
-                                "bank": round(
-                                    bank,
-                                    2,
-                                ),
-                            }
-                        )
-
-        # ------------------------------------------------------------
-        # После прогноза текущий матч добавляется в модель.
-        # ------------------------------------------------------------
-
-        try:
-            engine.learn_step(
-                h,
-                a,
-                hg,
-                ag,
-                r,
-                lg=bt_div,
-                match_num=j,
-                total=total,
-                match_date=md,
-            )
-
-        except Exception:
-            pass
-
-        if j % 25 == 0:
-            progress.progress(
-                min(
-                    1.0,
-                    j / max(
-                        1,
-                        total,
-                    ),
-                )
-            )
-
-    progress.progress(1.0)
-
-    # ================================================================
-    # Результаты
-    # ================================================================
+    bank = equity_curve[-1]
+    st.caption("Банк и просадка рассчитываются по итогам каждого игрового дня.")
 
     if not log:
         st.warning(
-            "Сигналов нет. "
-            "Попробуй уменьшить min edge / min EV."
+            "На этом периоде нет матчей, которые прошли все условия отбора."
         )
         return
 

@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from data import sources
+from data import legacy_odds as sources
 
 
 class _Response:

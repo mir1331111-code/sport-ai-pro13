@@ -373,7 +373,7 @@ class ScanLedger:
                 ).fetchone()
         return self.cards_for_run(row["scan_run_id"]) if row else []
 
-    def mark_run_failed(self, scan_run_id: str, message: str) -> None:
+    def mark_run_failed(self, scan_run_id: str, message: str, *, partial=False) -> None:
         """Mark an interrupted scan while retaining every fixture snapshot already saved."""
         run_id = str(scan_run_id or "").strip()
         if not run_id:
@@ -393,13 +393,13 @@ class ScanLedger:
             report.append(str(message)[:500])
             conn.execute(
                 """
-                UPDATE scan_runs SET status='failed',completed_at=?,report_json=?,
+                UPDATE scan_runs SET status=?,completed_at=?,report_json=?,
                     forecast_cards=(
                         SELECT COUNT(*) FROM scan_run_cards WHERE scan_run_id=?
                     )
                 WHERE scan_run_id=? AND status <> 'completed'
                 """,
-                (_now(), _json(report[-200:]), run_id, run_id),
+                ("partial" if partial else "failed", _now(), _json(report[-200:]), run_id, run_id),
             )
 
     def record_run(
@@ -410,6 +410,7 @@ class ScanLedger:
         cards: list[dict],
         report: list[str] | None = None,
         status: str = "completed",
+        before_commit=None,
     ) -> dict[str, int]:
         run_id = str(scan_run_id or "").strip()
         if not run_id:
@@ -471,6 +472,7 @@ class ScanLedger:
                 (card.get("main_forecast_key"), "main_1x2"),
                 (card.get("ai_forecast_key"), "independent_ai_1x2"),
                 (card.get("joint_poisson_forecast_key"), "joint_poisson_1x2"),
+                (card.get("rating_forecast_key"), "rating_1x2"),
             ]
             market_keys = dict(card.get("market_forecast_keys") or {})
             keys.extend(
@@ -611,15 +613,16 @@ class ScanLedger:
                     edge=excluded.edge,gates_json=excluded.gates_json""",
                 decision_rows,
             )
+            links = {
+                "fixtures": len(fixture_rows),
+                "forecasts": len(forecast_rows),
+                "decisions": len(decision_rows),
+            }
+            if before_commit is not None:
+                before_commit(conn, links)
             if status == "completed":
                 prune_completed_scan_details(conn)
-            conn.commit()
-
-        return {
-            "fixtures": len(fixture_rows),
-            "forecasts": len(forecast_rows),
-            "decisions": len(decision_rows),
-        }
+        return links
 
     @staticmethod
     def _decode_run(row: Mapping[str, Any]) -> dict:

@@ -23,6 +23,8 @@ import requests
 
 from security import cache_get, cache_put
 from data.fixture_time import app_timezone
+from data.score_status import espn_result_status
+from data.public_http import public_ca_bundle, public_proxies
 
 log = logging.getLogger("scores")
 
@@ -177,15 +179,16 @@ def _ttl(date_iso: str) -> int:
 
 # ============ ESPN ============
 def _espn_day(date_iso: str) -> list:
-    # v5 invalidates pre-archive cache rows that had no date/league metadata.
-    ck = f"espn_day_v5_{date_iso}"
+    # Invalidate old results without a verified full-time status.
+    ck = f"espn_day_v6_{date_iso}"
     cached = cache_get(ck, _ttl(date_iso))
     if isinstance(cached, list):
         return cached
     try:
         r = _sess.get(ESPN_URL,
                       params={"dates": date_iso.replace("-", ""), "limit": 500},
-                      timeout=15, proxies=NO_PROXY)
+                      timeout=15, proxies=public_proxies(ESPN_URL) or NO_PROXY,
+                      verify=public_ca_bundle(), allow_redirects=False)
     except requests.RequestException as e:
         log.warning("espn error %s: %s", date_iso, type(e).__name__)
         return []
@@ -197,7 +200,8 @@ def _espn_day(date_iso: str) -> list:
         try:
             comp = (e.get("competitions") or [{}])[0]
             stype = (comp.get("status") or {}).get("type") or {}
-            if not stype.get("completed"):
+            status = espn_result_status(stype)
+            if not status:
                 continue
             home = away = None
             for t in comp.get("competitors") or []:
@@ -208,14 +212,12 @@ def _espn_day(date_iso: str) -> list:
                     away = (name, t.get("score"))
             if not home or not away or home[1] is None or away[1] is None:
                 continue
-            sname = str(stype.get("name") or "").upper()
-            extra = any(x in sname for x in ("AET", "PEN", "EXTRA"))
             league_meta = e.get("league") or {}
             event_day = _source_local_day(e.get("date")) or date_iso
             out.append({
                 "home": home[0], "away": away[0],
                 "hs": int(home[1]), "as": int(away[1]),
-                "status": "AET" if extra else "FT",
+                "status": status,
                 "date": event_day,
                 "kickoff_at": e.get("date"),
                 "league": str(league_meta.get("name") or "ESPN Soccer"),
@@ -463,8 +465,9 @@ def _olb_league(league: str, season: int) -> list:
     if isinstance(cached, list):
         return cached
     try:
-        r = _sess.get(f"https://api.openligadb.de/getmatchdata/{league}/{season}",
-                      timeout=20, proxies=NO_PROXY)
+        url = f"https://api.openligadb.de/getmatchdata/{league}/{season}"
+        r = _sess.get(url, timeout=20, proxies=public_proxies(url) or NO_PROXY,
+                      verify=public_ca_bundle(), allow_redirects=False)
     except requests.RequestException as e:
         log.warning("olb %s error: %s", league, type(e).__name__)
         return []

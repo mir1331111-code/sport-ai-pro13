@@ -56,17 +56,56 @@ class ScanUIRecoveryTests(unittest.TestCase):
                 self.assertEqual(meta["partial_run"], status != "completed")
                 self.assertEqual(meta["forecast_cards"], 2)
 
-    def test_dashboard_hides_stale_fixtures_without_adding_scan_buttons(self):
-        for cards in ([], [{"fixture_id": "old", "kickoff_utc": "2020-01-01T15:00:00Z"}]):
-            with self.subTest(cards=cards):
+    def test_dashboard_recovers_stale_schedule_and_only_scans_on_click(self):
+        from ui.tabs import dashboard
+        now = datetime.now(timezone.utc)
+        cards = [{"fixture_id": str(i), "kickoff_utc": "2020-01-01T15:00:00Z"} for i in range(376)]
+        matches = [
+            {"kickoff_utc": (now + timedelta(minutes=offset)).isoformat(),
+             "HomeTeam": home, "AwayTeam": "Away", "League": "League"}
+            for offset, home in ((-1, "Expired"), (60, "Next"))
+        ]
+        app = AppTest.from_string("from ui.tabs.dashboard import render\nrender()")
+        app.session_state["data"] = {"cards": cards}
+        with patch.object(dashboard, "load_scan_schedule_snapshot", return_value=None), \
+                patch.object(dashboard, "_public_schedule", return_value=(matches, True)):
+            app.run(timeout=15)
+            self.assertFalse(app.exception)
+            self.assertTrue(any("376" in item.value for item in app.info))
+            self.assertEqual(list(app.dataframe[0].value["Матч"]), ["Next — Away"])
+            self.assertNotIn("Прогноз", app.dataframe[0].value)
+            self.assertNotIn("_scanner_autostart_next", app.session_state)
+            app.button(key="mc_scan_now").click().run()
+            self.assertTrue(app.session_state["_scanner_autostart_next"])
+            self.assertEqual(app.session_state["_pending_terminal_navigation_v16"], "🏟 Сканер матчей")
+            self.assertEqual(app.session_state["data"]["cards"], cards)
+
+    def test_no_fixtures_distinguishes_empty_from_offline(self):
+        from ui.tabs import dashboard
+        for ok in (True, False):
+            with self.subTest(ok=ok), patch.object(dashboard, "load_scan_schedule_snapshot", return_value=None), \
+                    patch.object(dashboard, "_public_schedule", return_value=([], ok)):
                 app = AppTest.from_string("from ui.tabs.dashboard import render\nrender()")
-                app.session_state["data"] = {"cards": cards}
-                app.run()
+                app.session_state["data"] = {"cards": []}
+                app.run(timeout=15)
                 self.assertFalse(app.exception)
-                self.assertFalse(app.button)
                 self.assertFalse(app.dataframe)
-                self.assertTrue(any("Предстоящих матчей с прогнозом пока нет" in item.value
-                                    for item in app.info))
+                self.assertEqual(bool(app.warning), not ok)
+                self.assertFalse(app.button(key="mc_scan_now").disabled)
+
+    def test_schedule_preview_prefers_local_fixtures_and_never_promotes_a_generic_prior(self):
+        from ui.tabs import dashboard
+        now = datetime.now(timezone.utc)
+        later = (now + timedelta(hours=1)).isoformat()
+        cards = [dict(fixture_id="a", kickoff_utc=later, match="A vs B",
+                      model_support_status="prior_only", p1=.42, px=.29, p2=.29)]
+        self.assertFalse(dashboard._focus_fixtures(cards, now))
+        snapshot = {"fixtures": [{"kickoff": later, "home": "C", "away": "D", "league": "E0"}]}
+        with patch.object(dashboard, "_public_schedule") as api, \
+                patch.object(dashboard, "load_scan_schedule_snapshot", return_value=snapshot):
+            self.assertEqual(dashboard._preview_schedule(cards, now)[0][0][1], "A — B")
+            self.assertEqual(dashboard._preview_schedule([], now)[0][0][1], "C — D")
+            api.assert_not_called()
 
     def test_scanner_calendar_window_includes_day_seven_but_not_day_eight(self):
         now = datetime(2026, 12, 5, 12, tzinfo=ZoneInfo("Asia/Yekaterinburg"))

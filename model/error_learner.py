@@ -33,7 +33,7 @@ def verified_learning_times(row):
         if home is None or away is None or min(home, away) < 0:
             return None
         outcome = "H" if home > away else "A" if away > home else "D"
-    except (KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return None
     return (forecast, saved, kickoff, settled) if forecast <= saved < kickoff < settled and outcome == row["result"] else None
 

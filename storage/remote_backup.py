@@ -759,7 +759,7 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
     return {"ok": False, "state": "backup_error", "message": message}
 
 
-def remote_backup_status() -> dict[str, Any]:
+def remote_backup_status(db_path: str | os.PathLike | None = None) -> dict[str, Any]:
     """Return non-secret status for the application settings panel."""
     gist_id, token, key = _credentials()
     if not token or not key:
@@ -782,11 +782,23 @@ def remote_backup_status() -> dict[str, Any]:
                 "ok": False, "state": "no_remote_backup",
                 "message": "Secret Gist is connected; SQLite backup has not been uploaded yet",
             }
+        # A decryptable older backup does not prove that the current database
+        # is safe to redeploy. Compare snapshots without uploading anything.
+        raw_size = len(raw)
+        del raw
+        if db_path is not None:
+            local_sha = hashlib.sha256(_snapshot_sqlite(db_path)).hexdigest()
+            if local_sha != manifest["raw_sha256"]:
+                return {
+                    "ok": False, "state": "local_different",
+                    "message": "Remote SQLite is intact but differs from the local snapshot",
+                    "backup_at": manifest.get("created_at"), "tables": counts,
+                }
         return {
             "ok": True, "state": "current",
             "message": "Encrypted SQLite backup decrypted and passed SQLite integrity_check",
             "backup_at": manifest.get("created_at"),
-            "bytes": len(raw),
+            "bytes": raw_size,
             "parts": manifest.get("parts"),
             "tables": counts,
         }

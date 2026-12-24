@@ -4,7 +4,7 @@ import os
 from datetime import datetime
 from unittest.mock import patch
 
-from data.sources import _prognozist_extract_row_odds
+from data.legacy_odds import _prognozist_extract_row_odds
 
 
 class PrognozistOddsParserTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
         )
 
     def test_match_detail_href_stays_attached_to_row_odds(self):
-        from data.sources import _prognozist_rows
+        from data.legacy_odds import _prognozist_rows
 
         html = (
             '<table><tr>'
@@ -51,7 +51,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
         )
 
     def test_prognozist_fixture_requires_clear_teams_date_and_full_line(self):
-        from data.sources import _prognozist_fixture_from_item
+        from data.legacy_odds import _prognozist_fixture_from_item
         item = {
             "cells": ["25.10.2026", "19:30", "Атлетико Мадрид", "Севилья", "1.95", "3.40", "4.10"],
             "odds": {"П1": 1.95, "X": 3.40, "П2": 4.10},
@@ -65,7 +65,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
         self.assertEqual(fixture["prognozist_odds"]["X"], 3.40)
 
     def test_prognozist_fixture_does_not_guess_compact_team_split(self):
-        from data.sources import _prognozist_fixture_from_item
+        from data.legacy_odds import _prognozist_fixture_from_item
         item = {
             "cells": ["21:00СкороМанчестер Сити U21Сток Сити U21П11.14X6.35П211.50"],
             "odds": {"П1": 1.14, "X": 6.35, "П2": 11.50},
@@ -73,7 +73,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
         self.assertIsNone(_prognozist_fixture_from_item(item, today=datetime(2026, 10, 25).date()))
 
     def test_parses_real_match_centre_heading_and_russian_date(self):
-        from data.sources import _prognozist_parse_detail_heading
+        from data.legacy_odds import _prognozist_parse_detail_heading
         fixture = _prognozist_parse_detail_heading(
             "Зенит — Динамо Махачкала прогноз на 25 октября 2026 в 18:30 МСК",
             {"П1": 1.26, "X": 6.05, "П2": 12.25},
@@ -87,7 +87,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
         self.assertEqual(fixture["prognozist_odds"]["П2"], 12.25)
 
     def test_compact_match_centre_row_uses_detail_page_not_guessed_split(self):
-        from data import sources
+        from data import legacy_odds as sources
         item = {
             "cells": ["/mc/football/zenit-sankt-peterburg-dinamo-mahachkala-31127120/",
                       "18:30СкороЗенитДинамо МахачкалаП11.26X6.05П212.25—"],
@@ -102,7 +102,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
         fetch.assert_called_once()
 
     def test_extracts_btts_and_main_goal_total_prices(self):
-        from data.sources import _prognozist_extract_extra_markets
+        from data.legacy_odds import _prognozist_extract_extra_markets
         html = """
         <h2>Коэффициенты Marathon</h2>
         <h2>Тотал голов</h2><div>Больше 2.5 1.91 Меньше 2.5 1.89</div>
@@ -114,7 +114,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
         self.assertEqual(result["total_market_odds"], {"ТБ 2.5": 1.91, "ТМ 2.5": 1.89})
 
     def test_parses_compact_marathon_line_total_formats(self):
-        from data.sources import _prognozist_extract_extra_markets
+        from data.legacy_odds import _prognozist_extract_extra_markets
         html = """
         <h2>Коэффициенты Marathon</h2>
         <div>Тотал бол. (3.5) 2.375; Тотал мен. (3.5) 1.60</div>
@@ -129,7 +129,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
         self.assertNotIn("ТБ 1.5", result["total_market_odds"])
 
     def test_extracts_total_corners_and_cards_as_distinct_markets(self):
-        from data.sources import _prognozist_extract_extra_markets
+        from data.legacy_odds import _prognozist_extract_extra_markets
         html = """
         <h2>Коэффициенты Marathon</h2>
         <h2>Тотал угловых</h2><div>Больше 9.5 1.87 Меньше 9.5 1.93</div>
@@ -142,19 +142,19 @@ class PrognozistOddsParserTests(unittest.TestCase):
         self.assertEqual(result["stat_market_odds"]["Карты ТМ 4.5"], 1.90)
 
     def test_american_odds_conversion(self):
-        from data.sources import _american_to_decimal
+        from data.legacy_odds import _american_to_decimal
         self.assertAlmostEqual(_american_to_decimal(-110), 1.9090909, places=5)
         self.assertAlmostEqual(_american_to_decimal(150), 2.5, places=5)
         self.assertIsNone(_american_to_decimal(0))
 
     def test_rundown_sport_mapping_is_limited_to_supported_leagues(self):
-        from data.sources import THERUNDOWN_SPORT_BY_DIV
+        from data.legacy_odds import THERUNDOWN_SPORT_BY_DIV
         self.assertEqual(THERUNDOWN_SPORT_BY_DIV["E0"], 11)
         self.assertEqual(THERUNDOWN_SPORT_BY_DIV["SP1"], 14)
         self.assertNotIn("R1", THERUNDOWN_SPORT_BY_DIV)
 
     def test_prognozist_source_is_disabled_without_explicit_permission(self):
-        from data.sources import _prognozist_allowed, _sess
+        from data.legacy_odds import _prognozist_allowed, _sess
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": ""}):
             with patch.object(_sess, "get") as mocked_get:
                 self.assertFalse(_prognozist_allowed("https://prognozist.ru/mc/football/"))
@@ -235,12 +235,12 @@ class PrognozistOddsParserTests(unittest.TestCase):
                 mocked_get.assert_not_called()
 
     def test_source_status_reports_safe_default(self):
-        from data.sources import prognozist_source_status
+        from data.legacy_odds import prognozist_source_status
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": ""}):
             self.assertEqual(prognozist_source_status(), "disabled_permission")
 
     def test_odds_api_does_not_match_senior_fixture_to_u21_event(self):
-        from data import sources
+        from data import legacy_odds as sources
         events = [{
             "home_team": "Manchester City U21",
             "away_team": "Arsenal",
@@ -261,7 +261,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
             ))
 
     def test_prognozist_match_respects_home_away_order(self):
-        from data.sources import _prognozist_match
+        from data.legacy_odds import _prognozist_match
         self.assertTrue(_prognozist_match(
             ["Manchester United", "Manchester City", "П1 2.10 X 3.20 П2 3.50"],
             "Manchester United", "Manchester City",
@@ -272,14 +272,14 @@ class PrognozistOddsParserTests(unittest.TestCase):
         ))
 
     def test_prognozist_match_does_not_confuse_city_and_united(self):
-        from data.sources import _prognozist_match
+        from data.legacy_odds import _prognozist_match
         self.assertFalse(_prognozist_match(
             ["Manchester City", "Arsenal", "П1 2.10 X 3.20 П2 3.50"],
             "Manchester United", "Arsenal",
         ))
 
     def test_match_lookup_uses_line_only_when_permission_enabled(self):
-        from data import sources
+        from data import legacy_odds as sources
         odds = {"П1": 2.1, "X": 3.2, "П2": 3.5}
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": ""}):
             with patch.object(sources, "cache_get", return_value=odds) as cached:
@@ -287,7 +287,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
                 cached.assert_not_called()
 
     def test_match_lookup_honors_streamlit_secret_permission(self):
-        from data import sources
+        from data import legacy_odds as sources
         odds = {"П1": 2.1, "X": 3.2, "П2": 3.5}
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": ""}):
             with (
@@ -306,7 +306,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
                 )
 
     def test_cached_prognozist_odds_do_not_bypass_robots_block(self):
-        from data import sources
+        from data import legacy_odds as sources
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": "1"}):
             with (
                 patch.object(sources, "_prognozist_allowed", return_value=False),
@@ -316,7 +316,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
                 cached.assert_not_called()
 
     def test_cached_prognozist_line_index_does_not_bypass_robots_block(self):
-        from data import sources
+        from data import legacy_odds as sources
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": "1"}):
             with (
                 patch.object(sources, "_prognozist_allowed", return_value=False),
@@ -328,7 +328,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
                 cached.assert_not_called()
 
     def test_match_lookup_returns_unique_real_line(self):
-        from data import sources
+        from data import legacy_odds as sources
         odds = {"П1": 2.1, "X": 3.2, "П2": 3.5}
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": "1"}):
             with (
@@ -346,7 +346,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
                 )
 
     def test_match_lookup_rejects_line_for_different_calendar_date(self):
-        from data import sources
+        from data import legacy_odds as sources
         odds = {"П1": 2.1, "X": 3.2, "П2": 3.5}
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": "1"}):
             with (
@@ -364,7 +364,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
                 )
 
     def test_match_lookup_rejects_ambiguous_lines(self):
-        from data import sources
+        from data import legacy_odds as sources
         odds_a = {"П1": 2.1, "X": 3.2, "П2": 3.5}
         odds_b = {"П1": 2.2, "X": 3.1, "П2": 3.4}
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": "1"}):
@@ -387,13 +387,13 @@ class PrognozistOddsParserTests(unittest.TestCase):
 
 
     def test_prognozist_matches_russian_match_centre_names_to_english_fixtures(self):
-        from data.sources import _prognozist_match
+        from data.legacy_odds import _prognozist_match
         row = ["17:00СкороЛиверпульБрайтонП12.12X3.98П23.24—"]
         self.assertTrue(_prognozist_match(row, "Liverpool", "Brighton & Hove Albion"))
         self.assertFalse(_prognozist_match(row, "Brighton & Hove Albion", "Liverpool"))
 
     def test_prognozist_lookup_returns_public_russian_page_line(self):
-        from data import sources
+        from data import legacy_odds as sources
         odds = {"П1": 2.12, "X": 3.98, "П2": 3.24}
         with patch.dict(os.environ, {"PROGNOZIST_PERMISSION": "1"}):
             with (
@@ -412,7 +412,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
 
     def test_odds_api_retries_h2h_when_endpoint_rejects_market_combo(self):
         from types import SimpleNamespace
-        from data import sources
+        from data import legacy_odds as sources
         events = [{
             "home_team": "Liverpool",
             "away_team": "Brighton & Hove Albion",
@@ -453,7 +453,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
 
 
     def test_unlabelled_decimal_odds_cells_are_not_mistaken_for_dates(self):
-        from data import sources
+        from data import legacy_odds as sources
         odds = {"П1": 2.60, "X": 3.10, "П2": 2.90}
         item = {
             "text": "Liverpool Brighton 2.60 3.10 2.90",
@@ -476,7 +476,7 @@ class PrognozistOddsParserTests(unittest.TestCase):
 
     def test_odds_api_retries_h2h_when_featured_markets_are_rejected(self):
         from types import SimpleNamespace
-        from data import sources
+        from data import legacy_odds as sources
 
         events = [{
             "home_team": "Arsenal",
@@ -522,7 +522,7 @@ if __name__ == "__main__":
     unittest.main()
 
     def test_prognozist_matches_returns_empty_line_without_name_error(self):
-        from data import sources
+        from data import legacy_odds as sources
         with (
             patch.object(sources, "prognozist_permission_enabled", return_value=True),
             patch.object(sources, "_prognozist_line_index", return_value=[]),

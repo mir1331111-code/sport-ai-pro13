@@ -38,7 +38,8 @@ class IndependentForecastTests(unittest.TestCase):
             row, = ledger.rows()
             self.assertIn("20b", row["model_version"])
             self.assertTrue(row["timing_verified"])
-            ledger.settle(card["ai_forecast_key"], "H", home_score=2, away_score=1)
+            ledger.settle(card["ai_forecast_key"], "H", home_score=2, away_score=1,
+                          settled_at=kickoff + timedelta(hours=2))
             report = compare_forecast_rows(ledger.rows(), verified_timing_only=True)
             self.assertEqual(report["ai_metrics_by_version"][0]["accuracy"], 1)
             self.assertEqual(report["paired_n"], 0)
@@ -368,12 +369,15 @@ class IndependentForecastTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = directory + "/audit.sqlite"
             result = record_scan_forecasts([card], db_path=path, now=late, timezone_name="UTC")
+            self.assertEqual(result["skipped_started"], 1)
+            self.assertEqual(ForecastLedger(path).rows(), [])
+            # Before kickoff only the main forecast has arrived.
+            result = record_scan_forecasts([card], db_path=path, now=start, timezone_name="UTC")
             self.assertEqual(result["main_recorded"], 1)
             self.assertEqual(result["ai_recorded"], 0)
             self.assertEqual(result["market_recorded"], 0)
             row, = ForecastLedger(path).rows()
             self.assertEqual(row["forecast_at"], start.isoformat())
-            self.assertEqual(row["timing_verified"], 1)
             self.assertEqual(row["odds_received_at"], start.isoformat())
 
     def test_scan_records_pre_kickoff_main_and_ai_once(self):

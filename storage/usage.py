@@ -508,19 +508,34 @@ def _mirror_app_state(snapshot: dict) -> dict:
     return data
 
 
-def set_local_data(data: dict) -> bool:
+def set_local_data(data: dict, *, transaction=None, schedule_failure_only=False) -> bool | dict:
     """Save dashboard/settings without overwriting a newer portfolio."""
     from storage import sqlite_store as db
 
+    if transaction is not None:
+        # The publisher mirrors only after both SQLite writes have committed.
+        return db.save_state_in_transaction(
+            transaction, _safe_app_state(data), time.time_ns(), preserve_portfolio=True,
+        )
     try:
         if not db.SQLITE_BOOT_OK and not db.db_init():
             return False
-        snapshot = db.save_app_state(_safe_app_state(data), time.time_ns(), preserve_portfolio=True)
+        if schedule_failure_only:
+            # An older tab can finish with a timeout after another tab has published.
+            with db._write_transaction() as conn:
+                current = db._load_app_state(conn)
+                previous = current["data"] if current else data
+                result = {**previous, "scan_failure": data["scan_failure"]}
+                snapshot = db.save_state_in_transaction(
+                    conn, _safe_app_state(result), time.time_ns(), preserve_portfolio=True,
+                )
+        else:
+            snapshot = db.save_app_state(_safe_app_state(data), time.time_ns(), preserve_portfolio=True)
     except Exception as exc:
         log.error("Portfolio/dashboard state was not persisted (%s).", type(exc).__name__)
         return False
     _mirror_app_state(snapshot)
-    return True
+    return snapshot if schedule_failure_only else True
 
 
 def latest_portfolio(data: dict) -> dict:

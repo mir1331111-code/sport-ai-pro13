@@ -343,6 +343,10 @@ def _valid_probabilities(values: dict[str, Any]) -> dict[str, float] | None:
     total = sum(result.values())
     if total <= 0:
         return None
+    # Keep the exact vector seen by the calibration preview when the only
+    # discrepancy is floating-point summation at machine precision.
+    if abs(total - 1.0) <= 1e-15:
+        return result
     return {key: value / total for key, value in result.items()}
 
 
@@ -599,6 +603,7 @@ def record_independent_ai_forecasts(cards, *, db_path=DB_FILE, now=None) -> int:
     """Append manual pre-match AI forecasts without replaying the scanner or learner."""
     ledger = ForecastLedger(db_path)
     existing = ledger.keys()
+    live = now is None
     now = now or datetime.now(timezone.utc)
     pending = []
     for card in cards:
@@ -619,7 +624,7 @@ def record_independent_ai_forecasts(cards, *, db_path=DB_FILE, now=None) -> int:
         if record["forecast_key"] not in existing:
             pending.append(record)
             existing.add(record["forecast_key"])
-    return len(ledger.record_predictions_batch(pending))
+    return len(ledger.record_predictions_batch(pending, live=live))
 
 
 def record_scan_forecasts(
@@ -629,10 +634,11 @@ def record_scan_forecasts(
 ) -> dict[str, int]:
     """Save one immutable pre-kickoff forecast per fixture/model; repeated scans are safe."""
     from model.joint_poisson import JOINT_POISSON_VERSION
+    from model.team_ratings import VERSION as RATING_VERSION, saved_rating
 
     stats = {
         "main_recorded": 0, "ai_recorded": 0, "market_recorded": 0,
-        "joint_poisson_recorded": 0,
+        "joint_poisson_recorded": 0, "rating_recorded": 0,
         "market_snapshots_recorded": 0, "market_snapshot_errors": 0,
         "learning_recorded": 0, "learning_promoted": 0, "learning_errors": 0,
         "prior_only_skipped": 0, "unsupported_history_skipped": 0,
@@ -664,6 +670,7 @@ def record_scan_forecasts(
     existing_market = market_ledger.keys()
     pending_main: list[dict[str, Any]] = []
     pending_joint_poisson: list[dict[str, Any]] = []
+    pending_ratings = []
     learning_previews = {}
     pending_ai: list[dict[str, Any]] = []
     pending_market: list[dict[str, Any]] = []
@@ -693,7 +700,7 @@ def record_scan_forecasts(
         legacy_timing = legacy_clock and not any(
             field in card for field in ("model_forecast_at", "ai_forecast_at", "market_forecast_at")
         )
-        if legacy_timing and kickoff <= now:
+        if kickoff <= now:
             stats["skipped_started"] += 1
             continue
 
@@ -741,18 +748,18 @@ def record_scan_forecasts(
                     **common,
                 })
                 existing.add(key)
-                candidate = _valid_probabilities(card.get("joint_poisson_forecast"))
-                candidate_key = f"{fixture_id}|{JOINT_POISSON_VERSION}"
-                if candidate is not None and main_at is not None and now < kickoff and candidate_key not in existing:
-                    card["joint_poisson_forecast_key"] = candidate_key
-                    pending_joint_poisson.append({
-                        "forecast_key": candidate_key,
-                        "model_version": JOINT_POISSON_VERSION,
-                        "probabilities": candidate,
-                        "forecast_at": main_at,
-                        "timing_verified": True,
-                        "xg_used": False,
-                        **common,
+                for version, field, candidate, pending in (
+                    (JOINT_POISSON_VERSION, "joint_poisson_forecast_key",
+                     _valid_probabilities(card.get("joint_poisson_forecast")), pending_joint_poisson),
+                    (RATING_VERSION, "rating_forecast_key", saved_rating(card), pending_ratings),
+                ):
+                    candidate_key = f"{fixture_id}|{version}"
+                    if candidate is None or main_at is None or now >= kickoff or candidate_key in existing:
+                        continue
+                    card[field] = candidate_key
+                    pending.append({
+                        "forecast_key": candidate_key, "model_version": version, "probabilities": candidate,
+                        "forecast_at": main_at, "timing_verified": True, "xg_used": False, **common,
                     })
                     existing.add(candidate_key)
             if main_at is not None and now < kickoff:
@@ -875,32 +882,35 @@ def record_scan_forecasts(
     def _flush_batch(
         pending: list[dict[str, Any]],
         batch_writer,
-        single_writer,
         counter: str,
     ) -> None:
         if not pending:
             return
         try:
-            inserted = batch_writer(pending)
+            inserted = batch_writer(pending, live=not legacy_clock)
             stats[counter] += len(inserted)
+            stats["skipped_started"] += len(pending) - len(inserted)
         except (ValueError, TypeError):
             # Preserve per-record error accounting if one malformed legacy card
             # prevents a whole batch from passing its immutable-payload checks.
             for record in pending:
                 try:
-                    single_writer(**record)
-                    stats[counter] += 1
+                    if batch_writer([record], live=not legacy_clock):
+                        stats[counter] += 1
+                    else:
+                        stats["skipped_started"] += 1
                 except (ValueError, TypeError):
                     stats["invalid"] += 1
 
     _flush_batch(
         pending_main, ledger.record_predictions_batch,
-        ledger.record_prediction, "main_recorded",
+        "main_recorded",
     )
     _flush_batch(
         pending_joint_poisson, ledger.record_predictions_batch,
-        ledger.record_prediction, "joint_poisson_recorded",
+        "joint_poisson_recorded",
     )
+    _flush_batch(pending_ratings, ledger.record_predictions_batch, "rating_recorded")
     recorded_at = now if legacy_clock else datetime.now(timezone.utc)
     snapshots = [
         dict(record, recorded_at=recorded_at) for record in pending_snapshots
@@ -916,11 +926,11 @@ def record_scan_forecasts(
         stats["market_snapshot_errors"] = len(snapshots)
     _flush_batch(
         pending_ai, ledger.record_predictions_batch,
-        ledger.record_prediction, "ai_recorded",
+        "ai_recorded",
     )
     _flush_batch(
         pending_market, market_ledger.record_recommendations_batch,
-        market_ledger.record_recommendation, "market_recorded",
+        "market_recorded",
     )
 
     # Keep calibration history isolated to the primary model. LLM forecasts
@@ -1403,10 +1413,11 @@ def compare_forecast_rows(rows: list[dict], *, verified_timing_only: bool = Fals
     ai = [r for r in rows if str(r.get("model_version") or "").startswith("independent-llm-")]
     settled_main = [r for r in main if r.get("result") in OUTCOMES]
     settled_ai = [r for r in ai if r.get("result") in OUTCOMES]
-    unverified_timing = sum(not row.get("timing_verified") for row in [*settled_main, *settled_ai])
+    from model.forecast_quality import verified_forecast
+    unverified_timing = sum(not verified_forecast(row) for row in [*settled_main, *settled_ai])
     if verified_timing_only:
-        settled_main = [r for r in settled_main if r.get("timing_verified")]
-        settled_ai = [r for r in settled_ai if r.get("timing_verified")]
+        settled_main = [r for r in settled_main if verified_forecast(r)]
+        settled_ai = [r for r in settled_ai if verified_forecast(r)]
     main_by_fixture: dict[str, list[dict]] = defaultdict(list)
     for row in settled_main:
         main_by_fixture[str(row.get("fixture_id") or "")].append(row)
@@ -1427,6 +1438,10 @@ def compare_forecast_rows(rows: list[dict], *, verified_timing_only: bool = Fals
             main_row = min(candidates, key=lambda r: abs(
                 _timestamp_distance(ai_at, str(r.get("forecast_at") or ""))
             ))
+            if verified_timing_only and any(
+                main_row[k] != ai_row[k] for k in ("kickoff_at", "result", "home_score", "away_score")
+            ):
+                continue
             pairs.append((main_row, ai_row))
         main_metrics = _metrics([p[0] for p in pairs])
         ai_metrics = _metrics([p[1] for p in pairs])

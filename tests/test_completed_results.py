@@ -331,5 +331,33 @@ class DailyForecastAccuracyTests(unittest.TestCase):
         self.assertEqual(app.dataframe[0].value.iloc[2]["Прогноз модели"], "Нет подтверждённого прогноза")
 
 
+class EspnRatingResultsTests(unittest.TestCase):
+    def test_day_feed_only_settles_explicit_regulation_scores(self):
+        from data.scores import _espn_day
+        from unittest.mock import Mock
+
+        events = []
+        for name, detail in [("STATUS_FULL_TIME", "FT"), ("STATUS_FINAL", "After Penalties"),
+                             ("STATUS_ABANDONED", "Abandoned"), ("STATUS_UNKNOWN", "")]:
+            events.append({"id": name, "competitions": [{
+                "status": {"type": {"name": name, "completed": True, "detail": detail}},
+                "competitors": [{"homeAway": side, "team": {"displayName": side}, "score": "1"}
+                                for side in ("home", "away")],
+            }]})
+        response = Mock(status_code=200)
+        response.json.return_value = {"events": events}
+        with (
+            patch("data.scores.cache_get", return_value=None),
+            patch("data.scores.cache_put"),
+            patch("data.scores.public_proxies", return_value={"https": "https://example.org"}),
+            patch.dict("os.environ", {"REQUESTS_CA_BUNDLE": "local-ca.pem"}),
+            patch("data.scores._sess.get", return_value=response) as request,
+        ):
+            rows = _espn_day("2026-12-20")
+        self.assertEqual([r["status"] for r in rows], ["FT", "AET"])
+        self.assertEqual(request.call_args.kwargs["verify"], "local-ca.pem")
+        self.assertEqual(request.call_args.kwargs["proxies"], {"https": "https://example.org"})
+
+
 if __name__ == "__main__":
     unittest.main()

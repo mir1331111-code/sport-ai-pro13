@@ -25,7 +25,8 @@ from model.prematch_benchmark import (
     pooled_prematch_cohort, prematch_cohorts,
 )
 from model.prematch_challenger import archive_report, evaluate_live_challenger
-from model.joint_poisson_validation import evaluate_joint_poisson
+from model.joint_poisson_validation import evaluate_joint_poisson, evaluate_candidate
+from model.team_ratings import VERSION as RATING_VERSION
 from model.prematch_selection import (
     ARCHIVE_RESULTS, HIGH_FAVORITE_PROBABILITY, MIN_FAVORITE_PROBABILITY,
     TOP_MARKET_ARCHIVE, evaluate_live_selection,
@@ -190,6 +191,7 @@ def render_scan_history():
         "completed": "🟢 Завершено",
         "running": "🟠 Не завершено / статус не подтверждён",
         "failed": "🔴 Прервано",
+        "partial": "🟠 Неполное расписание",
     }
     summary = []
     for run in runs:
@@ -312,9 +314,9 @@ def render_learning_center():
     active_version = f"main-model-v{APP_VERSION}"
     try:
         ledger = ForecastLedger(DB_FILE)
-        metrics = ledger.metrics(model_version=active_version)
+        metrics = ledger.metrics(model_version=active_version, verified_only=True)
         rows = ledger.rows(settled_only=True, model_version=active_version)
-        market = MarketForecastLedger(DB_FILE).metrics(model_version=active_version)
+        market = MarketForecastLedger(DB_FILE).metrics(model_version=active_version, verified_only=True)
         learning = production_forecast_learning(ledger)
         learning_status = learning.status(as_of=datetime.now(timezone.utc))
         all_rows = ledger.rows()
@@ -323,7 +325,7 @@ def render_learning_center():
         return
     total_forecasts = sum(row["model_version"] == active_version for row in all_rows)
     settled_forecasts = int(metrics.get("n", 0) or 0)
-    pending_forecasts = max(0, total_forecasts - settled_forecasts)
+    pending_forecasts = total_forecasts - len(rows)
     a, b, c, d = st.columns(4)
     a.metric("Прогнозов текущей версии", total_forecasts)
     b.metric("Ожидают подтверждённого FT", pending_forecasts)
@@ -1125,13 +1127,22 @@ def _render_prematch_benchmark(ledger, model_version):
     _render_calibration_experiment(all_leagues, selected_league)
 
 
-def _render_joint_poisson(ledger, model_version):
-    with st.expander("Модель Пуассона с учётом соперников · 1X2", expanded=True):
-        st.caption(
-            "Оценивает атаку и защиту команд по завершённым матчам с учётом соперников и давности игр. "
-            "Сканер записывает прогнозы для проверки параллельно с основной моделью."
-        )
-        report = evaluate_joint_poisson(ledger, model_version)
+def _render_parallel_model(ledger, model_version, *, rating=False):
+    title = "Рейтинг команд по прошлым линиям" if rating else "Модель Пуассона с учётом соперников"
+    with st.expander(f"{title} · 1X2", expanded=True):
+        if rating:
+            st.caption(
+                "Рейтинг учитывает линии предыдущих игр, соперников и преимущество своего поля. "
+                "В пяти ведущих лигах он может заменить обычный базовый прогноз на экране. "
+                "Для оценки Value и расчёта ставок используется прежняя модель."
+            )
+            report = evaluate_candidate(ledger, model_version, RATING_VERSION, as_of=datetime.now(timezone.utc))
+        else:
+            st.caption(
+                "Оценивает атаку и защиту команд по завершённым матчам с учётом соперников и давности игр. "
+                "Сканер записывает прогнозы для проверки параллельно с основной моделью."
+            )
+            report = evaluate_joint_poisson(ledger, model_version, as_of=datetime.now(timezone.utc))
         st.caption(f"Предматчевых пар в журнале · {report['recorded']}")
         if not report["all"]["matches"]:
             st.info("Сравнение появится после первых подтверждённых результатов.")
@@ -1141,7 +1152,7 @@ def _render_joint_poisson(ledger, model_version):
             data = report[group]
             if not data["matches"]:
                 continue
-            for key, model in (("baseline", "Основная модель"), ("candidate", "Пуассон с учётом соперников")):
+            for key, model in (("baseline", "Основная модель"), ("candidate", title)):
                 score = data["scores"][key]
                 comparison.append({
                     "Матчи": name, "Вариант": model, "События": data["matches"],
@@ -1351,7 +1362,8 @@ def render_model_lab(matrix_n=12):
     try:
         ledger = ForecastLedger(DB_FILE)
         model_version = f"main-model-v{APP_VERSION}"
-        _render_joint_poisson(ledger, model_version)
+        _render_parallel_model(ledger, model_version, rating=True)
+        _render_parallel_model(ledger, model_version)
         _render_challenger(ledger, model_version)
         _render_prematch_benchmark(ledger, model_version)
     except Exception as exc:
@@ -1360,9 +1372,9 @@ def render_model_lab(matrix_n=12):
     try:
         ledger = ForecastLedger(DB_FILE)
         active_version = f"main-model-v{APP_VERSION}"
-        metrics = ledger.metrics(model_version=active_version)
-        reliability = ledger.reliability_bins(bins=10, model_version=active_version)
-        market_metrics = MarketForecastLedger(DB_FILE).metrics(model_version=active_version)
+        metrics = ledger.metrics(model_version=active_version, verified_only=True)
+        reliability = ledger.reliability_bins(verified_only=True, bins=10, model_version=active_version)
+        market_metrics = MarketForecastLedger(DB_FILE).metrics(model_version=active_version, verified_only=True)
     except Exception as exc:
         st.error(f"Ошибка чтения модельного аудита: {type(exc).__name__}")
         return
@@ -1376,7 +1388,7 @@ def render_model_lab(matrix_n=12):
         st.caption("Журнал для проверки вклада составов временно недоступен.")
     n = int(metrics.get("n", 0) or 0)
     total_forecasts = len(all_forecasts)
-    pending_forecasts = max(0, total_forecasts - n)
+    pending_forecasts = sum(row.get("result") is None for row in all_forecasts)
     xg = metrics.get("xg_usage") or {}
     c1,c2,c3,c4 = st.columns(4)
     c1.metric("Всего pre-match прогнозов", total_forecasts)

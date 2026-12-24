@@ -25,6 +25,9 @@ from datetime import date as dt_date, datetime, time as dt_time, timedelta, time
 
 import streamlit as st
 
+# Resolve routing for public feeds before clearing proxies for private clients.
+import data.public_http  # noqa: F401
+
 if os.environ.get("NEURO_KEEP_PROXY") != "1":
     for _k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
                "ALL_PROXY", "all_proxy", "FTP_PROXY", "ftp_proxy"]:
@@ -40,6 +43,7 @@ from llm.deep_analysis import check_provider_connection  # noqa: E402
 from storage import sqlite_store as db  # noqa: E402
 from storage import usage  # noqa: E402
 from storage.secret_store import load_local_secrets, save_local_secrets  # noqa: E402
+from ui.backup_status import backup_label
 from storage.remote_backup import (
     backup_database_to_gist, create_sqlite_backup_bytes,
     remote_backup_status, restore_database_if_empty,
@@ -877,11 +881,12 @@ model_health = _model_health(D)
 
 TERMINAL_SECTIONS = {
     "🏠 Дашборд": ("Обзор матчей", ""),
+    "⭐ Лучшие прогнозы": ("Лучшие прогнозы", ""),
     "🏟 Сканер матчей": (
         "Сканер матчей", "Расписание, коэффициенты и Value-сигналы",
     ),
     "📊 Прогнозы": (
-        "Прогнозы", "Вероятности модели и фактические результаты",
+        "Статистика", "Вероятности модели и фактические результаты",
     ),
     "🤖 ИИ-анализ": (
         "ИИ-анализ", "Независимые разборы топ-матчей и результаты прогнозов ИИ",
@@ -902,7 +907,7 @@ TERMINAL_SECTIONS = {
         "Model Lab", "Предматчевая проверка 1X2 и калибровка вероятностей",
     ),
     "⚙️ API Center": (
-        "API Center", "Подключения источников и дневные квоты",
+        "Настройки", "Подключения источников и дневные квоты",
     ),
     "🧰 Инструменты": (
         "Инструменты", "Калькулятор вероятностей и исторический бэктест",
@@ -930,19 +935,9 @@ with st.sidebar:
         "Рабочая область", list(TERMINAL_SECTIONS.keys()),
         label_visibility="collapsed", key="terminal_navigation_v16",
     )
-    _backup_state = (
-        st.session_state.get("_sqlite_backup_status")
-        or st.session_state.get("_sqlite_remote_status_check")
-        or {}
-    )
-    if _backup_state.get("ok"):
-        _backup_label = "Резервная копия · проверена"
-    elif _backup_state.get("state") == "not_configured":
-        _backup_label = "Резервная копия · GITHUB_TOKEN не задан"
-    elif _backup_state:
-        _backup_label = "Резервная копия · ошибка / нет подтверждения"
-    else:
-        _backup_label = "Резервная копия · проверка ещё не выполнена"
+    _backup_state = st.session_state.get("_sqlite_backup_status") or {}
+    _backup_label = backup_label(_backup_state)
+    _schedule_counts = dashboard.dashboard_schedule_diagnostics(D.get("cards") or [])
     _model_health_label = {
         "OK": "Портфель · контроль в норме",
         "ATTENTION": "Портфель · требуется внимание",
@@ -951,7 +946,7 @@ with st.sidebar:
     st.markdown(
         "<div class='neo-side-status'><div class='neo-side-status-head'>"
         "<i class='neo-side-status-dot'></i> Система активна</div>"
-        f"<small>{_model_health_label}<br/>Матчей в скане: {len(D.get('cards') or [])}"
+        f"<small>{_model_health_label}<br/>Впереди в скане: {_schedule_counts['in_period']} из {_schedule_counts['total']}"
         f"<br/>{_backup_label}<br/>Устаревших ставок: {stale_count}"
         f"<br/>Версия: {APP_VERSION} · сборка: {APP_BUILD_ID}</small></div>",
         unsafe_allow_html=True,
@@ -1348,8 +1343,16 @@ with st.sidebar:
                     + str(_remote_state.get("bytes") or 0)
                     + " байт"
                 )
-            elif _remote_state.get("state") == "backup_error":
-                st.error(str(_remote_state.get("message") or "Ошибка резервного копирования."))
+            elif _remote_state.get("state") == "local_different":
+                st.warning(
+                    "Удалённая копия прошла проверку, но отличается от локальной базы. "
+                    "Перед обновлением скачайте SQLite и проверьте последнюю запись в журнале."
+                )
+                if _remote_state.get("backup_at"):
+                    st.caption("Дата удалённой копии · " + str(_remote_state["backup_at"]))
+            elif _remote_state and _remote_state.get("state") != "not_configured":
+                st.error(backup_label(_remote_state))
+                st.caption("До перезапуска сохраните файл SQLite. Кнопка скачивания находится ниже.")
 
             st.caption(
                 "Для автоматической резервной копии достаточно одного секрета Streamlit: "
@@ -1362,20 +1365,24 @@ with st.sidebar:
 
             _b1, _b2 = st.columns(2)
             if _b1.button("Проверить удалённую копию", key="check_neuro_remote_backup"):
-                st.session_state["_sqlite_remote_status_check"] = remote_backup_status()
-            _checked_remote = st.session_state.get("_sqlite_remote_status_check") or {}
-            if _checked_remote:
-                if _checked_remote.get("ok"):
-                    st.success(str(_checked_remote.get("message") or "Удалённая копия доступна."))
-                    if _checked_remote.get("backup_at"):
-                        st.caption("Дата проверенной копии в Gist · " + str(_checked_remote["backup_at"]))
-                else:
-                    st.warning(str(_checked_remote.get("message") or "Удалённая копия не настроена."))
+                with st.spinner("Сверяю удалённую копию и локальную SQLite…"):
+                    result = remote_backup_status(DB_FILE)
+                    st.session_state["_sqlite_backup_status"] = {
+                        **result, "checked_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                st.rerun()
 
             if _b2.button("Сохранить SQLite в Secret Gist", key="backup_neuro_sqlite_now"):
                 with st.spinner("Создаю и проверяю зашифрованную копию SQLite…"):
-                    st.session_state["_sqlite_backup_status"] = backup_database_to_gist(DB_FILE)
+                    result = backup_database_to_gist(DB_FILE)
+                    st.session_state["_sqlite_backup_status"] = {
+                        **result, "checked_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    st.session_state["_last_sqlite_backup_ts"] = time.time()
+                st.rerun()
+            st.caption("Файл для скачивания содержит журнал и портфель. Это сжатая копия без шифрования. Храните её в защищённом месте.")
             if st.button("Подготовить резервную копию SQLite для скачивания", key="prepare_neuro_sqlite_download"):
+                st.session_state.pop("_sqlite_manual_backup_bytes", None)
                 try:
                     st.session_state["_sqlite_manual_backup_bytes"] = create_sqlite_backup_bytes(DB_FILE)
                     st.session_state["_sqlite_manual_backup_name"] = (
@@ -1523,10 +1530,10 @@ with st.sidebar:
 # ==================== ACTIVE WORKSPACE ====================
 _primary_navigation = {
     "🏠 Дашборд": "Матчи",
-    "🏟 Сканер матчей": "Сканер",
-    "📊 Прогнозы": "Прогнозы",
-    "🧭 Качество данных": "Качество данных",
-    "🧪 Model Lab": "Model Lab",
+    "⭐ Лучшие прогнозы": "Лучшие прогнозы",
+    "💎 Value / портфель": "Портфель",
+    "📊 Прогнозы": "Статистика",
+    "⚙️ API Center": "Настройки",
 }
 
 
@@ -1556,8 +1563,13 @@ with st.container(key="mc_nav", horizontal=True, vertical_alignment="center", ga
         width="content",
     )
 
-if active_section == "🏠 Дашборд":
-    dashboard.render(matrix_n)
+if active_section in {"🏠 Дашборд", "⭐ Лучшие прогнозы"}:
+    with st.container(horizontal=True, gap="small"):
+        st.button("Сканер матчей", key="mc_open_scanner", icon=":material/radar:",
+                  on_click=_navigate_workspace, args=("🏟 Сканер матчей",))
+        st.button("Качество данных", key="mc_open_quality", icon=":material/fact_check:",
+                  on_click=_navigate_workspace, args=("🧭 Качество данных",))
+    dashboard.render(matrix_n, best_only=active_section == "⭐ Лучшие прогнозы")
 else:
     with st.container(key="mc_section"):
         st.html(theme.workspace_heading(*TERMINAL_SECTIONS[active_section]))
@@ -1578,6 +1590,11 @@ else:
         elif active_section == "🧪 Model Lab":
             analytics.render_model_lab(matrix_n)
         elif active_section == "⚙️ API Center":
+            st.caption("Ключи API, лимиты риска и резервные копии доступны в боковой панели.")
+            with st.container(horizontal=True):
+                for key in ("🧠 Обучение", "🧪 Model Lab", "🛡️ Риск"):
+                    st.button(TERMINAL_SECTIONS[key][0], key=f"settings_{key}",
+                              on_click=_navigate_workspace, args=(key,))
             analytics.render_api_center()
         else:
             calculator.render(matrix_n)

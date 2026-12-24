@@ -44,3 +44,37 @@ def is_verified_final_score(result: Any) -> bool:
         _non_negative_integer(result.get("home"))
         and _non_negative_integer(result.get("away"))
     )
+
+
+def _source_espn_non_regulation_status(status_type: dict) -> bool:
+    """Recognize ESPN extra-time and shootout states in score lookups."""
+    if not isinstance(status_type, dict):
+        return False
+    try:
+        status_id = int(str(status_type.get("id") or "").strip())
+    except (TypeError, ValueError, OverflowError):
+        status_id = None
+    if status_id in {44, 45, 46, 47, 48, 49}:
+        return True
+    details = " ".join(
+        str(status_type.get(field) or "")
+        for field in (
+            "name", "description", "detail", "shortDetail", "abbreviation", "text",
+        )
+    ).casefold()
+    return any(token in details for token in (
+        "aet", "after extra", "extra time", "after golden",
+        "after penalty", "after penalties", "penalty shootout",
+        "penalties", "shootout", "ft-pens", "ft pens", "final_pen", "final_aet",
+    ))
+
+
+def espn_result_status(status_type: dict) -> str | None:
+    """Share the same regulation-time gate for event and daily lookups."""
+    if not isinstance(status_type, dict) or status_type.get("completed") is not True:
+        return None
+    if _source_espn_non_regulation_status(status_type):
+        return "AET"
+    if str(status_type.get("name") or "").upper() in {"STATUS_FULL_TIME", "STATUS_FINAL"}:
+        return "FT"
+    return None

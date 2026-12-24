@@ -425,6 +425,30 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             self.assertGreater(len(part), 400_000)
             self.assertLessEqual(len(part), remote_backup.PART_BYTES)
 
+    def test_manual_check_distinguishes_durable_old_copy_from_current_state(self):
+        import hashlib
+        from ui.backup_status import backup_label
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.sqlite"
+            self._database(path)
+            raw = remote_backup._snapshot_sqlite(path)
+            manifest = {"raw_sha256": hashlib.sha256(raw).hexdigest(), "created_at": "2026-12-10"}
+            with patch.object(remote_backup, "_credentials", return_value=("id", "token", "key")), \
+                    patch.object(remote_backup, "_get_gist", return_value={}), \
+                    patch.object(remote_backup, "_decode_remote_snapshot", return_value=(raw, manifest, {})), \
+                    patch.object(remote_backup.requests, "patch") as upload:
+                self.assertTrue(remote_backup.remote_backup_status(path)["ok"])
+                self._database(path, "new result")
+                old = remote_backup.remote_backup_status(path)
+                self.assertFalse(old["ok"])
+                self.assertEqual(old["state"], "local_different")
+                self.assertIn("отличия", backup_label(old))
+                upload.assert_not_called()
+        warning = backup_label({"state": "backup_error", "message": "HTTP 403 private-value"})
+        self.assertIn("Gists", warning)
+        self.assertNotIn("private-value", warning)
+
     def test_secret_gist_visibility_is_required(self):
         with patch("storage.remote_backup.requests.get") as get:
             response = get.return_value

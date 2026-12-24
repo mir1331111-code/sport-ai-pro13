@@ -86,6 +86,15 @@ CREATE TABLE IF NOT EXISTS forecasts (
 CREATE INDEX IF NOT EXISTS idx_forecasts_fixture ON forecasts(fixture_id);
 CREATE INDEX IF NOT EXISTS idx_forecasts_forecast_at ON forecasts(forecast_at);
 CREATE INDEX IF NOT EXISTS idx_forecasts_result ON forecasts(result);
+CREATE TABLE IF NOT EXISTS board_forecasts (
+ id INTEGER PRIMARY KEY,
+ fixture_id TEXT NOT NULL,
+ kickoff_at TEXT NOT NULL,
+ model_version TEXT NOT NULL,
+ shown_at TEXT NOT NULL,
+ payload TEXT NOT NULL,
+ UNIQUE(fixture_id, kickoff_at, model_version, payload)
+);
 CREATE TABLE IF NOT EXISTS forecast_market_snapshots (
  forecast_key TEXT NOT NULL REFERENCES forecasts(forecast_key) ON DELETE CASCADE,
  scan_run_id TEXT,
@@ -106,6 +115,18 @@ MARKET_SNAPSHOT_FIELDS = (
     "forecast_key", "scan_run_id", "kickoff_at", "model_at", "odds_received_at",
     "recorded_at", "bookmaker", "probabilities_json", "odds_json", "market_context_json",
 )
+
+
+def _live_batch(prepared, *, created_index):
+    """A lock wait can cross kickoff. Use the actual write time for live scans."""
+    stamp = _timestamp(None)
+    accepted = []
+    for key, values, *other in prepared:
+        kickoff, ready = values[3:5]
+        if kickoff and ready <= stamp < kickoff:
+            values = (*values[:created_index], stamp, *values[created_index + 1:])
+            accepted.append((key, values, *other))
+    return accepted
 
 
 class ForecastLedger:
@@ -237,7 +258,7 @@ class ForecastLedger:
         }])[0]
 
     def record_predictions_batch(
-        self, records: Iterable[Mapping[str, Any]],
+        self, records: Iterable[Mapping[str, Any]], *, live=False,
     ) -> list[int]:
         """Validate and write many immutable forecasts in one SQLite transaction."""
         prepared = []
@@ -313,6 +334,11 @@ class ForecastLedger:
             FROM forecasts WHERE forecast_key IN ({})"""
 
         with self._connect() as conn:
+            if live:
+                conn.execute("BEGIN IMMEDIATE")
+                prepared = _live_batch(prepared, created_index=15)
+                if not prepared:
+                    return []
             conn.executemany(insert_sql, [item[1] for item in prepared])
             rows_by_key = {}
             # Stay below SQLite's parameter limit for large matchday scans.
@@ -430,7 +456,7 @@ class ForecastLedger:
 
     def reliability_bins(
         self, *, bins: int = 10, model_version: str | None = None,
-        model_version_prefix: str | None = None,
+        model_version_prefix: str | None = None, verified_only: bool = False,
     ) -> dict[str, Any]:
         """Reliability table per 1X2 class using settled forecasts only."""
         if isinstance(bins, bool) or not isinstance(bins, int) or not 2 <= bins <= 100:
@@ -441,6 +467,9 @@ class ForecastLedger:
                 row for row in rows
                 if str(row.get("model_version") or "").startswith(model_version_prefix)
             ]
+        if verified_only:
+            from model.forecast_quality import verified_results
+            rows = list(verified_results(rows, now=datetime.now(timezone.utc)))
         result_rows = []
         ece = {}
         for outcome in OUTCOMES:
@@ -483,7 +512,7 @@ class ForecastLedger:
             "model_version_prefix": model_version_prefix,
         }
 
-    def metrics(self, *, model_version: str | None = None) -> dict[str, Any]:
+    def metrics(self, *, model_version: str | None = None, verified_only: bool = False) -> dict[str, Any]:
         """Return proper scoring metrics, class reliability and xG-use coverage."""
         all_rows = self.rows(model_version=model_version)
         tracked_xg = [row for row in all_rows if row.get("xg_used") is not None]
@@ -496,7 +525,10 @@ class ForecastLedger:
             "untracked": len(all_rows) - len(tracked_xg),
         }
         rows = [row for row in all_rows if row.get("result") in OUTCOMES]
-        calibration = self.reliability_bins(model_version=model_version)
+        if verified_only:
+            from model.forecast_quality import verified_results
+            rows = list(verified_results(rows, now=datetime.now(timezone.utc)))
+        calibration = self.reliability_bins(model_version=model_version, verified_only=verified_only)
         if not rows:
             return {
                 "n": 0, "brier": None, "log_loss": None, "accuracy": None,
@@ -602,7 +634,7 @@ class MarketForecastLedger:
         }])[0]
 
     def record_recommendations_batch(
-        self, records: Iterable[Mapping[str, Any]],
+        self, records: Iterable[Mapping[str, Any]], *, live=False,
     ) -> list[int]:
         """Write a scan's recommendations through one connection and transaction."""
         prepared = []
@@ -676,6 +708,11 @@ class MarketForecastLedger:
             FROM market_forecasts WHERE forecast_key IN ({})"""
 
         with self._connect() as conn:
+            if live:
+                conn.execute("BEGIN IMMEDIATE")
+                prepared = _live_batch(prepared, created_index=16)
+                if not prepared:
+                    return []
             conn.executemany(insert_sql, [item[1] for item in prepared])
             rows_by_key = {}
             for offset in range(0, len(prepared), 400):
@@ -822,8 +859,25 @@ class MarketForecastLedger:
             return None
         return fixture_id, model_version, family
 
-    def metrics(self, *, model_version: str | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _verified_market_row(row, now):
+        from betting.market_consensus import fresh_quote
+        from model.independent_forecasts import _observed_time
+
+        forecast, saved, kickoff, settled = (
+            _observed_time(row.get(key)) for key in ("forecast_at", "created_at", "kickoff_at", "settled_at")
+        )
+        if not (forecast and saved and kickoff and forecast <= saved < kickoff and saved <= now):
+            return False
+        if not fresh_quote(row.get("odds_received_at"), forecast):
+            return False
+        if row.get("result_status") is None:
+            return True
+        return bool(settled and kickoff < settled <= now)
+
+    def metrics(self, *, model_version: str | None = None, verified_only: bool = False) -> dict[str, Any]:
         raw_rows = self.rows(model_version=model_version)
+        now = datetime.now(timezone.utc)
         # Rows are ordered by forecast time and ID. Keep the first immutable
         # forecast for each scan family; later reruns of the same fixture are
         # not independent observations and must not inflate ROI or accuracy.
@@ -831,6 +885,8 @@ class MarketForecastLedger:
         seen = set()
         duplicate_rows_excluded = 0
         for row in raw_rows:
+            if verified_only and not self._verified_market_row(row, now):
+                continue
             identity = self._scan_identity(row)
             if identity is not None:
                 if identity in seen:
@@ -849,5 +905,6 @@ class MarketForecastLedger:
             ],
             "raw_rows": len(raw_rows),
             "duplicate_rows_excluded": duplicate_rows_excluded,
+            "unverified_rows_excluded": len(raw_rows) - len(rows) - duplicate_rows_excluded,
             "deduplication": "first forecast per fixture, model version and market family",
         }

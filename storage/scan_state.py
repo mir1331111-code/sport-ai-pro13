@@ -42,17 +42,28 @@ def schedule_preview_rows(snapshot, *, now):
 
 
 def publish_scan_results(ledger, run_id: str, data: dict, *, timezone_name: str) -> dict:
-    logs = data["report"]
-    links = ledger.record_run(
+    """Commit the run index, cards and active snapshot together, then mirror."""
+    snapshot = None
+
+    def publish(conn, links):
+        nonlocal snapshot
+        data["report"].append(
+            f"🔗 Реестр сканирования: {links['fixtures']} матчей, "
+            f"{links['forecasts']} связей с прогнозами, {links['decisions']} решений по рынкам."
+        )
+        snapshot = usage.set_local_data(data, transaction=conn)
+        if not snapshot:
+            raise RuntimeError("scan state persistence failed")
+
+    ledger.record_run(
         run_id,
         metadata={**data["scan_meta"], "timezone_name": timezone_name, "funnel": data["funnel"]},
-        cards=data["cards"],
-        report=logs,
+        cards=data["cards"], report=data["report"], before_commit=publish,
     )
-    logs.append(
-        f"🔗 Реестр сканирования: {links['fixtures']} матчей, "
-        f"{links['forecasts']} связей с прогнозами, {links['decisions']} решений по рынкам."
-    )
-    if not usage.set_local_data(data):
-        raise RuntimeError("scan state persistence failed")
-    return usage.latest_portfolio(data)
+    if snapshot:
+        try:
+            usage._mirror_app_state(snapshot)
+        except Exception as exc:
+            usage.log.warning("Scan committed, mirror failed (%s).", type(exc).__name__)
+        return snapshot["data"]
+    return data
