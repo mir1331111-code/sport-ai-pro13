@@ -1165,7 +1165,7 @@ def settle_due_forecasts(
     slow_lookups = bulk_checked = bulk_matched = 0
     day_indexes = {}
     sstats_day_errors = 0
-    score_cache: dict[str, dict | None] = {}
+    score_cache: dict[tuple[str, datetime | None], dict | None] = {}
     if fixtures or market_groups:
         from data.scores import find_match_score
         from data.sstats import sstats_completed_result_index, sstats_game_result, sstats_match_result
@@ -1183,8 +1183,10 @@ def settle_due_forecasts(
             nonlocal looked_up, errors, retry_deferred_fixtures
             nonlocal not_found_fixtures, non_ft_fixtures, limit_deferred_fixtures
             nonlocal sstats_lookups, slow_lookups, bulk_checked, bulk_matched, sstats_day_errors
-            if fixture_id in score_cache:
-                return score_cache[fixture_id]
+            kickoff = _observed_time(sample.get("kickoff_at"))
+            cache_key = (fixture_id, kickoff)
+            if cache_key in score_cache:
+                return score_cache[cache_key]
             retry_info = lookup_state.get(fixture_id) or {}
             retry_at = _observed_time(retry_info.get("retry_after"))
             checked_at = _observed_time(retry_info.get("checked_at"))
@@ -1196,6 +1198,7 @@ def settle_due_forecasts(
             away_team = str(sample["away_team"])
             provider_id = provider_ids.get(fixture_id)
             score = None
+            kickoff_mismatch = False
             # Old misses can be recovered by the new daily query without a per-game request.
             if (not deferred or retry_status == "NOT_FOUND") and date_iso not in day_indexes:
                 if len(day_indexes) < max_sstats_days and not sstats_day_errors:
@@ -1208,6 +1211,10 @@ def settle_due_forecasts(
                     score = index["by_id"].get(provider_id)
                 else:
                     score = index["by_teams"].get((normalize_team(home_team), normalize_team(away_team)))
+                result_kickoff = _observed_time((score or {}).get("kickoff_at"))
+                if result_kickoff is not None and result_kickoff != kickoff:
+                    score = None
+                    kickoff_mismatch = True
                 bulk_matched += int(score is not None)
             if score is None and deferred:
                 retry_deferred_fixtures += 1
@@ -1216,9 +1223,9 @@ def settle_due_forecasts(
                     not_found_fixtures += 1
                     if retry_status == "NOT_FOUND":
                         remember_retry(fixture_id, retry_at - now_utc, "BULK_NOT_FOUND")
-                score_cache[fixture_id] = None
+                score_cache[cache_key] = None
                 return None
-            if score is None:
+            if score is None and not kickoff_mismatch:
                 if slow_lookups >= max_fixtures:
                     if index is None:
                         limit_deferred_fixtures += 1
@@ -1226,7 +1233,7 @@ def settle_due_forecasts(
                         looked_up += 1
                         not_found_fixtures += 1
                         remember_retry(fixture_id, timedelta(minutes=30), "BULK_NOT_FOUND")
-                    score_cache[fixture_id] = None
+                    score_cache[cache_key] = None
                     return None
                 slow_lookups += 1
                 if sstats_api_key and (not max_sstats_days or (provider_id and not sstats_day_errors)):
@@ -1238,7 +1245,11 @@ def settle_due_forecasts(
                             score = sstats_match_result(date_iso, home_team, away_team, sstats_api_key)
                     except Exception:
                         errors += 1
-            if score is None:
+                    result_kickoff = _observed_time((score or {}).get("kickoff_at"))
+                    if result_kickoff != kickoff and (provider_id or result_kickoff is not None):
+                        score = None
+                        kickoff_mismatch = result_kickoff is not None
+            if score is None and not kickoff_mismatch:
                 try:
                     score = find_match_score(
                         home_team, away_team, date_iso,
@@ -1261,9 +1272,12 @@ def settle_due_forecasts(
             elif not settleable_score:
                 non_ft_fixtures += 1
             if not settleable_score:
-                remember_retry(fixture_id, non_ft_retry if score else missing_retry,
-                               status or ("BULK_NOT_FOUND" if index is not None else "NOT_FOUND"))
-            score_cache[fixture_id] = score
+                missing_status = "BULK_NOT_FOUND" if index is not None else "NOT_FOUND"
+                remember_retry(
+                    fixture_id, non_ft_retry if score else missing_retry,
+                    status or ("KICKOFF_MISMATCH" if kickoff_mismatch else missing_status),
+                )
+            score_cache[cache_key] = score
             return score
 
         for fixture_id, rows in fixtures:
@@ -1280,7 +1294,10 @@ def settle_due_forecasts(
             try:
                 home_score, away_score = int(score["home"]), int(score["away"])
                 result = "H" if home_score > away_score else "A" if home_score < away_score else "D"
+                result_kickoff = _observed_time(score.get("kickoff_at"))
                 for row in rows:
+                    if result_kickoff is not None and result_kickoff != _observed_time(row["kickoff_at"]):
+                        continue
                     if row.get("result") is None:
                         ledger.settle(
                             str(row["forecast_key"]), result,
@@ -1309,8 +1326,11 @@ def settle_due_forecasts(
                 continue
             try:
                 hg, ag = int(score["home"]), int(score["away"])
+                result_kickoff = _observed_time(score.get("kickoff_at"))
                 from betting.settlement import determine_outcome
                 for row in rows:
+                    if result_kickoff is not None and result_kickoff != _observed_time(row["kickoff_at"]):
+                        continue
                     outcome, _reason = determine_outcome(
                         str(row["market"]), str(row["selection"]), hg, ag
                     )

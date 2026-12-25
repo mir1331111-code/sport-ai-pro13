@@ -786,6 +786,43 @@ class IndependentForecastTests(unittest.TestCase):
         self.assertEqual(saved["away_score"], 0)
         self.assertEqual(saved["result"], "H")
 
+    def test_sstats_settles_only_the_matching_kickoff_for_a_rescheduled_game(self):
+        now = datetime(2026, 10, 25, 22, tzinfo=timezone.utc)
+        kickoff = now - timedelta(hours=4)
+        score = {
+            "home": 2, "away": 1, "status": "FT", "source": "sstats",
+            "fixture_id": "123", "kickoff_at": kickoff.isoformat(),
+        }
+        fixture_ids = {"ind:2026-10-24:old": "123", "ind:2026-10-25:new": "123"}
+        for from_bulk in (False, True):
+            with self.subTest(from_bulk=from_bulk), tempfile.TemporaryDirectory() as tmp:
+                path = tmp + "/forecasts.sqlite"
+                ledger = ForecastLedger(path)
+                for fixture_id, scheduled in zip(fixture_ids, (kickoff - timedelta(days=1), kickoff)):
+                    ledger.record_prediction(
+                        forecast_key=fixture_id, fixture_id=fixture_id,
+                        home_team="Home FC", away_team="Away FC", model_version="main-model-vX",
+                        probabilities={"H": .5, "D": .3, "A": .2},
+                        forecast_at=scheduled - timedelta(hours=1), kickoff_at=scheduled,
+                    )
+                with (
+                    patch("model.independent_forecasts._sstats_fixture_ids", return_value=fixture_ids),
+                    patch("data.sstats.sstats_completed_result_index", return_value={
+                        "by_id": {"123": score} if from_bulk else {}, "by_teams": {},
+                    }),
+                    patch("data.sstats.sstats_game_result", return_value=score) as detail,
+                    patch("data.scores.find_match_score") as fallback,
+                ):
+                    report = settle_due_forecasts(
+                        db_path=path, now=now, timezone_name="UTC", sstats_api_key="test-key",
+                        max_sstats_days=2,
+                    )
+                self.assertEqual(report["forecasts_settled"], 1)
+                self.assertEqual([row["fixture_id"] for row in ledger.rows(settled_only=True)],
+                                 ["ind:2026-10-25:new"])
+                self.assertEqual(detail.call_count, 0 if from_bulk else 2)
+                fallback.assert_not_called()
+
     def test_settlement_falls_back_to_public_sources_when_sstats_has_no_result(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
