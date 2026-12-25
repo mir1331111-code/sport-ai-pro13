@@ -1,5 +1,5 @@
 # Runtime dependencies for App.py and the Streamlit scanner
-# Community Cloud restart for 2026.12.21-verified-leagues (dashboard.render now accepts best_only).
+# Community Cloud reload marker for 2026.12.25-selective-shadow-backup; pins unchanged.
 streamlit==1.68.0
 requests>=2.31,<3
 numpy>=1.24,<3

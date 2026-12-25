@@ -9,13 +9,15 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
+import io
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import tempfile
 import zlib
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -213,13 +215,9 @@ def _assert_retained_scan_details(previous_raw, raw, previous_counts, counts):
     tables = [table for table in SCAN_DETAIL_KEYS if previous_counts.get(table)]
     if not tables:
         return
-    with tempfile.TemporaryDirectory(prefix="neuro-retention-") as directory:
-        current = Path(directory) / "current.sqlite"
-        previous = Path(directory) / "previous.sqlite"
-        current.write_bytes(raw)
-        previous.write_bytes(previous_raw)
-        with closing(sqlite3.connect(current.as_uri() + "?mode=ro", uri=True)) as conn:
-            conn.execute("ATTACH DATABASE ? AS previous", (previous.as_uri() + "?mode=ro",))
+    with _sqlite_image_path(raw) as current, _sqlite_image_path(previous_raw) as previous:
+        with closing(sqlite3.connect(current.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("ATTACH DATABASE ? AS previous", (previous.resolve().as_uri() + "?mode=ro",))
             for table in tables:
                 if table not in counts:
                     raise ValueError(f"Local SQLite is missing {table}; remote data was preserved")
@@ -252,74 +250,98 @@ def _pack_dashboard_state(conn: sqlite3.Connection) -> bool:
     return True
 
 
-def _snapshot_sqlite(db_path: str | os.PathLike) -> bytes:
+def _snapshot_sqlite_file(db_path: str | os.PathLike, snapshot_path: Path) -> dict[str, int]:
+    """Create and validate a compacted SQLite file without reading it into heap memory."""
     source = Path(db_path)
     if not source.is_file():
         raise FileNotFoundError(f"SQLite database does not exist: {source.name}")
+    source_uri = source.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(snapshot_path, timeout=15)) as dst:
+        with closing(sqlite3.connect(source_uri, uri=True, timeout=15)) as src:
+            src.backup(dst)
+        dst.execute("PRAGMA journal_mode=DELETE")
+        with dst:
+            prune_completed_scan_details(dst)
+        if dst.execute("PRAGMA freelist_count").fetchone()[0]:
+            dst.execute("VACUUM")
+        for pack in (_pack_dashboard_state, pack_backup_user_datasets, pack_backup_scan_details):
+            if snapshot_path.stat().st_size <= MAX_SQLITE_BYTES:
+                break
+            if pack(dst):
+                dst.execute("VACUUM")
+        size = snapshot_path.stat().st_size
+        if size > MAX_SQLITE_BYTES:
+            details = ""
+            try:
+                tables = dst.execute(
+                    "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name ORDER BY 2 DESC LIMIT 3"
+                ).fetchall()
+                details = "; largest: " + ", ".join(f"{name} {n / 1048576:.1f} MiB" for name, n in tables)
+            except sqlite3.DatabaseError:
+                pass
+            raise ValueError(
+                f"Compacted SQLite snapshot is {size / 1048576:.1f} MiB; "
+                f"limit {MAX_SQLITE_BYTES / 1048576:.1f} MiB{details}"
+            )
+    return _validate_sqlite_file(snapshot_path)
+
+
+def _snapshot_sqlite(db_path: str | os.PathLike) -> bytes:
+    # The explicit manual download API still returns bytes.
     with tempfile.TemporaryDirectory(prefix="neuro-db-") as directory:
         snapshot_path = Path(directory) / "snapshot.sqlite"
-        source_uri = source.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(snapshot_path, timeout=15)) as dst:
-            with closing(sqlite3.connect(source_uri, uri=True, timeout=15)) as src:
-                src.backup(dst)
-            dst.execute("PRAGMA journal_mode=DELETE")
-            with dst:
-                prune_completed_scan_details(dst)
-            if dst.execute("PRAGMA freelist_count").fetchone()[0]:
-                dst.execute("VACUUM")
-            for pack in (_pack_dashboard_state, pack_backup_user_datasets, pack_backup_scan_details):
-                if snapshot_path.stat().st_size <= MAX_SQLITE_BYTES:
-                    break
-                if pack(dst):
-                    dst.execute("VACUUM")
-            size = snapshot_path.stat().st_size
-            if size > MAX_SQLITE_BYTES:
-                details = ""
-                try:
-                    tables = dst.execute(
-                        "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name ORDER BY 2 DESC LIMIT 3"
-                    ).fetchall()
-                    details = "; largest: " + ", ".join(f"{name} {n / 1048576:.1f} MiB" for name, n in tables)
-                except sqlite3.DatabaseError:
-                    pass
-                raise ValueError(
-                    f"Compacted SQLite snapshot is {size / 1048576:.1f} MiB; "
-                    f"limit {MAX_SQLITE_BYTES / 1048576:.1f} MiB{details}"
-                )
-        raw = snapshot_path.read_bytes()
-        _validate_sqlite_bytes(raw)
-        return raw
+        _snapshot_sqlite_file(db_path, snapshot_path)
+        return snapshot_path.read_bytes()
+
+
+@contextmanager
+def _sqlite_image_path(image: bytes | Path):
+    """Borrow a disk-backed image, or privately spool a legacy byte image."""
+    if isinstance(image, Path):
+        yield image
+        return
+    with tempfile.TemporaryDirectory(prefix="neuro-image-") as directory:
+        path = Path(directory) / "image.sqlite"
+        path.write_bytes(image)
+        yield path
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _gzip_sqlite_file(path: Path) -> bytes:
+    """Only hold the compressed bytes, not the uncompressed SQLite image."""
+    with io.BytesIO() as buffer:
+        with path.open("rb") as source, gzip.GzipFile(fileobj=buffer, mode="wb", compresslevel=6) as target:
+            shutil.copyfileobj(source, target, length=1024 * 1024)
+        return buffer.getvalue()
+
+
+def _validate_sqlite_file(path: Path) -> dict[str, int]:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)) as conn:
+        result = conn.execute("PRAGMA integrity_check").fetchone()
+        if not result or str(result[0]).casefold() != "ok":
+            raise ValueError("SQLite integrity_check failed")
+        tables = [
+            str(row[0]) for row in conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        ]
+        counts = {}
+        for table in tables:
+            safe_table = table.replace('"', '""')
+            counts[table] = int(
+                conn.execute(f'SELECT COUNT(*) FROM "{safe_table}"').fetchone()[0]
+            )
+        return counts
 
 
 def _validate_sqlite_bytes(raw: bytes) -> dict[str, int]:
-    handle = tempfile.NamedTemporaryFile(prefix="neuro-verify-", suffix=".sqlite", delete=False)
-    path = Path(handle.name)
-    try:
-        handle.write(raw)
-        handle.flush()
-        handle.close()
-        with sqlite3.connect(str(path), timeout=15) as conn:
-            result = conn.execute("PRAGMA integrity_check").fetchone()
-            if not result or str(result[0]).casefold() != "ok":
-                raise ValueError("SQLite integrity_check failed")
-            tables = [
-                str(row[0]) for row in conn.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            ]
-            counts = {}
-            for table in tables:
-                safe_table = table.replace('"', '""')
-                counts[table] = int(
-                    conn.execute(f'SELECT COUNT(*) FROM "{safe_table}"').fetchone()[0]
-                )
-            return counts
-    finally:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    with _sqlite_image_path(raw) as path:
+        return _validate_sqlite_file(path)
 
 
 def _database_has_user_rows(db_path: str | os.PathLike) -> bool:
@@ -429,10 +451,53 @@ def _manifest_from_gist(gist: dict, token: str) -> dict[str, Any] | None:
     return manifest
 
 
-def _decode_remote_snapshot(
-    gist: dict, token: str, key: str,
-) -> tuple[bytes, dict[str, Any], dict[str, int]]:
-    """Download, decrypt and fully validate a remote SQLite snapshot without writing it."""
+def _bounded_gzip_decompress_file(payload: bytes, path: Path, *, max_bytes: int) -> None:
+    """Stream one bounded gzip member to disk; reject trailing members and bombs."""
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise ValueError("Uploaded SQLite backup must be gzip bytes")
+    if isinstance(max_bytes, bool) or int(max_bytes) < 0:
+        raise ValueError("Invalid SQLite backup size limit")
+    max_bytes = int(max_bytes)
+    if len(payload) > max_bytes + 1024 * 1024:
+        raise ValueError("Uploaded SQLite backup exceeds the safety limit")
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    written = 0
+    block = 1024 * 1024
+    try:
+        with path.open("wb") as target:
+            for offset in range(0, len(payload), block):
+                pending = memoryview(payload)[offset:offset + block]
+                while pending:
+                    if decoder.eof:
+                        raise ValueError("Uploaded SQLite backup is truncated or contains trailing data")
+                    raw = decoder.decompress(pending, min(block, max_bytes - written + 1))
+                    written += len(raw)
+                    if written > max_bytes:
+                        raise ValueError("Uploaded SQLite backup exceeds the safety limit")
+                    target.write(raw)
+                    if decoder.unused_data:
+                        raise ValueError("Uploaded SQLite backup is truncated or contains trailing data")
+                    pending = decoder.unconsumed_tail
+            # The last call can have produced the full output limit while zlib
+            # still has output waiting internally, even with no input left.
+            while not decoder.eof:
+                raw = decoder.decompress(b"", min(block, max_bytes - written + 1))
+                if not raw:
+                    break
+                written += len(raw)
+                if written > max_bytes:
+                    raise ValueError("Uploaded SQLite backup exceeds the safety limit")
+                target.write(raw)
+            if not decoder.eof or decoder.unused_data:
+                raise ValueError("Uploaded SQLite backup is truncated or contains trailing data")
+    except zlib.error as exc:
+        raise ValueError("Uploaded SQLite backup is not a valid gzip stream") from exc
+
+
+def _decode_remote_snapshot_file(
+    gist: dict, token: str, key: str, path: Path,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Decrypt and fully validate a remote snapshot into a private scratch file."""
     files = gist.get("files") or {}
     manifest = _manifest_from_gist(gist, token)
     if manifest is None:
@@ -469,45 +534,58 @@ def _decode_remote_snapshot(
         raise ValueError("Remote SQLite backup encrypted size does not match its manifest")
     if hashlib.sha256(encrypted).hexdigest() != manifest.get("encrypted_sha256"):
         raise ValueError("Remote SQLite backup encrypted checksum mismatch")
+    del parts, part
     compressed = fernet.decrypt(encrypted)
+    del encrypted
     # The manual-restore path is bounded too; the remote encrypted path must be
     # equally resistant to authenticated gzip bombs and corrupted snapshots.
-    raw = _bounded_gzip_decompress(compressed, max_bytes=MAX_SQLITE_BYTES)
-    if raw_bytes != len(raw):
+    _bounded_gzip_decompress_file(compressed, path, max_bytes=MAX_SQLITE_BYTES)
+    del compressed
+    if raw_bytes != path.stat().st_size:
         raise ValueError("Remote SQLite backup size does not match its manifest")
-    raw_sha = hashlib.sha256(raw).hexdigest()
+    raw_sha = _file_sha256(path)
     if raw_sha != manifest.get("raw_sha256"):
         raise ValueError("Remote SQLite backup integrity hash mismatch")
-    counts = _validate_sqlite_bytes(raw)
+    counts = _validate_sqlite_file(path)
     expected_tables = manifest.get("tables") or {}
     if expected_tables and counts != {
         str(name): int(count) for name, count in expected_tables.items()
     }:
         raise ValueError("Remote SQLite backup table counts do not match its manifest")
-    return raw, manifest, counts
+    return manifest, counts
+
+
+def _decode_remote_snapshot(
+    gist: dict, token: str, key: str,
+) -> tuple[bytes, dict[str, Any], dict[str, int]]:
+    """Compatibility helper for callers that explicitly need a byte image."""
+    with tempfile.TemporaryDirectory(prefix="neuro-decode-") as directory:
+        path = Path(directory) / "decoded.sqlite"
+        manifest, counts = _decode_remote_snapshot_file(gist, token, key, path)
+        return path.read_bytes(), manifest, counts
 
 
 def _restore_from_gist(gist: dict, token: str, key: str, db_path: str | os.PathLike) -> dict[str, Any]:
-    try:
-        raw, manifest, counts = _decode_remote_snapshot(gist, token, key)
-    except FileNotFoundError:
-        return {"restored": False, "state": "no_remote_backup", "message": "Remote SQLite backup does not exist"}
-
     target = Path(db_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + ".restore.tmp")
-    try:
-        temporary.write_bytes(raw)
+    with tempfile.TemporaryDirectory(prefix="neuro-restore-", dir=target.parent) as directory:
+        temporary = Path(directory) / "restored.sqlite"
+        try:
+            manifest, counts = _decode_remote_snapshot_file(gist, token, key, temporary)
+        except FileNotFoundError:
+            return {"restored": False, "state": "no_remote_backup", "message": "Remote SQLite backup does not exist"}
+        raw_size = temporary.stat().st_size
+        # Re-check after the network request: another session may have initialized the DB.
+        if _database_has_user_rows(target):
+            return {"restored": False, "state": "local_data_present", "message": "Local SQLite database contains rows; remote restore skipped"}
         for suffix in ("-wal", "-shm"):
             Path(str(target) + suffix).unlink(missing_ok=True)
         os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
     return {
         "restored": True,
         "state": "restored",
         "message": "Encrypted SQLite database restored from secret Gist",
-        "bytes": len(raw),
+        "bytes": raw_size,
         "tables": counts,
         "backup_at": manifest.get("created_at"),
     }
@@ -553,18 +631,10 @@ def restore_database_if_empty(db_path: str | os.PathLike = DB_FILE) -> dict[str,
     return {"restored": False, "state": "restore_error", "message": message}
 
 
-
-def _sqlite_app_state_snapshot(raw: bytes) -> tuple[int, str | None]:
+def _sqlite_app_state_snapshot(raw: bytes | Path) -> tuple[int, str | None]:
     """Read the monotonic portfolio/dashboard state version from a SQLite image."""
-    handle = tempfile.NamedTemporaryFile(
-        prefix="neuro-state-version-", suffix=".sqlite", delete=False,
-    )
-    path = Path(handle.name)
-    try:
-        handle.write(raw)
-        handle.flush()
-        handle.close()
-        with sqlite3.connect(str(path), timeout=15) as connection:
+    with _sqlite_image_path(raw) as path:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)) as connection:
             exists = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
             ).fetchone()
@@ -582,15 +652,9 @@ def _sqlite_app_state_snapshot(raw: bytes) -> tuple[int, str | None]:
         if stamp < 0:
             raise ValueError("SQLite app-state metadata is invalid")
         return stamp, None if payload is None else decode_sqlite_json(payload, max_bytes=MAX_APP_STATE_BYTES)
-    finally:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
-
-def _assert_app_state_present(raw: bytes) -> None:
+def _assert_app_state_present(raw: bytes | Path) -> None:
     """Refuse remote backups that omit the portfolio and dashboard snapshot."""
     stamp, payload = _sqlite_app_state_snapshot(raw)
     if stamp <= 0 or not isinstance(payload, str) or not payload:
@@ -606,7 +670,7 @@ def _assert_app_state_present(raw: bytes) -> None:
         raise ValueError("SQLite backup refused: durable app state is not an object")
 
 
-def _assert_app_state_does_not_regress(previous_raw: bytes, current_raw: bytes) -> None:
+def _assert_app_state_does_not_regress(previous_raw: bytes | Path, current_raw: bytes | Path) -> None:
     """Refuse to replace a newer portfolio/dashboard snapshot with an older DB."""
     previous_stamp, previous_payload = _sqlite_app_state_snapshot(previous_raw)
     current_stamp, current_payload = _sqlite_app_state_snapshot(current_raw)
@@ -647,100 +711,103 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
             "message": "Add the GITHUB_TOKEN Streamlit Secret to enable remote SQLite backups",
         }
     try:
-        gist_id = _resolve_gist_id(gist_id, token, create=True)
-        raw = _snapshot_sqlite(db_path)
-        counts = _validate_sqlite_bytes(raw)
-        _assert_app_state_present(raw)
-        raw_sha = hashlib.sha256(raw).hexdigest()
-        gist = _get_gist(gist_id, token)
-        old_manifest = _manifest_from_gist(gist, token)
-        if old_manifest:
-            previous_raw, verified_old_manifest, previous_counts = _decode_remote_snapshot(
-                gist, token, key,
-            )
-            if hashlib.sha256(previous_raw).hexdigest() == raw_sha:
-                return {
-                    "ok": True, "state": "current",
-                    "message": "Encrypted remote SQLite backup is current",
-                    "backup_at": verified_old_manifest.get("created_at"),
-                    "bytes": len(raw),
-                    "tables": counts,
-                }
-            _assert_backup_does_not_regress(
-                {table: count for table, count in previous_counts.items() if table not in SCAN_DETAIL_KEYS},
-                counts,
-            )
-            _assert_retained_scan_details(previous_raw, raw, previous_counts, counts)
-            _assert_app_state_does_not_regress(previous_raw, raw)
-            del previous_raw
+        with tempfile.TemporaryDirectory(prefix="neuro-remote-") as directory:
+            gist_id = _resolve_gist_id(gist_id, token, create=True)
+            raw = Path(directory) / "current.sqlite"
+            counts = _snapshot_sqlite_file(db_path, raw)
+            _assert_app_state_present(raw)
+            raw_sha = _file_sha256(raw)
+            gist = _get_gist(gist_id, token)
+            old_manifest = _manifest_from_gist(gist, token)
+            if old_manifest:
+                previous_raw = Path(directory) / "previous.sqlite"
+                verified_old_manifest, previous_counts = _decode_remote_snapshot_file(
+                    gist, token, key, previous_raw,
+                )
+                if verified_old_manifest["raw_sha256"] == raw_sha:
+                    return {
+                        "ok": True, "state": "current",
+                        "message": "Encrypted remote SQLite backup is current",
+                        "backup_at": verified_old_manifest.get("created_at"),
+                        "bytes": raw.stat().st_size,
+                        "tables": counts,
+                    }
+                _assert_backup_does_not_regress(
+                    {table: count for table, count in previous_counts.items() if table not in SCAN_DETAIL_KEYS},
+                    counts,
+                )
+                _assert_retained_scan_details(previous_raw, raw, previous_counts, counts)
+                _assert_app_state_does_not_regress(previous_raw, raw)
+                previous_raw.unlink()
 
-        raw_size = len(raw)
-        encrypted = _fernet(key).encrypt(gzip.compress(raw, compresslevel=6))
-        del raw
-        if len(encrypted) > MAX_ENCRYPTED_BYTES:
-            raise ValueError(
-                f"Encrypted SQLite backup is {len(encrypted) / 1048576:.1f} MiB; "
-                f"configured chunk limit {MAX_ENCRYPTED_BYTES / 1048576:.1f} MiB"
-            )
-        chunks = [
-            encrypted[offset:offset + PART_BYTES]
-            for offset in range(0, len(encrypted), PART_BYTES)
-        ]
-        if not chunks or len(chunks) > MAX_PARTS:
-            raise ValueError("SQLite backup has an invalid number of chunks")
-        created_at = datetime.now(timezone.utc).isoformat()
-        manifest = {
-            "format": "neuro-sqlite-fernet-chunks-v1",
-            "created_at": created_at,
-            "raw_bytes": raw_size,
-            "raw_sha256": raw_sha,
-            "encrypted_bytes": len(encrypted),
-            "encrypted_sha256": hashlib.sha256(encrypted).hexdigest(),
-            "parts": len(chunks),
-            "tables": counts,
-        }
-        updates: dict[str, Any] = {
-            MANIFEST_NAME: {"content": json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))}
-        }
-        for index, chunk in enumerate(chunks):
-            updates[f"{PART_PREFIX}{index:03d}.txt"] = {"content": chunk.decode("ascii")}
-        old_parts = int((old_manifest or {}).get("parts") or 0)
-        for index in range(len(chunks), min(old_parts, MAX_PARTS)):
-            updates[f"{PART_PREFIX}{index:03d}.txt"] = None
-        del chunks, encrypted
+            del gist
+            raw_size = raw.stat().st_size
+            encrypted = _fernet(key).encrypt(_gzip_sqlite_file(raw))
+            raw.unlink()
+            if len(encrypted) > MAX_ENCRYPTED_BYTES:
+                raise ValueError(
+                    f"Encrypted SQLite backup is {len(encrypted) / 1048576:.1f} MiB; "
+                    f"configured chunk limit {MAX_ENCRYPTED_BYTES / 1048576:.1f} MiB"
+                )
+            chunks = [
+                encrypted[offset:offset + PART_BYTES]
+                for offset in range(0, len(encrypted), PART_BYTES)
+            ]
+            if not chunks or len(chunks) > MAX_PARTS:
+                raise ValueError("SQLite backup has an invalid number of chunks")
+            created_at = datetime.now(timezone.utc).isoformat()
+            manifest = {
+                "format": "neuro-sqlite-fernet-chunks-v1",
+                "created_at": created_at,
+                "raw_bytes": raw_size,
+                "raw_sha256": raw_sha,
+                "encrypted_bytes": len(encrypted),
+                "encrypted_sha256": hashlib.sha256(encrypted).hexdigest(),
+                "parts": len(chunks),
+                "tables": counts,
+            }
+            updates: dict[str, Any] = {
+                MANIFEST_NAME: {"content": json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))}
+            }
+            for index, chunk in enumerate(chunks):
+                updates[f"{PART_PREFIX}{index:03d}.txt"] = {"content": chunk.decode("ascii")}
+            old_parts = int((old_manifest or {}).get("parts") or 0)
+            for index in range(len(chunks), min(old_parts, MAX_PARTS)):
+                updates[f"{PART_PREFIX}{index:03d}.txt"] = None
+            del chunks, encrypted
 
-        # Spool the atomic PATCH body so requests does not hold a second copy
-        # of every encrypted part in memory throughout the upload.
-        with tempfile.TemporaryFile(mode="w+b") as body:
-            for fragment in json.JSONEncoder(separators=(",", ":")).iterencode({"files": updates}):
-                body.write(fragment.encode("ascii"))
-            del updates
-            body.seek(0)
-            with requests.patch(
-                f"{GITHUB_API}/gists/{gist_id}",
-                headers=_headers(token),
-                data=body,
-                timeout=BACKUP_UPLOAD_TIMEOUT,
-                stream=True,
-            ) as response:
-                if response.status_code != 200:
-                    raise RuntimeError(f"GitHub Gist backup failed: HTTP {response.status_code}")
-                verified = response.json()
-        if verified.get("public") is not False:
-            raise PermissionError("GitHub Gist visibility changed; backup refused")
-        _, verified_manifest, verified_counts = _decode_remote_snapshot(
-            verified, token, key,
-        )
-        if (
-            verified_manifest.get("raw_sha256") != raw_sha
-            or verified_counts != counts
-        ):
-            raise RuntimeError("Remote SQLite backup decrypt/integrity verification failed")
-        return {
-            "ok": True, "state": "uploaded",
-            "message": "Encrypted SQLite backup uploaded and verified",
-            "backup_at": created_at, "bytes": raw_size, "parts": manifest["parts"],
-        }
+            # Spool the atomic PATCH body so requests does not hold a second copy
+            # of every encrypted part in memory throughout the upload.
+            with tempfile.TemporaryFile(mode="w+b") as body:
+                for fragment in json.JSONEncoder(separators=(",", ":")).iterencode({"files": updates}):
+                    body.write(fragment.encode("ascii"))
+                del updates
+                body.seek(0)
+                with requests.patch(
+                    f"{GITHUB_API}/gists/{gist_id}",
+                    headers=_headers(token),
+                    data=body,
+                    timeout=BACKUP_UPLOAD_TIMEOUT,
+                    stream=True,
+                ) as response:
+                    if response.status_code != 200:
+                        raise RuntimeError(f"GitHub Gist backup failed: HTTP {response.status_code}")
+                    verified = response.json()
+            if verified.get("public") is not False:
+                raise PermissionError("GitHub Gist visibility changed; backup refused")
+            verified_manifest, verified_counts = _decode_remote_snapshot_file(
+                verified, token, key, Path(directory) / "verified.sqlite",
+            )
+            if (
+                verified_manifest.get("raw_sha256") != raw_sha
+                or verified_counts != counts
+            ):
+                raise RuntimeError("Remote SQLite backup decrypt/integrity verification failed")
+            return {
+                "ok": True, "state": "uploaded",
+                "message": "Encrypted SQLite backup uploaded and verified",
+                "backup_at": created_at, "bytes": raw_size, "parts": manifest["parts"],
+            }
     except PermissionError as exc:
         error_type = type(exc).__name__
         message = (
@@ -775,33 +842,38 @@ def remote_backup_status(db_path: str | os.PathLike | None = None) -> dict[str, 
                 "message": "GitHub token is configured; the app will create its Secret Gist on the first backup",
             }
         gist = _get_gist(gist_id, token)
-        try:
-            raw, manifest, counts = _decode_remote_snapshot(gist, token, key)
-        except FileNotFoundError:
-            return {
-                "ok": False, "state": "no_remote_backup",
-                "message": "Secret Gist is connected; SQLite backup has not been uploaded yet",
-            }
-        # A decryptable older backup does not prove that the current database
-        # is safe to redeploy. Compare snapshots without uploading anything.
-        raw_size = len(raw)
-        del raw
-        if db_path is not None:
-            local_sha = hashlib.sha256(_snapshot_sqlite(db_path)).hexdigest()
-            if local_sha != manifest["raw_sha256"]:
+        with tempfile.TemporaryDirectory(prefix="neuro-status-") as directory:
+            try:
+                raw = Path(directory) / "remote.sqlite"
+                manifest, counts = _decode_remote_snapshot_file(gist, token, key, raw)
+            except FileNotFoundError:
                 return {
-                    "ok": False, "state": "local_different",
-                    "message": "Remote SQLite is intact but differs from the local snapshot",
-                    "backup_at": manifest.get("created_at"), "tables": counts,
+                    "ok": False, "state": "no_remote_backup",
+                    "message": "Secret Gist is connected; SQLite backup has not been uploaded yet",
                 }
-        return {
-            "ok": True, "state": "current",
-            "message": "Encrypted SQLite backup decrypted and passed SQLite integrity_check",
-            "backup_at": manifest.get("created_at"),
-            "bytes": raw_size,
-            "parts": manifest.get("parts"),
-            "tables": counts,
-        }
+            # A decryptable older backup does not prove that the current database
+            # is safe to redeploy. Compare snapshots without uploading anything.
+            raw_size = raw.stat().st_size
+            raw.unlink()
+            del gist
+            if db_path is not None:
+                local = Path(directory) / "local.sqlite"
+                _snapshot_sqlite_file(db_path, local)
+                local_sha = _file_sha256(local)
+                if local_sha != manifest["raw_sha256"]:
+                    return {
+                        "ok": False, "state": "local_different",
+                        "message": "Remote SQLite is intact but differs from the local snapshot",
+                        "backup_at": manifest.get("created_at"), "tables": counts,
+                    }
+            return {
+                "ok": True, "state": "current",
+                "message": "Encrypted SQLite backup decrypted and passed SQLite integrity_check",
+                "backup_at": manifest.get("created_at"),
+                "bytes": raw_size,
+                "parts": manifest.get("parts"),
+                "tables": counts,
+            }
     except PermissionError as exc:
         error_type = type(exc).__name__
         message = (

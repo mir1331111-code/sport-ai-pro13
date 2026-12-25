@@ -1,4 +1,5 @@
 import gzip
+import hashlib
 import json
 import random
 import sqlite3
@@ -17,6 +18,72 @@ class RemoteSqliteBackupTests(unittest.TestCase):
         with sqlite3.connect(path) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS sample (value TEXT NOT NULL)")
             conn.execute("INSERT INTO sample(value) VALUES (?)", (value,))
+
+    def _legacy_gist(self, raw, key):
+        encrypted = remote_backup._fernet(key).encrypt(gzip.compress(raw, compresslevel=6))
+        parts = [encrypted[i:i + remote_backup.PART_BYTES] for i in range(0, len(encrypted), remote_backup.PART_BYTES)]
+        manifest = {
+            "format": "neuro-sqlite-fernet-chunks-v1",
+            "created_at": "2026-12-10",
+            "raw_bytes": len(raw),
+            "raw_sha256": hashlib.sha256(raw).hexdigest(),
+            "encrypted_bytes": len(encrypted),
+            "encrypted_sha256": hashlib.sha256(encrypted).hexdigest(),
+            "parts": len(parts),
+            "tables": remote_backup._validate_sqlite_bytes(raw),
+        }
+        files = {remote_backup.MANIFEST_NAME: {"content": json.dumps(manifest)}}
+        files.update({f"{remote_backup.PART_PREFIX}{i:03d}.txt": {"content": part.decode("ascii")} for i, part in enumerate(parts)})
+        return {"public": False, "files": files}
+
+    def test_file_decoder_enforces_exact_limit_and_single_gzip_member(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "output.sqlite"
+            raw = random.Random(19).randbytes(3 * 1024 * 1024) + b"x" * (4 * 1024 * 1024)
+            packed = gzip.compress(raw)
+            remote_backup._bounded_gzip_decompress_file(packed, path, max_bytes=len(raw))
+            self.assertEqual(path.read_bytes(), raw)
+            with self.assertRaisesRegex(ValueError, "safety limit"):
+                remote_backup._bounded_gzip_decompress_file(packed, path, max_bytes=len(raw) - 1)
+            self.assertLessEqual(path.stat().st_size, len(raw) - 1)
+            for bad in (packed[:-1], packed + b"extra", packed + gzip.compress(b""), b"bad gzip"):
+                with self.subTest(size=len(bad)):
+                    with self.assertRaises(ValueError):
+                        remote_backup._bounded_gzip_decompress_file(bad, path, max_bytes=len(raw))
+
+    def test_legacy_v1_remote_restore_normal_path_is_disk_backed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.sqlite"
+            target = Path(tmp) / "restored.sqlite"
+            self._database(source, "old forecast")
+            raw = remote_backup._snapshot_sqlite(source)
+            key = remote_backup.generate_backup_key()
+            gist = self._legacy_gist(raw, key)
+            with patch.object(remote_backup, "_credentials", return_value=("id", "token", key)), \
+                    patch.object(remote_backup, "_get_gist", return_value=gist), \
+                    patch.object(remote_backup, "_decode_remote_snapshot", side_effect=AssertionError("heap image used")):
+                result = remote_backup.restore_database_if_empty(target)
+                self.assertTrue(result["restored"], result)
+                self.assertEqual(target.read_bytes(), raw)
+                self.assertEqual(result["tables"]["sample"], 1)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["restored.sqlite", "source.sqlite"])
+
+    def test_remote_restore_declines_if_database_is_populated_during_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.sqlite"
+            target = Path(tmp) / "restored.sqlite"
+            self._database(source, "old forecast")
+            key = remote_backup.generate_backup_key()
+            gist = self._legacy_gist(remote_backup._snapshot_sqlite(source), key)
+            def arrived(*args):
+                self._database(target, "new forecast")
+                return gist
+            with patch.object(remote_backup, "_credentials", return_value=("id", "token", key)), \
+                    patch.object(remote_backup, "_get_gist", side_effect=arrived):
+                result = remote_backup.restore_database_if_empty(target)
+            self.assertEqual(result["state"], "local_data_present")
+            with sqlite3.connect(target) as conn:
+                self.assertEqual(conn.execute("SELECT value FROM sample").fetchone()[0], "new forecast")
 
     def test_manual_sqlite_backup_round_trip_preserves_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -424,6 +491,12 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             part = sent_files[f"{remote_backup.PART_PREFIX}000.txt"]["content"]
             self.assertGreater(len(part), 400_000)
             self.assertLessEqual(len(part), remote_backup.PART_BYTES)
+            # An older v1 reader uses complete gzip/Fernet bytes and still restores our output.
+            manifest = json.loads(sent_files[remote_backup.MANIFEST_NAME]["content"])
+            encrypted = "".join(sent_files[f"{remote_backup.PART_PREFIX}{i:03d}.txt"]["content"] for i in range(manifest["parts"])).encode("ascii")
+            raw = gzip.decompress(remote_backup._fernet(key).decrypt(encrypted))
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), manifest["raw_sha256"])
+            self.assertEqual(raw, remote_backup._snapshot_sqlite(path))
 
     def test_manual_check_distinguishes_durable_old_copy_from_current_state(self):
         import hashlib
@@ -433,10 +506,11 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             path = Path(tmp) / "source.sqlite"
             self._database(path)
             raw = remote_backup._snapshot_sqlite(path)
-            manifest = {"raw_sha256": hashlib.sha256(raw).hexdigest(), "created_at": "2026-12-10"}
-            with patch.object(remote_backup, "_credentials", return_value=("id", "token", "key")), \
-                    patch.object(remote_backup, "_get_gist", return_value={}), \
-                    patch.object(remote_backup, "_decode_remote_snapshot", return_value=(raw, manifest, {})), \
+            key = remote_backup.generate_backup_key()
+            gist = self._legacy_gist(raw, key)
+            with patch.object(remote_backup, "_credentials", return_value=("id", "token", key)), \
+                    patch.object(remote_backup, "_get_gist", return_value=gist), \
+                    patch.object(remote_backup, "_decode_remote_snapshot", side_effect=AssertionError("heap image used")), \
                     patch.object(remote_backup.requests, "patch") as upload:
                 self.assertTrue(remote_backup.remote_backup_status(path)["ok"])
                 self._database(path, "new result")
