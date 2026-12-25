@@ -104,6 +104,11 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
+def pack_backup_card_batch(conn: sqlite3.Connection) -> bool:
+    """Keep most JSON as text so gzip can exploit repetition across cards."""
+    return _pack_backup_column(conn, "scan_run_cards", "card_json", row_limit=1200)
+
+
 def pack_backup_scan_details(conn: sqlite3.Connection) -> bool:
     """Reduce the backup copy's size while keeping every retained card and gate."""
     changed = False
@@ -112,13 +117,15 @@ def pack_backup_scan_details(conn: sqlite3.Connection) -> bool:
     return changed
 
 
-def _pack_backup_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+def _pack_backup_column(conn: sqlite3.Connection, table: str, column: str,
+                        *, row_limit: int | None = None) -> bool:
     exists = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,),
     ).fetchone()
     if not exists:
         return False
     last_rowid, changed = 0, False
+    packed_count = 0
     with conn:
         while rows := conn.execute(
             f"""SELECT rowid, {column} FROM {table}
@@ -133,6 +140,9 @@ def _pack_backup_column(conn: sqlite3.Connection, table: str, column: str) -> bo
                 if len(packed) < len(raw):
                     conn.execute(f"UPDATE {table} SET {column}=? WHERE rowid=?", (packed, rowid))
                     changed = True
+                    packed_count += 1
+                    if row_limit and packed_count >= row_limit:
+                        return True
             last_rowid = rows[-1][0]
     return changed
 

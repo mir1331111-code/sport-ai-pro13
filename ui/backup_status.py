@@ -21,6 +21,8 @@ def backup_label(status):
             (("http 401",), "проверьте срок действия токена"),
             (("http 403",), "GitHub отказал в доступе, проверьте права Gists и лимиты"),
             (("http 404",), "проверьте доступ к Gist и его идентификатор"),
+            (("http 422",), "GitHub отклонил обновление архива (422)"),
+            (("http 5",), "временная ошибка сервера GitHub"),
             (("http 429",), "исчерпан лимит GitHub"),
             (("cannot decrypt", "does not decrypt"), "нужен исходный ключ расшифровки"),
             (("non-public", "visibility"), "закрытый доступ к Gist не подтверждён"),
@@ -32,4 +34,8 @@ def backup_label(status):
         )
         reason = next((label for tokens, label in reasons if any(t in message for t in tokens)),
                       "не удалось подтвердить целостность")
+    stage = {"read": "чтение", "snapshot": "снимок", "compress": "сжатие",
+             "upload": "отправка", "verify": "проверка после отправки"}.get(status.get("stage"))
+    if stage:
+        reason += f" ({stage})"
     return "Резервная копия · " + reason

@@ -30,7 +30,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from config import DB_FILE
 from model.scan_ledger import (
     COMPLETED_SCAN_DETAILS_LIMIT, EXPIRED_SCAN_RUN_IDS, SCAN_DETAIL_KEYS,
-    pack_backup_scan_details, prune_completed_scan_details,
+    pack_backup_card_batch, pack_backup_scan_details, prune_completed_scan_details,
 )
 from storage.sqlite_json import MAX_APP_STATE_BYTES, decode_sqlite_json, pack_sqlite_json
 from storage.user_datasets import pack_backup_user_datasets
@@ -266,7 +266,10 @@ def _snapshot_sqlite_file(db_path: str | os.PathLike, snapshot_path: Path) -> di
             prune_completed_scan_details(dst)
         if dst.execute("PRAGMA freelist_count").fetchone()[0]:
             dst.execute("VACUUM")
-        for pack in (_pack_dashboard_state, pack_backup_user_datasets, pack_backup_scan_details):
+        # Packing every card individually can more than double the gzip payload.
+        # Try a limited batch before resorting to full per-row compression.
+        for pack in (_pack_dashboard_state, pack_backup_user_datasets,
+                     pack_backup_card_batch, pack_backup_scan_details):
             if snapshot_path.stat().st_size <= MAX_SQLITE_BYTES:
                 break
             if pack(dst):
@@ -721,6 +724,7 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
             "ok": False, "state": "not_configured",
             "message": "Add the GITHUB_TOKEN Streamlit Secret to enable remote SQLite backups",
         }
+    stage = "snapshot"
     try:
         with tempfile.TemporaryDirectory(prefix="neuro-remote-") as directory:
             gist_id = _resolve_gist_id(gist_id, token, create=True)
@@ -728,6 +732,7 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
             counts = _snapshot_sqlite_file(db_path, raw)
             _assert_app_state_present(raw)
             raw_sha = _file_sha256(raw)
+            stage = "read"
             gist = _get_gist(gist_id, token)
             old_manifest = _manifest_from_gist(gist, token)
             if not old_manifest and any(name.startswith(PART_PREFIX) for name in (gist.get("files") or {})):
@@ -753,6 +758,7 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
                 _assert_app_state_does_not_regress(previous_raw, raw)
                 previous_raw.unlink()
 
+            stage = "compress"
             del gist
             raw_size = raw.stat().st_size
             encrypted = _fernet(key).encrypt(_gzip_sqlite_file(raw))
@@ -796,6 +802,7 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
                     body.write(fragment.encode("ascii"))
                 del updates
                 body.seek(0)
+                stage = "upload"
                 with requests.patch(
                     f"{GITHUB_API}/gists/{gist_id}",
                     headers=_headers(token),
@@ -806,6 +813,7 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
                     if response.status_code != 200:
                         raise RuntimeError(f"GitHub Gist backup failed: HTTP {response.status_code}")
                     verified = response.json()
+            stage = "verify"
             if verified.get("public") is not False:
                 raise PermissionError("GitHub Gist visibility changed; backup refused")
             verified_manifest, verified_counts = _decode_remote_snapshot_file(
@@ -836,7 +844,8 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
         error_type = type(exc).__name__
         message = f"Remote SQLite backup failed: {str(exc)[:180] or error_type}"
     log.warning("SQLite remote backup failed: %s", error_type)
-    return {"ok": False, "state": "backup_error", "message": message}
+    return {"ok": False, "state": "backup_error", "message": message,
+            "stage": stage, "error_type": error_type}
 
 
 def remote_backup_status(db_path: str | os.PathLike | None = None) -> dict[str, Any]:
