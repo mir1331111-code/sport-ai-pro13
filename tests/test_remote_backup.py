@@ -36,6 +36,31 @@ class RemoteSqliteBackupTests(unittest.TestCase):
         files.update({f"{remote_backup.PART_PREFIX}{i:03d}.txt": {"content": part.decode("ascii")} for i, part in enumerate(parts)})
         return {"public": False, "files": files}
 
+    def test_missing_remote_part_blocks_empty_initialization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.db"
+            target = Path(tmp) / "target.db"
+            self._database(path)
+            key = remote_backup.generate_backup_key()
+            gist = self._legacy_gist(path.read_bytes(), key)
+            del gist["files"][remote_backup.PART_PREFIX + "000.txt"]
+            with patch.object(remote_backup, "_credentials", return_value=("id", "token", key)), \
+                    patch.object(remote_backup, "_get_gist", return_value=gist):
+                status = remote_backup.restore_database_if_empty(target)
+            self.assertEqual(status["state"], "restore_error")
+            self.assertFalse(target.exists())
+
+    def test_raw_part_without_inline_content_uses_only_github(self):
+        files = {"part": {"raw_url": "https://gist.githubusercontent.com/example"}}
+        with patch.object(remote_backup.requests, "get") as get:
+            get.return_value.status_code = 200
+            get.return_value.text = "chunk"
+            self.assertEqual(remote_backup._read_text_file(files, "part", "token"), "chunk")
+            files["part"]["raw_url"] = "https://example.org/"
+            with self.assertRaises(ValueError):
+                remote_backup._read_text_file(files, "part", "token")
+            self.assertEqual(get.call_count, 1)
+
     def test_file_decoder_enforces_exact_limit_and_single_gzip_member(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "output.sqlite"

@@ -7,6 +7,7 @@ def backup_label(status):
     if status.get("ok"):
         return "Резервная копия · проверена"
     reason = {
+        "running": "проверка в фоне…",
         "not_configured": "GITHUB_TOKEN не задан",
         "not_initialized": "Gist ещё не создан",
         "no_remote_backup": "Gist пока без копии",
@@ -15,6 +16,8 @@ def backup_label(status):
     if not reason:
         message = str(status.get("message") or "").casefold()
         reasons = (
+            (("incomplete", "missing from gist", "no text content"), "отсутствует часть архива"),
+            (("checksum", "integrity_check"), "ошибка проверки данных"),
             (("http 401",), "проверьте срок действия токена"),
             (("http 403",), "GitHub отказал в доступе, проверьте права Gists и лимиты"),
             (("http 404",), "проверьте доступ к Gist и его идентификатор"),

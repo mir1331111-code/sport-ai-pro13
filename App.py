@@ -18,9 +18,8 @@ from __future__ import annotations
 
 import os
 import json
-import time
 import logging
-from threading import Lock
+from functools import partial
 from datetime import date as dt_date, datetime, time as dt_time, timedelta, timezone
 
 import streamlit as st
@@ -41,6 +40,7 @@ from config import (APP_VERSION, APP_BUILD_ID, LLM_PROVIDERS, DATA_VERSION,  # n
                     AUTO_SETTLE_THROTTLE_SEC, DB_FILE, normalize_llm_provider)
 from llm.deep_analysis import check_provider_connection  # noqa: E402
 from storage import sqlite_store as db  # noqa: E402
+from storage import maintenance
 from storage import usage  # noqa: E402
 from storage.secret_store import load_local_secrets, save_local_secrets  # noqa: E402
 from ui.backup_status import backup_label
@@ -357,14 +357,43 @@ def _validate_data(raw):
 # Streamlit Community Cloud local disks are ephemeral. If a private encrypted
 # Gist is configured, restore only when this local SQLite file has no user rows.
 # Existing local data is never overwritten by this automatic path.
+@st.fragment(run_every="4s")
+def _wait_for_restore():
+    status = maintenance.restore.status()
+    if status.get("state") == "running":
+        st.info("Восстанавливаю журнал из резервной копии. Дождитесь завершения проверки.")
+    elif status.get("state") in {"restore_error", "error"}:
+        st.error("Не удалось восстановить журнал. Запись в пустую базу приостановлена.")
+        if st.button("Повторить восстановление"):
+            maintenance.restore.start(partial(restore_database_if_empty, DB_FILE), 60, force=True)
+            st.rerun()
+        uploaded = st.file_uploader("Проверенная копия SQLite (.gz)", type=["gz"])
+        if uploaded and st.button("Восстановить в пустую базу"):
+            try:
+                restore_sqlite_backup_bytes(uploaded.getvalue(), DB_FILE, overwrite=False)
+            except Exception as exc:
+                st.error(f"Копия не установлена ({type(exc).__name__}).")
+            else:
+                st.rerun()
+    else:
+        st.rerun()
+
+
 if "_sqlite_restore_status" not in st.session_state:
-    try:
-        st.session_state["_sqlite_restore_status"] = restore_database_if_empty(DB_FILE)
-    except Exception as _backup_exc:
-        st.session_state["_sqlite_restore_status"] = {
-            "restored": False, "state": "restore_error",
-            "message": f"SQLite backup restore failed: {type(_backup_exc).__name__}",
-        }
+    from storage.remote_backup import _database_has_user_rows, _credentials
+    if not _credentials()[1]:
+        _restore = {"state": "not_configured", "restored": False}
+    elif _database_has_user_rows(DB_FILE):
+        _restore = maintenance.restore.status()
+        if not _restore.get("restored"):
+            _restore = {"state": "local_data_present", "restored": False}
+    else:
+        maintenance.restore.start(partial(restore_database_if_empty, DB_FILE), 60)
+        _restore = maintenance.restore.status()
+        if _restore.get("state") in {"running", "restore_error", "error"}:
+            _wait_for_restore()
+            st.stop()
+    st.session_state["_sqlite_restore_status"] = _restore
 db.db_init()
 theme.inject()
 
@@ -396,19 +425,12 @@ if "initial_bank" not in D["meta"]:
 
 
 # ==================== AUTO-SETTLE ====================
-def _auto_settle(D, force: bool = False):
+def _auto_settle(D, *, token, sstats_key, force=False):
     """Settle score markets from FT results and STAT markets from SStats full stats."""
     D2 = dict(D)
     bets = list(D2.get("bets", []))
     closed = tried = 0
     now = datetime.now()
-    token = str(
-        st.session_state.get("fdorg_token_input", "")
-        or _api_key_default("fdorg_token", "FDORG_TOKEN", "fdorg_token")
-    ).strip()
-    sstats_key = _api_key_default(
-        "sstats_api_key", "SSTATS_API_KEY", "sstats_api_key"
-    ).strip()
     log.info("START: %d bets | remaining=%s", len(bets), usage.settle_remaining())
 
     for idx, b in enumerate(bets):
@@ -666,147 +688,51 @@ def _apply_settle_result(previous, updated, closed, event):
     return 0
 
 
-@st.cache_resource
-def _forecast_sync_lock():
-    return Lock()
+def _settle_portfolio(token, sstats_key, force):
+    current = usage.latest_portfolio({})
+    updated, closed, tried = _auto_settle(current, token=token, sstats_key=sstats_key, force=force)
+    if current.get("bets") != updated.get("bets"):
+        event = "manual_check" if force else "auto_settle"
+        usage.save_portfolio_change(current, updated, event=event if closed else None)
+    return {"closed": closed, "tried": tried}
 
 
-def _sync_forecast_results(force: bool = False):
-    """Synchronize prediction and market audit ledgers during active app use."""
-    # A request from the Learning Center is consumed before the workspace renders.
-    force_requested = bool(st.session_state.pop("_force_forecast_sync_requested", False))
-    force = bool(force or force_requested)
-    now_ts = time.time()
-    last_check = float(st.session_state.get("_last_forecast_ledger_sync_ts", 0) or 0)
-    if not force and now_ts - last_check < FORECAST_AUTO_SYNC_EVERY_SEC:
-        return None
-    lock = _forecast_sync_lock()
-    if not lock.acquire(blocking=False):
-        if force_requested:
-            st.session_state["_force_forecast_sync_requested"] = True
-        return None
-    try:
-        # Save attempts even on failure and use the sidebar's credential resolver.
-        st.session_state["_last_forecast_ledger_sync_ts"] = now_ts
-        score_token = str(
-            st.session_state.get("fdorg_token_input", "")
-            or _api_key_default("fdorg_token", "FDORG_TOKEN", "fdorg_token")
-        ).strip()
-        sstats_score_key = str(
-            st.session_state.get("sstats_api_key_input", "")
-            or _api_key_default("sstats_api_key", "SSTATS_API_KEY", "sstats_api_key")
-        ).strip()
-        with st.spinner("Автоматически сверяю прогнозы с завершёнными матчами…"):
-            status = settle_due_forecasts(
-                db_path=DB_FILE,
-                max_fixtures=(
-                    FORECAST_MANUAL_SYNC_MAX_FIXTURES
-                    if force else FORECAST_AUTO_SYNC_MAX_FIXTURES
-                ),
-                token=score_token or None,
-                sstats_api_key=sstats_score_key or None,
-                max_sstats_days=(FORECAST_MANUAL_SYNC_SSTATS_DAYS if force else FORECAST_AUTO_SYNC_SSTATS_DAYS),
-                force=force,
-            )
-        status["checked_at"] = datetime.now(timezone.utc).isoformat()
-        status["mode"] = "manual" if force else "automatic"
-    except Exception as exc:
-        status = {
-            "error": f"{type(exc).__name__}: {str(exc)[:160]}",
-            "fixtures_checked": 0, "forecasts_settled": 0,
-            "market_fixtures_checked": 0, "market_forecasts_settled": 0,
-            "errors": 1,
-            "checked_at": datetime.now(timezone.utc).isoformat(),
-            "mode": "manual" if force else "automatic",
-        }
-    finally:
-        lock.release()
-    st.session_state["_forecast_ledger_sync_status"] = status
-    return status
+def _start_checks(force=False):
+    # Resolve widget values on the script thread. Workers use only SQLite and providers.
+    token = str(st.session_state.get("fdorg_token_input", "") or
+                _api_key_default("fdorg_token", "FDORG_TOKEN", "fdorg_token")).strip()
+    key = str(st.session_state.get("sstats_api_key_input", "") or
+              _api_key_default("sstats_api_key", "SSTATS_API_KEY", "sstats_api_key")).strip()
+    if pending_count and (not force or maintenance.forecasts.status().get("state") != "running"):
+        maintenance.portfolio.start(partial(_settle_portfolio, token, key, force),
+                                    AUTO_SETTLE_EVERY_SEC, force=force)
+    return maintenance.forecasts.start(partial(
+        settle_due_forecasts, db_path=DB_FILE, token=token or None, sstats_api_key=key or None,
+        max_fixtures=FORECAST_MANUAL_SYNC_MAX_FIXTURES if force else FORECAST_AUTO_SYNC_MAX_FIXTURES,
+        max_sstats_days=FORECAST_MANUAL_SYNC_SSTATS_DAYS if force else FORECAST_AUTO_SYNC_SSTATS_DAYS,
+        force=force,
+    ), FORECAST_AUTO_SYNC_EVERY_SEC, force=force)
 
 
-@st.fragment(run_every="5m")
-def _automatic_sqlite_backup_widget():
-    """Persist a changed SQLite snapshot to the configured encrypted secret Gist."""
-    last_attempt = float(st.session_state.get("_last_sqlite_backup_ts", 0) or 0)
-    now_ts = time.time()
-    if now_ts - last_attempt < 300:
-        return
-    st.session_state["_last_sqlite_backup_ts"] = now_ts
-    try:
-        result = backup_database_to_gist(DB_FILE)
-        st.session_state["_sqlite_backup_status"] = {
-            **result, "checked_at": datetime.now(timezone.utc).isoformat(),
-        }
-    except Exception as exc:
-        st.session_state["_sqlite_backup_status"] = {
-            "ok": False, "state": "backup_error",
-            "message": f"SQLite backup failed: {type(exc).__name__}",
-            "checked_at": datetime.now(timezone.utc).isoformat(),
-        }
+@st.fragment(run_every="10s")
+def _maintenance_status():
+    requested = st.session_state.pop("_force_forecast_sync_requested", False)
+    if not _start_checks(force=requested) and requested:
+        st.session_state["_force_forecast_sync_requested"] = True
+    maintenance.backup.start(partial(backup_database_to_gist, DB_FILE), 300)
+    refresh = False
+    for job, name in ((maintenance.backup, "_sqlite_backup_status"),
+                      (maintenance.forecasts, "_forecast_ledger_sync_status"),
+                      (maintenance.portfolio, "_portfolio_auto_settlement_status")):
+        status = job.status()
+        if status and status != st.session_state.get(name):
+            previous = st.session_state.get(name) or {}
+            st.session_state[name] = status
+            if status.get("state") != "running" and previous.get("state") == "running":
+                refresh = True
+    if refresh and not st.session_state.get("_scan_in_progress"):
+        st.rerun()
 
-
-@st.fragment(run_every="10m")
-def _automatic_result_sync_widget():
-    """Run settlement while the Streamlit session remains open, without user clicks."""
-    now_ts = time.time()
-    last_portfolio_check = float(st.session_state.get("_last_auto_settle_ts", 0) or 0)
-    if now_ts - last_portfolio_check >= AUTO_SETTLE_EVERY_SEC:
-        st.session_state["_last_auto_settle_ts"] = now_ts
-        try:
-            current_data = usage.latest_portfolio(st.session_state.get("data") or {})
-            updated_data, closed, tried = _auto_settle(current_data)
-            closed = _apply_settle_result(current_data, updated_data, closed, "auto_settle")
-            st.session_state["_portfolio_auto_settlement_status"] = {
-                "closed": closed, "tried": tried,
-                "checked_at": datetime.now(timezone.utc).isoformat(),
-            }
-            if closed:
-                st.toast(f"🔄 Автоматически закрыто ставок: {closed}", icon="✅")
-        except Exception as exc:
-            st.session_state["_portfolio_auto_settlement_status"] = {
-                "error": f"{type(exc).__name__}: {str(exc)[:160]}"
-            }
-
-    _sync_forecast_results()
-    status = st.session_state.get("_forecast_ledger_sync_status") or {}
-    portfolio_status = st.session_state.get("_portfolio_auto_settlement_status") or {}
-    if status.get("error") or portfolio_status.get("error"):
-        st.caption(
-            "Автосверка: " + str(status.get("error") or portfolio_status.get("error"))
-        )
-    elif status or portfolio_status:
-        st.caption(
-            "Автосверка (пока приложение открыто): "
-            f"прогнозов закрыто {status.get('forecasts_settled', 0)} · "
-            f"рыночных рекомендаций {status.get('market_forecasts_settled', 0)} · "
-            f"ставок портфеля {portfolio_status.get('closed', 0)}."
-        )
-
-
-_now_ts = time.time()
-if _now_ts - st.session_state.get("_last_auto_settle_ts", 0) > AUTO_SETTLE_EVERY_SEC:
-    st.session_state["_last_auto_settle_ts"] = _now_ts
-    with st.spinner("Проверяю результаты матчей…"):
-        D2, n, tried = _auto_settle(D)
-    n = _apply_settle_result(D, D2, n, "auto_settle")
-    D = st.session_state.data
-    if n > 0:
-        st.toast(f"🔄 Авто-закрыто {n} ставок", icon="✅")
-
-# Automatic prediction-ledger reconciliation is independent of virtual-bet
-# settlement and runs on app reruns at a bounded ten-minute cadence.
-_forecast_sync = _sync_forecast_results()
-if _forecast_sync and (
-    _forecast_sync.get("forecasts_settled", 0)
-    or _forecast_sync.get("market_forecasts_settled", 0)
-):
-    st.toast(
-        "📊 Подтверждены результаты "
-        f"прогнозов: {_forecast_sync.get('forecasts_settled', 0)} · "
-        f"рыночных рекомендаций: {_forecast_sync.get('market_forecasts_settled', 0)}",
-        icon="✅",
-    )
 
 _bets = [b for b in D.get("bets", []) if isinstance(b, dict)]
 pending_count = sum(1 for b in _bets if b.get("status") == "pending")
@@ -923,8 +849,7 @@ if _pending_terminal_navigation in TERMINAL_SECTIONS:
     st.session_state["terminal_navigation_v16"] = _pending_terminal_navigation
 
 # ==================== SIDEBAR NAVIGATION & SETTINGS ====================
-# Keep encrypted SQLite backup health current in every workspace, not only Dashboard.
-_automatic_sqlite_backup_widget()
+_maintenance_status()
 with st.sidebar:
     st.html(
         "<div class='neo-side-brand' aria-label='Sport-AI-Pro13'>"
@@ -1245,24 +1170,18 @@ with st.sidebar:
                 "Повторно не опрашивает один и тот же матч чаще чем раз в 10 минут."
             ),
         ):
-            with st.spinner("Проверяю портфель и все журналы прогнозов…"):
-                D2, n, tried = _auto_settle(D, force=True)
-                forecast_sync = _sync_forecast_results(force=True)
-            n = _apply_settle_result(D, D2, n, "manual_check")
-            forecast_sync = forecast_sync or {}
-            st.success(
-                f"Закрыто ставок: {n} · подтверждено прогнозов модели/ИИ: "
-                f"{forecast_sync.get('forecasts_settled', 0)} · "
-                f"закрыто рыночных рекомендаций: {forecast_sync.get('market_forecasts_settled', 0)} · "
-                f"проверено матчей: {forecast_sync.get('fixtures_checked', 0)} · "
-                f"осталось прогнозов: {forecast_sync.get('pending_forecasts', 0)}"
-            )
+            st.session_state["_force_forecast_sync_requested"] = True
             st.rerun()
 
-        _automatic_result_sync_widget()
-
+        _portfolio_status = st.session_state.get("_portfolio_auto_settlement_status") or {}
+        if _portfolio_status.get("error"):
+            st.warning("Не удалось сверить портфель. Повторите проверку результатов.")
+        elif _portfolio_status.get("closed"):
+            st.caption(f"Закрыто ставок при последней сверке: {_portfolio_status['closed']}")
         _sync_status = st.session_state.get("_forecast_ledger_sync_status") or {}
-        if _sync_status.get("error"):
+        if _sync_status.get("state") == "running":
+            st.caption("Сверяю результаты в фоне…")
+        elif _sync_status.get("error"):
             st.caption("Сверка прогнозов: ошибка — " + str(_sync_status["error"]))
         elif _sync_status:
             st.caption(
@@ -1335,7 +1254,9 @@ with st.sidebar:
                 st.error(str(_restore_state.get("message") or "Не удалось проверить резервную копию."))
 
             _remote_state = st.session_state.get("_sqlite_backup_status") or {}
-            if _remote_state.get("ok"):
+            if _remote_state.get("state") == "running":
+                st.info(backup_label(_remote_state))
+            elif _remote_state.get("ok"):
                 st.success(
                     "Зашифрованная копия: "
                     + str(_remote_state.get("backup_at") or "сохранена")
@@ -1365,21 +1286,14 @@ with st.sidebar:
 
             _b1, _b2 = st.columns(2)
             if _b1.button("Проверить удалённую копию", key="check_neuro_remote_backup"):
-                with st.spinner("Сверяю удалённую копию и локальную SQLite…"):
-                    result = remote_backup_status(DB_FILE)
-                    st.session_state["_sqlite_backup_status"] = {
-                        **result, "checked_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                st.rerun()
+                if maintenance.backup.start(partial(remote_backup_status, DB_FILE), 300, force=True):
+                    st.rerun()
+                st.info("Проверка копии уже выполняется.")
 
             if _b2.button("Сохранить SQLite в Secret Gist", key="backup_neuro_sqlite_now"):
-                with st.spinner("Создаю и проверяю зашифрованную копию SQLite…"):
-                    result = backup_database_to_gist(DB_FILE)
-                    st.session_state["_sqlite_backup_status"] = {
-                        **result, "checked_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                    st.session_state["_last_sqlite_backup_ts"] = time.time()
-                st.rerun()
+                if maintenance.backup.start(partial(backup_database_to_gist, DB_FILE), 300, force=True):
+                    st.rerun()
+                st.info("Дождитесь окончания текущей проверки.")
             st.caption("Файл для скачивания содержит журнал и портфель. Это сжатая копия без шифрования. Храните её в защищённом месте.")
             if st.button("Подготовить резервную копию SQLite для скачивания", key="prepare_neuro_sqlite_download"):
                 st.session_state.pop("_sqlite_manual_backup_bytes", None)

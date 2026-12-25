@@ -21,6 +21,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import requests
@@ -54,6 +55,7 @@ MANAGED_GIST_MARKER_CONTENT = (
 )
 BACKUP_KEY_CONTEXT = b"Sport-AI-Pro13/remote-backup/v1:"
 _BACKUP_WRITE_LOCK = Lock()
+_RESTORE_LOCK = Lock()
 
 
 def _secret(name: str) -> str:
@@ -393,7 +395,10 @@ def _bounded_gzip_decompress(payload: bytes, *, max_bytes: int) -> bytes:
 
 def create_sqlite_backup_bytes(db_path: str | os.PathLike = DB_FILE) -> bytes:
     """Return a portable gzip-compressed SQLite snapshot for manual download."""
-    return gzip.compress(_snapshot_sqlite(db_path), compresslevel=6)
+    with tempfile.TemporaryDirectory(prefix="neuro-download-") as directory:
+        path = Path(directory) / "current.sqlite"
+        _snapshot_sqlite_file(db_path, path)
+        return _gzip_sqlite_file(path)
 
 
 def restore_sqlite_backup_bytes(
@@ -403,21 +408,19 @@ def restore_sqlite_backup_bytes(
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Restore a manual .sqlite.gz backup after integrity validation."""
-    raw = _bounded_gzip_decompress(payload, max_bytes=MAX_SQLITE_BYTES)
-    counts = _validate_sqlite_bytes(raw)
     target = Path(db_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists() and _database_has_user_rows(target) and not overwrite:
-        raise FileExistsError("Local SQLite database contains data; explicit overwrite is required")
-    temporary = target.with_name(target.name + ".restore.tmp")
-    try:
-        temporary.write_bytes(raw)
+    with _RESTORE_LOCK, tempfile.TemporaryDirectory(dir=target.parent) as directory:
+        temporary = Path(directory) / "checked.sqlite"
+        _bounded_gzip_decompress_file(payload, temporary, max_bytes=MAX_SQLITE_BYTES)
+        counts = _validate_sqlite_file(temporary)
+        size = temporary.stat().st_size
+        if target.exists() and _database_has_user_rows(target) and not overwrite:
+            raise FileExistsError("Local SQLite database contains data; explicit overwrite is required")
         for suffix in ("-wal", "-shm"):
             Path(str(target) + suffix).unlink(missing_ok=True)
         os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return {"restored": True, "bytes": len(raw), "tables": counts}
+    return {"restored": True, "bytes": size, "tables": counts}
 
 
 def _read_text_file(files: dict, name: str, token: str) -> str:
@@ -425,10 +428,10 @@ def _read_text_file(files: dict, name: str, token: str) -> str:
     if not isinstance(item, dict):
         raise FileNotFoundError(f"Backup file {name} is missing from Gist")
     content = item.get("content")
-    if item.get("truncated"):
+    if item.get("truncated") or (content is None and item.get("raw_url")):
         raw_url = str(item.get("raw_url") or "")
-        if not raw_url:
-            raise ValueError(f"Backup file {name} was truncated without raw_url")
+        if not raw_url.startswith("https://gist.githubusercontent.com/"):
+            raise ValueError("Backup file has no trusted GitHub raw URL")
         response = requests.get(raw_url, headers=_headers(token), timeout=REQUEST_TIMEOUT)
         if response.status_code != 200:
             raise RuntimeError(f"GitHub Gist file download failed: HTTP {response.status_code}")
@@ -515,26 +518,31 @@ def _decode_remote_snapshot_file(
         raise ValueError("Remote SQLite backup exceeds the encrypted size limit")
 
     fernet = _fernet(key)
-    parts = []
-    total_chars = 0
-    for index in range(int(manifest["parts"])):
+    def read_part(index):
         filename = f"{PART_PREFIX}{index:03d}.txt"
         part = _read_text_file(files, filename, token)
         if len(part) > PART_BYTES:
             raise ValueError("Remote SQLite backup part exceeds the safety limit")
-        total_chars += len(part)
-        if total_chars > MAX_ENCRYPTED_BYTES:
-            raise ValueError("Remote SQLite backup exceeds the encrypted size limit")
-        parts.append(part)
-    try:
-        encrypted = "".join(parts).encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError("Remote SQLite backup contains invalid encoded data") from exc
+        try:
+            return part.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ValueError("Remote SQLite backup contains invalid encoded data") from exc
+
+    # The API omits inline content on large Gists. Fetch a bounded window in
+    # parallel, preserving part order and verifying the full ciphertext below.
+    count = int(manifest["parts"])
+    with io.BytesIO() as buffer, ThreadPoolExecutor(max_workers=3) as pool:
+        for start in range(0, count, 3):
+            for part in pool.map(read_part, range(start, min(start + 3, count))):
+                if buffer.tell() + len(part) > MAX_ENCRYPTED_BYTES:
+                    raise ValueError("Remote SQLite backup exceeds the encrypted size limit")
+                buffer.write(part)
+        encrypted = buffer.getvalue()
     if len(encrypted) != encrypted_bytes:
         raise ValueError("Remote SQLite backup encrypted size does not match its manifest")
     if hashlib.sha256(encrypted).hexdigest() != manifest.get("encrypted_sha256"):
         raise ValueError("Remote SQLite backup encrypted checksum mismatch")
-    del parts, part
+    del part
     compressed = fernet.decrypt(encrypted)
     del encrypted
     # The manual-restore path is bounded too; the remote encrypted path must be
@@ -573,6 +581,8 @@ def _restore_from_gist(gist: dict, token: str, key: str, db_path: str | os.PathL
         try:
             manifest, counts = _decode_remote_snapshot_file(gist, token, key, temporary)
         except FileNotFoundError:
+            if any(name.startswith(PART_PREFIX) or name == MANIFEST_NAME for name in (gist.get("files") or {})):
+                raise ValueError("Remote SQLite backup is incomplete")
             return {"restored": False, "state": "no_remote_backup", "message": "Remote SQLite backup does not exist"}
         raw_size = temporary.stat().st_size
         # Re-check after the network request: another session may have initialized the DB.
@@ -612,7 +622,8 @@ def restore_database_if_empty(db_path: str | os.PathLike = DB_FILE) -> dict[str,
                 "message": "No managed Secret Gist exists yet; the first successful backup will create it",
             }
         gist = _get_gist(resolved_gist_id, token)
-        return _restore_from_gist(gist, token, key, db_path)
+        with _RESTORE_LOCK:
+            return _restore_from_gist(gist, token, key, db_path)
     except PermissionError as exc:
         error_type = type(exc).__name__
         message = (
@@ -719,6 +730,8 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
             raw_sha = _file_sha256(raw)
             gist = _get_gist(gist_id, token)
             old_manifest = _manifest_from_gist(gist, token)
+            if not old_manifest and any(name.startswith(PART_PREFIX) for name in (gist.get("files") or {})):
+                raise ValueError("Remote SQLite backup is incomplete")
             if old_manifest:
                 previous_raw = Path(directory) / "previous.sqlite"
                 verified_old_manifest, previous_counts = _decode_remote_snapshot_file(

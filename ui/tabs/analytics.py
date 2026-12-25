@@ -246,6 +246,9 @@ def render_forecast_sync_status():
         st.rerun()
 
     status = st.session_state.get("_forecast_ledger_sync_status") or {}
+    if status.get("state") == "running":
+        st.info("Сверка результатов выполняется в фоне.")
+        return
     if not status:
         st.info(
             "Сверка ещё не выполнялась в этой сессии. "
