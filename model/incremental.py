@@ -13,10 +13,10 @@ from typing import Any
 
 from config import APP_VERSION, DATA_VERSION
 from model.engine import _norm, _row_xg_pair
-from model.holdout import TOP_FIVE_LEAGUES
+from model.team_ratings import RATING_DIVISIONS
 from model.training import _parse_match_date, prepare_completed_training_rows, train_engine_chronologically
 
-_STABLE_SCHEMA = "neuro-engine-stable-v2"
+_STABLE_SCHEMA = "neuro-engine-stable-v3"
 
 
 class IncrementalHistoryChanged(RuntimeError):
@@ -48,7 +48,7 @@ def training_manifest(rows: list[dict]) -> list[tuple[str, str]]:
 def _comparison_rows(rows):
     """Keep the minimal completed-game fields needed by the other 1X2 estimators."""
     for item in rows:
-        if item["league"] not in TOP_FIVE_LEAGUES:
+        if item["league"] not in RATING_DIVISIONS:
             continue
         row = item["row"]
         yield {

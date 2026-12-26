@@ -1,0 +1,513 @@
+{
+  "development": {
+    "B1": {
+      "base": {
+        "n": 302,
+        "cluster_count": 116,
+        "accuracy": 0.46688741721854304,
+        "brier": 0.6173461590191263,
+        "log_loss": 1.0294001354190456
+      },
+      "rating": {
+        "n": 302,
+        "cluster_count": 116,
+        "accuracy": 0.4966887417218543,
+        "brier": 0.5983741159533705,
+        "log_loss": 1.0029712720003905
+      }
+    },
+    "D2": {
+      "base": {
+        "n": 282,
+        "cluster_count": 97,
+        "accuracy": 0.3971631205673759,
+        "brier": 0.6576664982705968,
+        "log_loss": 1.0868397773702645
+      },
+      "rating": {
+        "n": 282,
+        "cluster_count": 97,
+        "accuracy": 0.4219858156028369,
+        "brier": 0.6452031667717584,
+        "log_loss": 1.0669508265724656
+      }
+    },
+    "E1": {
+      "base": {
+        "n": 524,
+        "cluster_count": 119,
+        "accuracy": 0.45038167938931295,
+        "brier": 0.6286305766998628,
+        "log_loss": 1.0436740074783464
+      },
+      "rating": {
+        "n": 524,
+        "cluster_count": 119,
+        "accuracy": 0.48091603053435117,
+        "brier": 0.6180350508784959,
+        "log_loss": 1.027923895810274
+      }
+    },
+    "E2": {
+      "base": {
+        "n": 520,
+        "cluster_count": 75,
+        "accuracy": 0.48846153846153845,
+        "brier": 0.6300470919687267,
+        "log_loss": 1.0472210244688693
+      },
+      "rating": {
+        "n": 520,
+        "cluster_count": 75,
+        "accuracy": 0.5038461538461538,
+        "brier": 0.6119420234912261,
+        "log_loss": 1.019498438862396
+      }
+    },
+    "E3": {
+      "base": {
+        "n": 522,
+        "cluster_count": 86,
+        "accuracy": 0.39655172413793105,
+        "brier": 0.6604735526882437,
+        "log_loss": 1.0884653217979914
+      },
+      "rating": {
+        "n": 522,
+        "cluster_count": 86,
+        "accuracy": 0.43486590038314177,
+        "brier": 0.64492505051392,
+        "log_loss": 1.0669271707579562
+      }
+    },
+    "F2": {
+      "base": {
+        "n": 284,
+        "cluster_count": 79,
+        "accuracy": 0.4753521126760563,
+        "brier": 0.6337165436228912,
+        "log_loss": 1.0565771341200179
+      },
+      "rating": {
+        "n": 284,
+        "cluster_count": 79,
+        "accuracy": 0.5140845070422535,
+        "brier": 0.6110223916184194,
+        "log_loss": 1.0221203766367424
+      }
+    },
+    "G1": {
+      "base": {
+        "n": 224,
+        "cluster_count": 84,
+        "accuracy": 0.5446428571428571,
+        "brier": 0.5957224644249892,
+        "log_loss": 1.0010319121220017
+      },
+      "rating": {
+        "n": 224,
+        "cluster_count": 84,
+        "accuracy": 0.5,
+        "brier": 0.5831203715182756,
+        "log_loss": 0.9827596633408209
+      }
+    },
+    "I2": {
+      "base": {
+        "n": 351,
+        "cluster_count": 95,
+        "accuracy": 0.36182336182336183,
+        "brier": 0.6607718181642349,
+        "log_loss": 1.0906082539563393
+      },
+      "rating": {
+        "n": 351,
+        "cluster_count": 95,
+        "accuracy": 0.42165242165242167,
+        "brier": 0.6463646797345421,
+        "log_loss": 1.069529356347446
+      }
+    },
+    "N1": {
+      "base": {
+        "n": 292,
+        "cluster_count": 100,
+        "accuracy": 0.5342465753424658,
+        "brier": 0.5677844147184242,
+        "log_loss": 0.9557310849709635
+      },
+      "rating": {
+        "n": 292,
+        "cluster_count": 100,
+        "accuracy": 0.5582191780821918,
+        "brier": 0.5607119106250168,
+        "log_loss": 0.9439814852646747
+      }
+    },
+    "P1": {
+      "base": {
+        "n": 293,
+        "cluster_count": 124,
+        "accuracy": 0.5358361774744027,
+        "brier": 0.5646976448584519,
+        "log_loss": 0.9526115821183355
+      },
+      "rating": {
+        "n": 293,
+        "cluster_count": 124,
+        "accuracy": 0.552901023890785,
+        "brier": 0.5567477487636611,
+        "log_loss": 0.9409014261436266
+      }
+    },
+    "SC1": {
+      "base": {
+        "n": 223,
+        "cluster_count": 75,
+        "accuracy": 0.5201793721973094,
+        "brier": 0.580400142734405,
+        "log_loss": 0.9758981612726783
+      },
+      "rating": {
+        "n": 223,
+        "cluster_count": 75,
+        "accuracy": 0.547085201793722,
+        "brier": 0.5659595477787163,
+        "log_loss": 0.9571265362825873
+      }
+    },
+    "SP2": {
+      "base": {
+        "n": 432,
+        "cluster_count": 154,
+        "accuracy": 0.4444444444444444,
+        "brier": 0.621892320936904,
+        "log_loss": 1.0372521968508794
+      },
+      "rating": {
+        "n": 432,
+        "cluster_count": 154,
+        "accuracy": 0.5138888888888888,
+        "brier": 0.6116470689905799,
+        "log_loss": 1.0204180092320425
+      }
+    },
+    "T1": {
+      "base": {
+        "n": 329,
+        "cluster_count": 137,
+        "accuracy": 0.5714285714285714,
+        "brier": 0.5506729777796839,
+        "log_loss": 0.9363904718338372
+      },
+      "rating": {
+        "n": 329,
+        "cluster_count": 137,
+        "accuracy": 0.5835866261398176,
+        "brier": 0.5478664274578212,
+        "log_loss": 0.9317451251808638
+      }
+    }
+  },
+  "selected": [
+    "B1",
+    "D2",
+    "E1",
+    "E2",
+    "E3",
+    "F2",
+    "I2",
+    "N1",
+    "P1",
+    "SC1",
+    "SP2",
+    "T1"
+  ],
+  "last_day": "2026-12-15",
+  "common": {
+    "base": {
+      "n": 6045,
+      "cluster_count": 350,
+      "accuracy": 0.4502894954507858,
+      "brier": 0.6294741552298957,
+      "log_loss": 1.0468647781126472
+    },
+    "rating": {
+      "n": 6045,
+      "cluster_count": 350,
+      "accuracy": 0.49230769230769234,
+      "brier": 0.610635294155234,
+      "log_loss": 1.0185552597902663
+    },
+    "paired": {
+      "n": 6045,
+      "differences": {
+        "brier": -0.01883886107466048,
+        "log_loss": -0.028309518322381756,
+        "rps_hda_order": -0.0077711508789113145,
+        "accuracy": 0.04201819685690653
+      },
+      "confidence_intervals_95": {
+        "brier": {
+          "low": -0.022676661813970614,
+          "high": -0.014772360517652858
+        },
+        "log_loss": {
+          "low": -0.03407263238071641,
+          "high": -0.02230065309790575
+        },
+        "rps_hda_order": {
+          "low": -0.009398174899963847,
+          "high": -0.0061187747336151534
+        },
+        "accuracy": {
+          "low": 0.03240204992560754,
+          "high": 0.05203657522859518
+        }
+      },
+      "bootstrap_unit": "matchday",
+      "cluster_count": 350,
+      "note": "Negative values favor left model for proper scoring rules; positive accuracy difference favors left. Confidence intervals resample paired calendar-day clusters when group labels are supplied."
+    }
+  },
+  "with_fallback": {
+    "base": {
+      "n": 6476,
+      "cluster_count": 354,
+      "accuracy": 0.44718962322421246,
+      "brier": 0.6315298722412465,
+      "log_loss": 1.0496949586233255
+    },
+    "rating": {
+      "n": 6476,
+      "cluster_count": 354,
+      "accuracy": 0.48641136504014826,
+      "brier": 0.61394480195151,
+      "log_loss": 1.0232695357915151
+    },
+    "paired": {
+      "n": 6476,
+      "differences": {
+        "brier": -0.017585070289734807,
+        "log_loss": -0.026425422831809403,
+        "rps_hda_order": -0.007253954148088155,
+        "accuracy": 0.03922174181593576
+      },
+      "confidence_intervals_95": {
+        "brier": {
+          "low": -0.021199103839431785,
+          "high": -0.014096779234369226
+        },
+        "log_loss": {
+          "low": -0.03187212629733959,
+          "high": -0.021115738819496382
+        },
+        "rps_hda_order": {
+          "low": -0.008749240405015131,
+          "high": -0.005787713751812649
+        },
+        "accuracy": {
+          "low": 0.028507367072389492,
+          "high": 0.048658481127785355
+        }
+      },
+      "bootstrap_unit": "matchday",
+      "cluster_count": 354,
+      "note": "Negative values favor left model for proper scoring rules; positive accuracy difference favors left. Confidence intervals resample paired calendar-day clusters when group labels are supplied."
+    }
+  },
+  "by_league": {
+    "B1": {
+      "base": {
+        "n": 412,
+        "cluster_count": 158,
+        "accuracy": 0.41019417475728154,
+        "brier": 0.6352564640140831,
+        "log_loss": 1.0561421622169989
+      },
+      "rating": {
+        "n": 412,
+        "cluster_count": 158,
+        "accuracy": 0.5024271844660194,
+        "brier": 0.5990239488500589,
+        "log_loss": 1.0018605732449326
+      }
+    },
+    "D2": {
+      "base": {
+        "n": 401,
+        "cluster_count": 141,
+        "accuracy": 0.4239401496259352,
+        "brier": 0.6444389418702033,
+        "log_loss": 1.069302042484015
+      },
+      "rating": {
+        "n": 401,
+        "cluster_count": 141,
+        "accuracy": 0.4912718204488778,
+        "brier": 0.6216058800053809,
+        "log_loss": 1.035238789823819
+      }
+    },
+    "E1": {
+      "base": {
+        "n": 752,
+        "cluster_count": 159,
+        "accuracy": 0.40558510638297873,
+        "brier": 0.649176452717359,
+        "log_loss": 1.0733761175645449
+      },
+      "rating": {
+        "n": 752,
+        "cluster_count": 159,
+        "accuracy": 0.4601063829787234,
+        "brier": 0.6324079992958763,
+        "log_loss": 1.0480592086937806
+      }
+    },
+    "E2": {
+      "base": {
+        "n": 713,
+        "cluster_count": 119,
+        "accuracy": 0.4417952314165498,
+        "brier": 0.6422725750101455,
+        "log_loss": 1.0655254852879628
+      },
+      "rating": {
+        "n": 713,
+        "cluster_count": 119,
+        "accuracy": 0.49368863955119213,
+        "brier": 0.6228426069791275,
+        "log_loss": 1.0376138690466146
+      }
+    },
+    "E3": {
+      "base": {
+        "n": 722,
+        "cluster_count": 102,
+        "accuracy": 0.4390581717451524,
+        "brier": 0.6456165518392976,
+        "log_loss": 1.0694421969051255
+      },
+      "rating": {
+        "n": 722,
+        "cluster_count": 102,
+        "accuracy": 0.4709141274238227,
+        "brier": 0.6244041544671126,
+        "log_loss": 1.038133616459081
+      }
+    },
+    "F2": {
+      "base": {
+        "n": 394,
+        "cluster_count": 119,
+        "accuracy": 0.41878172588832485,
+        "brier": 0.6520994875999411,
+        "log_loss": 1.0759985790481021
+      },
+      "rating": {
+        "n": 394,
+        "cluster_count": 119,
+        "accuracy": 0.4365482233502538,
+        "brier": 0.6420595657593707,
+        "log_loss": 1.063694865972072
+      }
+    },
+    "I2": {
+      "base": {
+        "n": 492,
+        "cluster_count": 137,
+        "accuracy": 0.4065040650406504,
+        "brier": 0.6378687157102709,
+        "log_loss": 1.0588981825587278
+      },
+      "rating": {
+        "n": 492,
+        "cluster_count": 137,
+        "accuracy": 0.4695121951219512,
+        "brier": 0.6247531325822122,
+        "log_loss": 1.0388525728492435
+      }
+    },
+    "N1": {
+      "base": {
+        "n": 419,
+        "cluster_count": 138,
+        "accuracy": 0.5035799522673031,
+        "brier": 0.6050363092665199,
+        "log_loss": 1.0166297964306006
+      },
+      "rating": {
+        "n": 419,
+        "cluster_count": 138,
+        "accuracy": 0.5322195704057279,
+        "brier": 0.590092803534281,
+        "log_loss": 0.9899317711984998
+      }
+    },
+    "P1": {
+      "base": {
+        "n": 413,
+        "cluster_count": 176,
+        "accuracy": 0.5351089588377724,
+        "brier": 0.5617331924049841,
+        "log_loss": 0.945566887650603
+      },
+      "rating": {
+        "n": 413,
+        "cluster_count": 176,
+        "accuracy": 0.549636803874092,
+        "brier": 0.5458727312031117,
+        "log_loss": 0.9234051743343481
+      }
+    },
+    "SC1": {
+      "base": {
+        "n": 319,
+        "cluster_count": 122,
+        "accuracy": 0.5015673981191222,
+        "brier": 0.5964830030019945,
+        "log_loss": 1.0038876040427718
+      },
+      "rating": {
+        "n": 319,
+        "cluster_count": 122,
+        "accuracy": 0.5078369905956113,
+        "brier": 0.5808600760678075,
+        "log_loss": 0.9778526983711379
+      }
+    },
+    "SP2": {
+      "base": {
+        "n": 596,
+        "cluster_count": 214,
+        "accuracy": 0.47818791946308725,
+        "brier": 0.6332660293729564,
+        "log_loss": 1.0520226984500713
+      },
+      "rating": {
+        "n": 596,
+        "cluster_count": 214,
+        "accuracy": 0.5083892617449665,
+        "brier": 0.6146209845637329,
+        "log_loss": 1.025407640982315
+      }
+    },
+    "T1": {
+      "base": {
+        "n": 412,
+        "cluster_count": 169,
+        "accuracy": 0.49514563106796117,
+        "brier": 0.6038838371204086,
+        "log_loss": 1.0113764247651964
+      },
+      "rating": {
+        "n": 412,
+        "cluster_count": 169,
+        "accuracy": 0.5242718446601942,
+        "brier": 0.5827629386289332,
+        "log_loss": 0.9765548371639603
+      }
+    }
+  }
+}

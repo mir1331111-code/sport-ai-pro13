@@ -2,6 +2,7 @@
 from config import APP_VERSION
 from model.forecast_ledger import OUTCOMES, _probabilities
 from model.team_ratings import saved_rating
+from model.holdout import TOP_FIVE_LEAGUES
 
 VERSION = f"selective-ensemble-1x2-v1-main-model-v{APP_VERSION}"
 BASE_WEIGHT = .25
@@ -20,7 +21,8 @@ def selective_ensemble(card, base):
     but the dev fit selected zero weight for it. Current fixture odds are never
     read. Missing, stale or incompatible model inputs produce no candidate.
     """
-    if (card.get("model_support_status") != "team_supported"
+    if (card.get("div") not in TOP_FIVE_LEAGUES
+            or card.get("model_support_status") != "team_supported"
             or card.get("model_history_stale") or card.get("model_matrix_n") != 12):
         return None
     try:

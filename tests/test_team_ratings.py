@@ -83,6 +83,17 @@ class TeamRatingsTests(unittest.TestCase):
         self.assertIsNone(predict("league_only"))
         self.assertIsNone(ratings.predict("D1", STRONG, WEAK, as_of=DAY))
 
+    def test_expanded_archive_survives_incremental_training(self):
+        games = [dict(game, Div="E1") for game in history()]
+        prepared, _ = prepare_completed_training_rows({"E1": [games]}, ["E1"])
+        engine = Engine(matrix_n=12)
+        engine.match_stats = HistoricalMatchStats()
+        record_training_manifest(engine, prepared[:-1])
+        append_recent_training_rows(engine, prepared[-1:])
+        joint, ratings = comparison_models(engine, [], as_of=DAY, divisions={"E1"})
+        self.assertEqual(ratings.predict("E1", STRONG, WEAK, as_of=DAY), fit(history()))
+        self.assertIsNone(joint.predict("E1", STRONG, WEAK))
+
     def test_exact_provider_aliases_keep_reserves_separate(self):
         for club, alias in [("Nott'm Forest", "Nottingham Forest"), ("Betis", "Real Betis"),
                             ("Ath Bilbao", "Athletic Club"), ("Ipswich", "Ipswich Town"),

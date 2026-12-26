@@ -52,6 +52,8 @@ from model.opponent_form import live_opponent_form
 from model.prematch_challenger import display_model_weight
 from model.display_audit import record_board, display_source
 from model.team_ratings import saved_rating
+from model.paired_forecast import paired_forecast, agreed_favorite, agreement_summary
+from model.joint_poisson import JOINT_POISSON_VERSION
 from model.prematch_refresh import PICKS as MARKET_PICKS, PROVIDER_BLOCKS, recent_refreshes, refresh_market_lines, newer_line
 from model.prematch_selection import (
     SELECTION_LABEL, TOP_MARKET_LABEL, TOP_MARKET_PROBABILITY, qualifying_favorite, verified_selection_line,
@@ -2062,6 +2064,12 @@ def _preferred_board_forecast(fixture, now):
             **fixture, "forecast": {OUTCOME_LABELS[key]: rating[key] for key in OUTCOMES},
             "display_source": "rating", "calculated_at": model_at,
         }
+    paired = paired_forecast(card, fixture.get("model_for_audit"))
+    if paired and fixture.get("forecast_model_weight") is None:
+        return {
+            **fixture, "forecast": {OUTCOME_LABELS[key]: paired[key] for key in OUTCOMES},
+            "display_source": "paired", "calculated_at": model_at,
+        }
     return fixture
 
 
@@ -2099,7 +2107,7 @@ def _board_rows(fixtures, value_signals, now):
             "Начало": kickoff.strftime("%H:%M" if kickoff.date() == now.date() else "%d.%m %H:%M"),
             "Матч": match_name(card),
             "Прогноз": _board_favorite(fixture["forecast"]),
-            "Источник": {"market": "Рынок", "calibrated": "Калибровка", "rating": "Рейтинг",
+            "Источник": {"market": "Рынок", "calibrated": "Калибровка", "rating": "Рейтинг", "paired": "Две модели",
                          "context": "Контекст", "blend": "Смесь", "base": "Модель"}[display_source(fixture)],
             "Коэф.": quote["odds"] if quote else None,
             "Линия 1X2": " / ".join(
@@ -2456,7 +2464,7 @@ def _overview_history(row_data, fixture):
     if time_labels:
         markup += f"<p class='mc-muted'>{' · '.join(time_labels)}</p>"
     if first and fixture.get("display_source"):
-        source = {"base": "базовая модель", "rating": "рейтинг команд", "calibrated": "модель с поправкой", "market": "проверенная линия"}[
+        source = {"base": "базовая модель", "rating": "рейтинг команд", "paired": "две модели", "calibrated": "модель с поправкой", "market": "проверенная линия"}[
             fixture["display_source"]
         ]
         markup += f"<p class='mc-muted'>Первый прогноз базовой модели · текущая оценка — {source}.</p>"
@@ -2485,6 +2493,12 @@ def _overview_history(row_data, fixture):
 
 
 def _overview_reliability(fixture, ledger_rows, league):
+    if fixture.get("display_source") == "paired":
+        return (
+            "<div class='mc-verdict mc-evidence'><span>Половину веса получает базовая модель, "
+            "половину — модель Пуассона с учётом силы соперников. "
+            "Коэффициенты текущего матча в расчёт не входят.</span></div>"
+        )
     if fixture.get("display_source") == "rating":
         return (
             "<div class='mc-verdict mc-evidence'><span>Рейтинг учитывает силу соперников "
@@ -2529,6 +2543,7 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
     kind = (
         "Линия без маржи · отбор 75%" if fixture.get("selected_market_forecast") else
         "Проверенная линия без маржи" if fixture.get("display_source") == "market" else
+        "Базовая модель и Пуассон · 50/50" if fixture.get("display_source") == "paired" else
         "Рейтинг команд по линиям прошлых матчей" if fixture.get("display_source") == "rating" else
         "Модель с поправкой" if fixture.get("display_source") == "calibrated" else
         "Оценка по рынку" if fixture["market_only"] else
@@ -2996,7 +3011,15 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
             "calculated_at": _observed_time(fixture["card"].get("model_forecast_at")),
         }
     top = dict(sorted(top.items(), key=lambda pair: -max(pair[1]["forecast"].values())))
+    agreement_label = "Согласие 65%+"
+    agreement = {
+        key: item for key, item in preferred.items()
+        if item.get("display_source") == "paired"
+        and agreed_favorite(item["model_for_audit"], item["card"].get("joint_poisson_forecast"))
+    }
+    agreement = dict(sorted(agreement.items(), key=lambda pair: -max(pair[1]["forecast"].values())))
     ranked = {
+        agreement_label: agreement,
         "Топ": top, TOP_MARKET_LABEL: market_top, SELECTION_LABEL: selection,
         "Value 1X2": {key: fixtures[key] for key in value_signals},
     }
@@ -3031,7 +3054,21 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
             }
             if category == "Value 1X2":
                 shown_signals = {key: value_signals[key] for key in visible}
-            if category == SELECTION_LABEL:
+            if category == agreement_label:
+                st.caption("Базовая модель и Пуассон выбрали один исход. У каждой модели от 60%, "
+                           "в среднем от 65%. Это порог отбора, а не гарантия попадания.")
+                try:
+                    other = ForecastLedger(DB_FILE).rows(model_version=JOINT_POISSON_VERSION, settled_only=True)
+                    hits, selected_count, total = agreement_summary(ledger_rows, other, now)
+                    if total and selected_count:
+                        st.caption(
+                            f"Проверка правила на истории · {hits} из {selected_count} верно "
+                            f"({hits / selected_count:.1%}). Отобрано {selected_count} из {total} пар "
+                            f"({selected_count / total:.1%}). Включены все пары до фильтров показа."
+                        )
+                except (OSError, sqlite3.Error):
+                    st.caption("История сравнений временно недоступна.")
+            elif category == SELECTION_LABEL:
                 st.caption("Пять ведущих лиг · свежая линия без маржи от 75%")
                 if not selection:
                     st.info("Сейчас нет проверенных линий с вероятностью от 75%.")

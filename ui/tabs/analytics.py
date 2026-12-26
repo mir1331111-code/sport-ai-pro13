@@ -1140,7 +1140,7 @@ def _render_parallel_model(ledger, model_version, *, rating=False):
         if rating:
             st.caption(
                 "Рейтинг учитывает линии предыдущих игр, соперников и преимущество своего поля. "
-                "В пяти ведущих лигах он может заменить обычный базовый прогноз на экране. "
+                "В 17 проверенных лигах он может заменить базовый прогноз на экране. "
                 "Для оценки Value и расчёта ставок используется прежняя модель."
             )
             report = evaluate_candidate(ledger, model_version, RATING_VERSION, as_of=datetime.now(timezone.utc))

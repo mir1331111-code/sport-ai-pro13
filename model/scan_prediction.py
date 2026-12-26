@@ -3,7 +3,8 @@ import logging
 from itertools import chain
 
 from model.joint_poisson import JointPoisson
-from model.team_ratings import MAX_IDLE_DAYS, TeamRatings
+from model.team_ratings import MAX_IDLE_DAYS, RATING_DIVISIONS, TeamRatings
+from model.holdout import TOP_FIVE_LEAGUES
 from model.training import _parse_match_date
 
 
@@ -26,7 +27,8 @@ def comparison_models(engine, custom_rows, *, as_of, divisions):
     archive = getattr(engine, "comparison_rows", None)
     if not isinstance(archive, (list, tuple)):
         archive = ()
-    joint = JointPoisson(chain(archive, custom_rows or ()), as_of=as_of, divisions=divisions)
+    joint_archive = (row for row in archive if row["Div"] in TOP_FIVE_LEAGUES)
+    joint = JointPoisson(chain(joint_archive, custom_rows or ()), as_of=as_of, divisions=divisions)
     ratings = TeamRatings()
     for row in archive:
         if row["Div"] in divisions:
@@ -35,7 +37,7 @@ def comparison_models(engine, custom_rows, *, as_of, divisions):
 
 
 def rating_prediction(ratings, prediction, division, home, away, *, as_of):
-    if prediction.get("model_support_status") != "team_supported":
+    if division not in RATING_DIVISIONS or prediction.get("model_support_status") != "team_supported":
         return None
     try:
         return ratings.predict(division, home, away, as_of=as_of)

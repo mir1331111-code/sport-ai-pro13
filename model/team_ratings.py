@@ -8,11 +8,15 @@ import math
 import numpy as np
 
 from data.team_names import normalize_team
+from data.seasonal import SEASON_FILES
 from model.forecast_ledger import OUTCOMES
 from model.holdout import TOP_FIVE_LEAGUES
 from model.training import _parse_match_date, _score
 
 VERSION = "historical-market-ratings-v1"
+# Only divisions passing the frozen 2024/25 screen are added to live ratings.
+EXTRA_DIVISIONS = frozenset("B1 D2 E1 E2 E3 F2 I2 N1 P1 SC1 SP2 T1".split())
+RATING_DIVISIONS = frozenset(TOP_FIVE_LEAGUES) | EXTRA_DIVISIONS
 HALF_LIFE = 65
 LOOKBACK = 400
 MIN_TEAM_GAMES = 5
@@ -41,7 +45,7 @@ class TeamRatings:
         self._fits = {}
 
     def add(self, row):
-        if not isinstance(row, dict) or str(row.get("Div")) not in TOP_FIVE_LEAGUES:
+        if not isinstance(row, dict) or str(row.get("Div")) not in SEASON_FILES:
             return
         day = _parse_match_date(row.get("Date"))
         home, away = (normalize_team(row.get(key)) for key in ("HomeTeam", "AwayTeam"))
@@ -110,7 +114,9 @@ def saved_rating(card):
     """Only consume complete predictions from the current version and audited divisions."""
     from model.forecast_ledger import _probabilities
 
-    if (card.get("rating_version") != VERSION or card.get("div") not in TOP_FIVE_LEAGUES
+    if (card.get("rating_version") != VERSION or card.get("div") not in RATING_DIVISIONS
+            or card.get("model_history_stale")
+            or (card.get("div") in EXTRA_DIVISIONS and card.get("model_matrix_n") != 12)
             or card.get("model_support_status") != "team_supported"):
         return None
     try:
