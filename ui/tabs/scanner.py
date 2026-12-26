@@ -21,7 +21,8 @@ from config import (
     STRONG_FORECAST_MIN_PROB, MIN_RECOMMENDED_MATCHES,
     MAX_RECOMMENDED_MATCHES, MIN_FAVORITE_HISTORY, llm_provider_key_config, normalize_llm_provider,
 )
-from storage import usage
+from storage import maintenance, usage
+from functools import partial as bind
 from storage import user_datasets
 from storage.secret_store import load_local_secrets
 from storage.scan_state import (
@@ -1105,20 +1106,22 @@ def _render_manual_odds_block(
                 st.rerun()
 
 
+def _checkpoint_scan(*, final=False):
+    """SQLite already committed. Never wait here for a network upload."""
+    from storage.remote_backup import backup_database_to_gist
+    return maintenance.backup.start(
+        bind(backup_database_to_gist, DB_FILE), 300, force=final, after_current=final,
+    )
+
+
 def _backup_imported_archive(reason: str) -> dict:
-    """Checkpoint a newly imported dataset to the encrypted remote SQLite backup."""
     if not _runtime_secret("github_token_input", "GITHUB_TOKEN"):
         return {"ok": False, "state": "not_configured"}
     try:
-        from storage.remote_backup import backup_database_to_gist
-        result = backup_database_to_gist(DB_FILE)
-        result["reason"] = str(reason)
-        return result
-    except Exception as exc:
-        return {
-            "ok": False, "state": "backup_error",
-            "message": f"{type(exc).__name__}: {str(exc)[:120]}",
-        }
+        _checkpoint_scan(final=True)
+        return {"state": "pending", "reason": reason}
+    except Exception:
+        return {"ok": False, "state": "backup_error"}
 
 
 def _historical_rows_csv(rows: list[dict]) -> bytes:
@@ -1555,7 +1558,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         last_to = str(last_scan_meta.get("date_to_inclusive") or last_from)
         last_analysed = int(last_scan_meta.get("analysed_matches") or 0)
         last_status = str(last_scan_meta.get("status") or "completed")
-        if last_scan_meta.get("partial_run") or last_status in {"running", "failed"}:
+        if last_scan_meta.get("partial_run") or last_status in {"running", "failed", "partial"}:
             st.warning(
                 f"Последний запуск прерван: {last_horizon} дн. "
                 f"({last_from} — {last_to}); в SQLite сохранено "
@@ -1628,6 +1631,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     state_label = {
                         "completed": "завершён",
                         "running": "прерван / выполняется",
+                        "partial": "прерван, карточки сохранены",
                         "failed": "прерван с ошибкой",
                     }.get(state, state)
                     st.caption(
@@ -1761,8 +1765,8 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                         f"(новых {saved_context['added_rows']}, дополнено {saved_context['enriched_rows']}, "
                         f"дубликатов {saved_context['duplicate_rows']}, конфликтов {saved_context['conflicts']})"
                     )
-                    if backup_context.get("ok"):
-                        persistence_note += "; зашифрованная копия обновлена"
+                    if backup_context.get("state") == "pending":
+                        persistence_note += "; резервное копирование запрошено"
                     elif backup_context.get("state") == "not_configured":
                         persistence_note += "; удалённая копия не настроена"
                     elif backup_context.get("state") != "unchanged":
@@ -1845,8 +1849,8 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                         f"(новых {saved_history['added_rows']}, дополнено {saved_history['enriched_rows']}, "
                         f"дубликатов {saved_history['duplicate_rows']}, конфликтов {saved_history['conflicts']})"
                     )
-                    if backup_history.get("ok"):
-                        persistence_note += "; зашифрованная копия обновлена"
+                    if backup_history.get("state") == "pending":
+                        persistence_note += "; резервное копирование запрошено"
                     elif backup_history.get("state") == "not_configured":
                         persistence_note += "; удалённая копия не настроена"
                     elif backup_history.get("state") != "unchanged":
@@ -3205,7 +3209,13 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         )
         return
 
-    _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, schedule_preview, custom_historical_rows)
+    if not maintenance.scan_lock.acquire(blocking=False):
+        st.warning("Скан уже идёт в другой вкладке. Дождитесь его завершения.")
+        return
+    try:
+        _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, schedule_preview, custom_historical_rows)
+    finally:
+        maintenance.scan_lock.release()
 
 
 def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, schedule_preview, custom_historical_rows):
@@ -3252,7 +3262,6 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
         )
         st.session_state["_active_scan_run_id"] = scan_run_id
         saved_fixture_snapshots = 0
-        last_remote_checkpoint = 0
         logs = [
             f"📦 Сборка {APP_BUILD_ID} · " + (
                 "ручной запуск полного market benchmark."
@@ -4259,23 +4268,11 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 _durable_card.pop("_value_recheck", None)
                 scan_ledger.save_fixture_snapshot(scan_run_id, _durable_card)
                 saved_fixture_snapshots += 1
-                if (
-                    saved_fixture_snapshots - last_remote_checkpoint >= 25
-                    and _runtime_secret("github_token_input", "GITHUB_TOKEN")
-                ):
-                    from storage.remote_backup import backup_database_to_gist
-                    _checkpoint = backup_database_to_gist(DB_FILE)
-                    last_remote_checkpoint = saved_fixture_snapshots
-                    if not _checkpoint.get("ok"):
-                        logs.append(
-                            "⚠️ Промежуточная резервная копия скана: "
-                            + str(_checkpoint.get("message") or _checkpoint.get("state"))
-                        )
-                    else:
-                        logs.append(
-                            f"☁️ Промежуточная резервная копия: сохранено матчей "
-                            f"{saved_fixture_snapshots}."
-                        )
+                if saved_fixture_snapshots % 25 == 0:
+                    try:
+                        _checkpoint_scan()
+                    except Exception as exc:
+                        _print_log(f"Не удалось запустить резервирование: {type(exc).__name__}")
             except Exception as snapshot_exc:
                 logs.append(
                     "⚠️ Не удалось сохранить карточку матча сразу: "
@@ -4828,17 +4825,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
         # Back up only after all scan forecasts, bets, balance changes and the
         # durable app-state row are committed to SQLite.
         try:
-            from storage.remote_backup import backup_database_to_gist
-            backup_status = backup_database_to_gist(DB_FILE)
-            st.session_state["_sqlite_backup_status"] = {
-                **backup_status,
-                "checked_at": datetime.now().astimezone().isoformat(),
-            }
-            if not backup_status.get("ok"):
-                _print_log(
-                    "⚠️ SQLite remote backup: "
-                    + str(backup_status.get("message") or backup_status.get("state"))
-                )
+            _checkpoint_scan(final=True)
+            st.session_state["_sqlite_backup_status"] = maintenance.backup.status()
         except Exception as backup_exc:
             st.session_state["_sqlite_backup_status"] = {
                 "ok": False, "state": "backup_error",
@@ -4896,11 +4884,18 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             if isinstance(saved, dict):
                 st.session_state.data = saved["data"]
             if saved and active_run and _runtime_secret("github_token_input", "GITHUB_TOKEN"):
-                from storage.remote_backup import backup_database_to_gist
-                backup_database_to_gist(DB_FILE)
+                _checkpoint_scan(final=True)
         except Exception as state_exc:
             _print_log(f"⚠️ Не удалось сохранить состояние скана: {type(state_exc).__name__}.")
         st.rerun()
+    except BaseException:
+        # Streamlit navigation/stop signals bypass Exception. Preserve partial cards.
+        if "scan_ledger" in locals():
+            try:
+                scan_ledger.finish_interrupted(run_id=scan_run_id)
+            except sqlite3.Error as exc:
+                _print_log(f"Не удалось отметить прерывание: {type(exc).__name__}")
+        raise
     finally:
         st.session_state["_scan_in_progress"] = False
         st.session_state.pop("_active_scan_run_id", None)

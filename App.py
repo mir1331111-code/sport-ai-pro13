@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import json
 import logging
+import sqlite3
 from functools import partial
 from datetime import date as dt_date, datetime, time as dt_time, timedelta, timezone
 
@@ -395,6 +396,24 @@ if "_sqlite_restore_status" not in st.session_state:
             st.stop()
     st.session_state["_sqlite_restore_status"] = _restore
 db.db_init()
+
+
+@st.cache_resource
+def _recover_interrupted_scans(path):
+    from model.scan_ledger import ScanLedger
+    if not maintenance.scan_lock.acquire(blocking=False):
+        return 0
+    try:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=6)
+        return ScanLedger(path).finish_interrupted(inactive_before=cutoff.isoformat())
+    except sqlite3.Error:
+        log.warning("Не удалось проверить прерванные сканы")
+        return 0
+    finally:
+        maintenance.scan_lock.release()
+
+
+_recover_interrupted_scans(DB_FILE)
 theme.inject()
 
 if "data" not in st.session_state:

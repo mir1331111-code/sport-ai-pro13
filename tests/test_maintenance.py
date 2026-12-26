@@ -50,3 +50,27 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("private-value", str(status))
         self.assertTrue(job.start(lambda: {"ok": True}, 300, force=True))
         self.assertTrue(self.completed(job)["ok"])
+
+    def test_post_commit_backup_follows_slow_check_without_queuing_periodic_work(self):
+        job = Job()
+        release = Event()
+        calls = []
+
+        def initial():
+            calls.append("initial")
+            release.wait(5)
+            return {"ok": False}
+
+        def latest():
+            calls.append("latest")
+            return {"ok": True}
+
+        try:
+            self.assertTrue(job.start(initial, 300))
+            for _ in range(10):
+                self.assertFalse(job.start(latest, 300, force=True, after_current=True))
+            self.assertFalse(job.start(initial, 300))
+        finally:
+            release.set()
+        self.assertTrue(self.completed(job)["ok"])
+        self.assertEqual(calls, ["initial", "latest"])

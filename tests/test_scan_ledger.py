@@ -8,6 +8,24 @@ from model.scan_ledger import ScanLedger
 
 
 class ScanLedgerTests(unittest.TestCase):
+    def test_recover_idle_scans_preserves_recent_activity_and_partial_cards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = ScanLedger(Path(directory) / "scan.sqlite")
+            for key in ("empty", "partial", "active"):
+                ledger.start_run(key, started_at="2026-12-01T10:00:00Z",
+                                 timezone_name="UTC", horizon_days=1,
+                                 date_from="2026-12-01", date_to_inclusive="2026-12-01")
+            card = {"fixture_id": "game", "match": "Home vs Away"}
+            ledger.save_fixture_snapshot("partial", card, saved_at="2026-12-01T10:01:00Z")
+            ledger.save_fixture_snapshot("active", card, saved_at="2026-12-01T17:01:00Z")
+            self.assertEqual(ledger.finish_interrupted(inactive_before="2026-12-01T17:00:00Z"), 2)
+            self.assertEqual(ledger.get_run("empty")["status"], "failed")
+            self.assertEqual(ledger.get_run("partial")["status"], "partial")
+            self.assertEqual(len(ledger.cards_for_run("partial")), 1)
+            self.assertEqual(ledger.get_run("active")["status"], "running")
+            self.assertEqual(ledger.finish_interrupted(run_id="active"), 1)
+            self.assertEqual(ledger.finish_interrupted(run_id="active"), 0)
+
     def test_completed_scans_rotate_by_completion_and_keep_result_history(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "scan.sqlite"

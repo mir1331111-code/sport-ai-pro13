@@ -383,6 +383,30 @@ class ScanLedger:
                 ).fetchone()
         return self.cards_for_run(row["scan_run_id"]) if row else []
 
+    def finish_interrupted(self, *, run_id=None, inactive_before=None) -> int:
+        """Close a cancelled run or recover old orphaned runs without deleting snapshots."""
+        if bool(run_id) == bool(inactive_before):
+            raise ValueError("specify one run or an inactivity cutoff")
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                UPDATE scan_runs AS r
+                SET status=CASE WHEN EXISTS (
+                    SELECT 1 FROM scan_run_cards c WHERE c.scan_run_id=r.scan_run_id
+                ) THEN 'partial' ELSE 'failed' END,
+                    completed_at=COALESCE((
+                        SELECT c.saved_at FROM scan_run_cards c WHERE c.scan_run_id=r.scan_run_id
+                        ORDER BY julianday(c.saved_at) DESC LIMIT 1
+                    ), started_at)
+                WHERE status='running' AND (scan_run_id=? OR (
+                    julianday(started_at) < julianday(?) AND NOT EXISTS (
+                        SELECT 1 FROM scan_run_cards c WHERE c.scan_run_id=r.scan_run_id
+                        AND julianday(c.saved_at) >= julianday(?)
+                    )
+                ))
+                """, (run_id, inactive_before, inactive_before),
+            ).rowcount
+
     def mark_run_failed(self, scan_run_id: str, message: str, *, partial=False) -> None:
         """Mark an interrupted scan while retaining every fixture snapshot already saved."""
         run_id = str(scan_run_id or "").strip()
