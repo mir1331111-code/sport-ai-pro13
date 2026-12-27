@@ -117,11 +117,38 @@ def _valid_fitted_engine(candidate):
     )
 
 
-def _promote_stable_engine_cache(candidate, stable_key, logs=None):
-    """Publish a fitted engine under the canonical training-only key."""
+def _write_engine_cache(path, key, engine):
+    """Stream the fitted object directly to an atomic gzip file on cold starts."""
     import gzip
     import os
     import pickle
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as tmp:
+        try:
+            with gzip.GzipFile(fileobj=tmp, mode="wb", compresslevel=1) as stream:
+                pickle.dump({"fp": APP_VERSION, "cache_key": key, "engine": engine}, stream)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
+
+
+def _read_engine_cache(path):
+    import gzip
+    import pickle
+
+    with gzip.open(path, "rb") as stream:
+        data = pickle.load(stream)
+        if stream.read(1):  # also verify the gzip trailer
+            raise ValueError("unexpected data after model")
+        return data
+
+
+def _promote_stable_engine_cache(candidate, stable_key, logs=None):
+    """Publish a fitted engine under the canonical training-only key."""
+    import os
 
     shared = _shared_engine_cache()
     guard = shared.setdefault("lock", threading.RLock())
@@ -135,14 +162,7 @@ def _promote_stable_engine_cache(candidate, stable_key, logs=None):
     try:
         path = os.path.join(DISK_CACHE_DIR, f"{stable_key}.pkl.gz")
         os.makedirs(DISK_CACHE_DIR, exist_ok=True)
-        packed = gzip.compress(
-            pickle.dumps({"fp": APP_VERSION, "cache_key": stable_key, "engine": candidate}),
-            compresslevel=1,
-        )
-        temp_path = path + ".tmp"
-        with open(temp_path, "wb") as handle:
-            handle.write(packed)
-        os.replace(temp_path, path)
+        _write_engine_cache(path, stable_key, candidate)
         if logs is not None:
             logs.append("💾 Готовая модель сохранена в стабильном кэше.")
     except Exception as exc:
@@ -939,9 +959,7 @@ def has_cached_engine(
     extra_divisions=None, required_divisions=None,
 ):
     """Check the fitted model and, when requested, its actual live-league history coverage."""
-    import gzip
     import os
-    import pickle
 
     stable_key, _, _ = _stable_training_engine_key(
         matrix_n,
@@ -991,8 +1009,7 @@ def has_cached_engine(
         try:
             if os.path.getsize(path) > 350 * 1024 * 1024:
                 continue
-            with open(path, "rb") as handle:
-                data = pickle.loads(gzip.decompress(handle.read()))
+            data = _read_engine_cache(path)
             candidate = data.get("engine") if isinstance(data, dict) else None
             if not (
                 isinstance(data, dict)
@@ -1072,7 +1089,7 @@ def _load_engine(
     extra_divisions=None, run_market_validation=False,
 ):
     """Use the fitted engine for normal scans; read/replay history only on explicit refresh or cold start."""
-    import pickle, gzip, os, json
+    import os, json
     from model.cache_locks import get_keyed_lock
 
     from model.incremental import (
@@ -1176,14 +1193,7 @@ def _load_engine(
             )
             try:
                 os.makedirs(DISK_CACHE_DIR, exist_ok=True)
-                packed = gzip.compress(
-                    pickle.dumps({"fp": APP_VERSION, "cache_key": stable_key, "engine": engine}),
-                    compresslevel=1,
-                )
-                temp_path = stable_path + ".tmp"
-                with open(temp_path, "wb") as file_obj:
-                    file_obj.write(packed)
-                os.replace(temp_path, stable_path)
+                _write_engine_cache(stable_path, stable_key, engine)
             except Exception as exc:
                 logs.append(
                     f"ℹ️ Стабильный кэш остался в памяти ({type(exc).__name__} при записи)."
@@ -1304,8 +1314,7 @@ def _load_engine(
             try:
                 if os.path.getsize(p) > 350 * 1024 * 1024:
                     raise ValueError("cache file exceeds 350 MB safety limit")
-                with open(p, "rb") as file_obj:
-                    data = pickle.loads(gzip.decompress(file_obj.read()))
+                data = _read_engine_cache(p)
                 cached_engine = data.get("engine") if isinstance(data, dict) else None
                 if (
                     isinstance(data, dict)
@@ -1343,22 +1352,8 @@ def _load_engine(
         update_loader("💾 Сохраняю обученную модель...", 0.99, logs)
         try:
             os.makedirs(DISK_CACHE_DIR, exist_ok=True)
-            packed = gzip.compress(
-                pickle.dumps({"fp": APP_VERSION, "cache_key": cache_key, "engine": engine}),
-                compresslevel=1,
-            )
-            temporary_path = p + ".tmp"
-            with open(temporary_path, "wb") as file_obj:
-                file_obj.write(packed)
-            os.replace(temporary_path, p)
-            stable_packed = gzip.compress(
-                pickle.dumps({"fp": APP_VERSION, "cache_key": stable_key, "engine": engine}),
-                compresslevel=1,
-            )
-            stable_temp_path = stable_path + ".tmp"
-            with open(stable_temp_path, "wb") as stable_file:
-                stable_file.write(stable_packed)
-            os.replace(stable_temp_path, stable_path)
+            _write_engine_cache(p, cache_key, engine)
+            _write_engine_cache(stable_path, stable_key, engine)
             logs.append("💾 Обученная модель сохранена в обычный и стабильный дисковый кэш.")
         except Exception as exc:
             logs.append(

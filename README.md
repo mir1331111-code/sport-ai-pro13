@@ -4,7 +4,9 @@ Football match probability forecasting with a Poisson/Dixon–Coles score model,
 
 [Проверка сканера, показанных прогнозов и сравнение шести вариантов 1X2](docs/SCAN_AUDIT.md)
 
-[Рейтинг команд для 1X2 и проверка на матчах пяти лиг](docs/TEAM_RATINGS.md)
+[Рейтинг команд для 1X2 и проверка на исторических матчах](docs/TEAM_RATINGS.md)
+
+[Прогноз по форме команд и повторная проверка первого показа](docs/TEAM_FORM.md)
 
 ## LLM provider routing and API-key trust
 

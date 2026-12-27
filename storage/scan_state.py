@@ -16,6 +16,7 @@ def save_scan_schedule(run_id, fetched_at, fixtures):
         "fixtures": [{
             "kickoff": kickoff.isoformat(),
             "home": row["HomeTeam"],
+            "div": row.get("Div") or "",
             "away": row["AwayTeam"],
             "league": row.get("League") or row.get("Div") or "",
         } for row, _, kickoff, _ in fixtures if kickoff is not None],

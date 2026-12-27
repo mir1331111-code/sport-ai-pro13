@@ -165,6 +165,8 @@ class SportAudit(unittest.TestCase):
         at = self.now + timedelta(seconds=5)
         fixtures = dashboard._focus_fixtures([card], at)
         shown = {k: dashboard._preferred_board_forecast(v, at) for k, v in fixtures.items()}
+        for fixture in shown.values():
+            fixture["form_v1"] = {"H": .80, "D": .10, "A": .10}
         self.assertEqual(record_board(ledger, shown, now=at), 1)
         self.assertEqual(record_board(ledger, shown, now=at), 0)
         self.assertEqual(record_board(ledger, fixtures, now=at + timedelta(minutes=1)), 1)
@@ -179,6 +181,9 @@ class SportAudit(unittest.TestCase):
         self.assertAlmostEqual(base["roi"], -1.)
         self.assertAlmostEqual(display["roi"], .85)
         self.assertEqual(display["n"], 1)
+        form, mix = compare_board(ledger, ["form_v1", "form_mix_v1"], now=end)
+        self.assertEqual(form["accuracy"], 1.)
+        self.assertAlmostEqual(mix["brier"], .50**2 + .15**2 + .35**2)
         archive = build_audit_export({"forecasts": ledger.rows(), "board_forecasts": board_rows(ledger)})
         target = self.db + ".restore"
         restored = restore_audit_export_bytes(archive, target)

@@ -21,6 +21,7 @@ PICKS = dict(zip(OUTCOMES, ("П1", "X", "П2")))
 NAMES = {
     "base": "Базовая модель", "display": "Прогноз на экране", "market": "Рынок без маржи",
     "paired": "Базовая модель и Пуассон · 50/50", "joint": "Joint Poisson", "catboost": "CatBoost", "calibrated": "Модель с поправкой",
+    "form_v1": "Форма команд", "form_mix_v1": "Форма и база · 50/50",
     "ai": "Независимый ИИ", "rating": "Рейтинг команд · прошлые линии",
 }
 
@@ -55,6 +56,9 @@ def _snapshot(fixture, now):
         ):
             if value:
                 variants[name] = _probabilities(value)
+    if fixture.get("form_v1") and "base" in variants:
+        form = variants["form_v1"] = _probabilities(fixture["form_v1"])
+        variants["form_mix_v1"] = {k: (form[k] + variants["base"][k]) / 2 for k in OUTCOMES}
     ai_at = _observed_time(card.get("ai_forecast_at"))
     if ai_at and ai_at <= now:
         ai = structured_ai_probabilities(card)

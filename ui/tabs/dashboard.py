@@ -50,7 +50,7 @@ from model.independent_forecasts import (
 )
 from model.opponent_form import live_opponent_form
 from model.prematch_challenger import display_model_weight
-from model.display_audit import record_board, display_source
+from model.display_audit import record_board, display_source, compare_board
 from model.team_ratings import saved_rating
 from model.paired_forecast import paired_forecast, agreed_favorite, agreement_summary
 from model.joint_poisson import JOINT_POISSON_VERSION
@@ -2107,6 +2107,8 @@ def _board_rows(fixtures, value_signals, now):
             "Начало": kickoff.strftime("%H:%M" if kickoff.date() == now.date() else "%d.%m %H:%M"),
             "Матч": match_name(card),
             "Прогноз": _board_favorite(fixture["forecast"]),
+            "Форма": _board_favorite({OUTCOME_LABELS[k]: p for k, p in fixture["form_v1"].items()})
+            if fixture.get("form_v1") else "—",
             "Источник": {"market": "Рынок", "calibrated": "Калибровка", "rating": "Рейтинг", "paired": "Две модели",
                          "context": "Контекст", "blend": "Смесь", "base": "Модель"}[display_source(fixture)],
             "Коэф.": quote["odds"] if quote else None,
@@ -2143,11 +2145,14 @@ def _select_board_match(fixtures, value_signals, now, *, quotes_first=False):
         selection_mode="single-row-required",
         selection_default={"selection": {"rows": [default_row]}},
         alt="Расписание и прогнозы. Выберите строку, чтобы открыть карточку матча.",
-        column_order=("Начало", "Матч", "Прогноз", "Источник", "Коэф.", "Исход Value", "Value", "Прогноз ИИ", "Линия 1X2", "Лига")
-        if quotes_first else ("Начало", "Матч", "Прогноз", "Источник", "Коэф.", "Исход Value", "Value", "Прогноз ИИ", "Лига"),
+        column_order=("Начало", "Матч", "Прогноз", "Форма", "Источник", "Коэф.", "Исход Value", "Value", "Прогноз ИИ", "Линия 1X2", "Лига")
+        if quotes_first else ("Начало", "Матч", "Прогноз", "Форма", "Источник", "Коэф.", "Исход Value", "Value", "Прогноз ИИ", "Лига"),
         column_config={
             "Начало": st.column_config.TextColumn(width=72),
             "Источник": st.column_config.TextColumn(width=85),
+            "Форма": st.column_config.TextColumn(
+                width=94, help="Тестовый прогноз CatBoost по предыдущим играм команд. Не используется для ставок.",
+            ),
             "Матч": st.column_config.TextColumn(width=224),
             "Прогноз": st.column_config.TextColumn(
                 width=90, help="Наиболее вероятный исход 1X2 в выбранной группе.",
@@ -2596,6 +2601,14 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
             f"{OUTCOME_LABELS[outcome]} {fixture['model_for_audit'][outcome]:.1%}" for outcome in OUTCOMES
         )
         additional += f"<div class='mc-verdict'><span>Базовая модель 1X2</span><b>{base}</b></div>"
+    if fixture.get("form_v1") and fixture.get("model_for_audit"):
+        form_line = " · ".join(f"{OUTCOME_LABELS[k]} {fixture['form_v1'][k]:.1%}" for k in OUTCOMES)
+        additional += f"<div class='mc-verdict'><span>Форма команд · тест</span><b>{form_line}</b></div>"
+        mix = " · ".join(
+            f"{OUTCOME_LABELS[k]} {(fixture['form_v1'][k] + fixture['model_for_audit'][k]) / 2:.1%}"
+            for k in OUTCOMES
+        )
+        additional += f"<div class='mc-verdict'><span>Форма и база 50/50 · тест</span><b>{mix}</b></div>"
     ai_pick = _board_ai_pick(card)
     if ai_pick:
         label, probability = ai_pick
@@ -2911,7 +2924,72 @@ def _schedule_preview(cards, *, saved_only=False):
         st.warning("Не удалось получить расписание ESPN. Сканер также проверит другие источники.")
 
 
-def _empty_dashboard(data, cards, now):
+@st.cache_resource(max_entries=1, show_spinner=False)
+def _form_history(db_path, digest, day, results):
+    # The cache key changes on import, restore or local midnight.
+    from storage.user_datasets import load_user_dataset
+    from model.team_form import build_form
+
+    rows = load_user_dataset("custom_historical_match_rows", db_path=db_path)
+    return build_form(rows, day, results)
+
+
+def _form_predictions(games, now, ledger_rows):
+    if not games:
+        return []
+    try:
+        from model.team_form import predict_form, recent_results
+        with sqlite3.connect(DB_FILE) as conn:
+            row = conn.execute("SELECT sha256 FROM user_datasets WHERE dataset_key=?",
+                               ("custom_historical_match_rows",)).fetchone()
+        if row:
+            history = _form_history(DB_FILE, row[0], now.date(), tuple(recent_results(ledger_rows, now)))
+            return predict_form(history, games, now.date())
+    except (sqlite3.Error, OSError, TypeError, KeyError, ValueError, OverflowError):
+        # The independent estimate is optional. Leave the primary board usable.
+        pass
+    return [None] * len(games)
+
+
+def _form_preview(now, ledger_rows=()):
+    try:
+        snapshot = load_scan_schedule_snapshot()
+        pending = schedule_preview_rows(snapshot, now=now)
+    except (sqlite3.Error, OSError, KeyError, TypeError, ValueError):
+        return
+    games = [(kickoff.date(), row.get("div"), row.get("league"), row.get("home"), row.get("away"))
+             for kickoff, row in pending]
+    probabilities = _form_predictions(games, now, ledger_rows)
+    ready = datetime.now(now.tzinfo)
+    rows = [
+        {"Начало": kickoff.strftime("%d.%m %H:%M"), "Матч": f"{row['home']} — {row['away']}",
+         "Турнир": row.get("league"), "Прогноз": OUTCOME_LABELS[max(p, key=p.get)],
+         **{label: f"{p[key]:.1%}" for key, label in OUTCOME_LABELS.items()}}
+        for (kickoff, row), p in zip(pending, probabilities) if p and kickoff > ready
+    ]
+    if rows:
+        st.subheader(f"Прогноз по форме команд · {len(rows)} из {len(pending)}")
+        st.caption(f"Предварительный расчёт на {ready:%d.%m %H:%M} по сохранённому расписанию. "
+                   "Без котировок, записи в основной журнал и добавления ставок.")
+        st.dataframe(rows, hide_index=True, width="stretch", height=min(460, 40 + 36 * len(rows)))
+
+
+def _show_board_accuracy(ledger, now):
+    try:
+        base, shown = compare_board(ledger, ["base", "display"], now=now)
+        if shown["n"]:
+            st.caption(f"Первый показ на карточках · {shown['accuracy']:.2%} верно. "
+                       f"Базовая модель на тех же {shown['n']} матчах · {base['accuracy']:.2%}. "
+                       "В сводке выше учтён весь журнал базовой модели.")
+        shown, form, mix = compare_board(ledger, ["display", "form_v1", "form_mix_v1"], now=now)
+        if mix["n"]:
+            st.caption(f"Проверка на {mix['n']} общих матчах · карточки {shown['accuracy']:.2%} · "
+                       f"форма {form['accuracy']:.2%} · форма с базовой моделью {mix['accuracy']:.2%}")
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        st.caption("Сравнение с первым показом временно недоступно.")
+
+
+def _empty_dashboard(data, cards, now, ledger_rows=()):
     counts = dashboard_schedule_diagnostics(cards, now=now)
     if dashboard_needs_fresh_schedule(counts):
         st.info(f"Все матчи прошлого скана уже начались или завершились. Всего в скане — {counts['total']}.")
@@ -2926,6 +3004,7 @@ def _empty_dashboard(data, cards, now):
     st.button("Обновить матчи и прогнозы", key="mc_scan_now", type="primary",
               on_click=_request_dashboard_scan, disabled=bool(st.session_state.get("_scan_in_progress")))
     st.caption(f"Скан на {DEFAULT_SCAN_HORIZON_DAYS} дня с настроенными API. Автодобавление в портфель отключено.")
+    _form_preview(now, ledger_rows)
     _schedule_preview(cards)
 
 
@@ -2933,6 +3012,7 @@ def render(matrix_n=12, *, best_only=False):
     data = st.session_state.get("data") or {}
     cards = [card for card in (data.get("cards") or []) if isinstance(card, dict)]
     now = datetime.now(app_timezone())
+    ledger = None
     ledger_rows, updates = [], {}
     try:
         ledger = ForecastLedger(DB_FILE)
@@ -2957,12 +3037,22 @@ def render(matrix_n=12, *, best_only=False):
     st.html(f"<header class='mc-dashboard-title'><h1>{title}</h1></header>")
     if not best_only:
         st.html(_overview_metrics(ledger_rows, now))
+        if ledger and ledger_rows:
+            _show_board_accuracy(ledger, now)
     scan_failure = data.get("scan_failure")
     if isinstance(scan_failure, dict):
         st.warning(str(scan_failure.get("message") or "Последний скан прерван."))
         previous = _observed_time((data.get("scan_meta") or {}).get("scan_completed_at"))
         if previous:
             st.caption(f"Показаны данные от {previous.astimezone(now.tzinfo):%d.%m.%Y %H:%M %Z}")
+    if fixtures:
+        games = [(f["kickoff"].date(), c.get("div"), c.get("league"), c.get("home_team"), c.get("away_team"))
+                 for f in fixtures.values() for c in [f["card"]]]
+        for fixture, p in zip(fixtures.values(), _form_predictions(games, now, ledger_rows)):
+            if p and fixture.get("model_for_audit"):
+                fixture["form_v1"] = p
+        now = datetime.now(app_timezone())
+        fixtures = {key: f for key, f in fixtures.items() if f["kickoff"] > now}
     if fixtures:
         _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, best_only=best_only)
         if not best_only:
@@ -2973,7 +3063,7 @@ def render(matrix_n=12, *, best_only=False):
                     st.caption("Для этих матчей пока недостаточно данных о командах или линии 1X2.")
                     _schedule_preview(upcoming, saved_only=True)
     else:
-        _empty_dashboard(data, cards, now)
+        _empty_dashboard(data, cards, now, ledger_rows)
 
 
 def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_only=False):
