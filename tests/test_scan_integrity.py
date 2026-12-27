@@ -191,6 +191,36 @@ class SportAudit(unittest.TestCase):
         self.assertEqual(compare_board(ForecastLedger(target), names, now=end), [base, display, market])
         self.assertEqual(compare_board(ledger, names + ["ai"], now=end)[0]["n"], 0)
 
+    def test_first_form_view_after_release_never_replaces_original_display(self):
+        card = {
+            "match": "Arsenal vs Liverpool", "date_iso": self.future.date().isoformat(),
+            "kickoff_utc": self.future.isoformat(), "model_forecast_at": self.now.isoformat(),
+            "div": "E0", "model_support_status": "team_supported", "p1": .20, "px": .20, "p2": .60,
+        }
+        record_scan_forecasts([card], db_path=self.db)
+        ledger = ForecastLedger(self.db)
+        at = self.now + timedelta(seconds=5)
+        fixtures = dashboard._focus_fixtures([card], at)
+        self.assertEqual(record_board(ledger, fixtures, now=at), 1)
+        fixture = next(iter(fixtures.values()))
+        fixture.update(form_v1={"H": .18, "D": .22, "A": .60},
+                       forecast={"П1": .70, "X": .10, "П2": .20})
+        first = at + timedelta(minutes=1)
+        self.assertEqual(record_board(ledger, fixtures, now=first), 1)
+        fixture.update(form_v1={"H": .80, "D": .10, "A": .10},
+                       forecast={"П1": .20, "X": .20, "П2": .60})
+        self.assertEqual(record_board(ledger, fixtures, now=first + timedelta(minutes=1)), 1)
+        names = ["display", "form_v1", "form_mix_v1"]
+        self.assertEqual(compare_board(ledger, names, now=at)[0]["observed"], 0)
+        pending = compare_board(ledger, names, now=first)[0]
+        self.assertEqual((pending["observed"], pending["n"]), (1, 0))
+        end = self.future + timedelta(hours=2)
+        ledger.settle(card["main_forecast_key"], "H", home_score=2, away_score=1, settled_at=end)
+        scores = compare_board(ledger, names, now=end)
+        self.assertEqual([r["accuracy"] for r in scores], [1., 0., 0.])
+        self.assertEqual(compare_board(ledger, ["display"], now=end)[0]["accuracy"], 0.)
+        self.assertEqual(compare_board(ledger, names + ["market"], now=end)[0]["observed"], 0)
+
     def test_legacy_and_late_results_excluded_from_all_time_and_daily_accuracy(self):
         start = self.now - timedelta(hours=4)
         row = dict(fixture_id="a", kickoff_at=start.isoformat(), forecast_at=(start-timedelta(hours=1)).isoformat(),

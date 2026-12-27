@@ -114,23 +114,34 @@ def board_rows(ledger, *, version=None):
 
 
 def compare_board(ledger, names, *, now=None):
-    """Use the first presentation, even if a later one has more sources or better prices."""
+    """Freeze first view, or first view of Form when that specific model is evaluated."""
     now = now or datetime.now(timezone.utc)
     results = {(row["fixture_id"], row["kickoff_at"]): row
                for row in ledger.rows(model_version=BASE_VERSION, settled_only=True)}
     cohort, seen = [], set()
+    form_comparison = bool({"form_v1", "form_mix_v1"}.intersection(names))
+    observed = 0
     for entry in board_rows(ledger, version=BASE_VERSION):
         identity = entry["fixture_id"], entry["kickoff_at"]
         if identity in seen:
             continue
+        try:
+            payload = json.loads(entry["payload"])
+            if form_comparison and "form_v1" not in payload["variants"]:
+                continue
+        except (ValueError, KeyError, TypeError):
+            seen.add(identity)
+            continue
+        # Freeze before checking any other source, price or outcome. A later
+        # refresh must not replace the first prediction with a better one.
         seen.add(identity)
         row = results.get(identity)
         verified = verified_forecast(row) if row else None
         shown = _observed_time(entry["shown_at"])
-        if not verified or not shown or not verified[2] <= shown < verified[1] < verified[3] <= now:
+        kickoff = _observed_time(entry["kickoff_at"])
+        if not shown or not kickoff or shown > now or shown >= kickoff:
             continue
         try:
-            payload = json.loads(entry["payload"])
             variants = {name: _probabilities(payload["variants"][name]) for name in names}
             odds = _odds(payload.get("odds"))
             if not (odds and set(odds) == set(OUTCOMES) and payload.get("provider_at")
@@ -140,7 +151,9 @@ def compare_board(ledger, names, *, now=None):
                 odds = None
         except (TypeError, ValueError, KeyError, AttributeError):
             continue
-        cohort.append((variants, row["result"], odds))
+        observed += 1
+        if verified and verified[2] <= shown < verified[1] < verified[3] <= now:
+            cohort.append((variants, row["result"], odds))
     scores = []
     for name in names:
         hits, brier, loss, pnl, priced = 0, 0., 0., 0., 0
@@ -154,7 +167,7 @@ def compare_board(ledger, names, *, now=None):
                 priced += 1
                 pnl += odds[pick] * (pick == result) - 1
         n = len(cohort)
-        scores.append(dict(name=name, n=n, accuracy=hits / n if n else None,
+        scores.append(dict(name=name, n=n, observed=observed, accuracy=hits / n if n else None,
                            brier=brier / n if n else None, log_loss=loss / n if n else None,
                            priced=priced, roi=pnl / priced if priced else None))
     return scores

@@ -2986,9 +2986,13 @@ def _show_board_accuracy(ledger, now):
                        f"Базовая модель на тех же {shown['n']} матчах · {base['accuracy']:.2%}. "
                        "В сводке выше учтён весь журнал базовой модели.")
         shown, form, mix = compare_board(ledger, ["display", "form_v1", "form_mix_v1"], now=now)
-        if mix["n"]:
-            st.caption(f"Проверка на {mix['n']} общих матчах · карточки {shown['accuracy']:.2%} · "
-                       f"форма {form['accuracy']:.2%} · форма с базовой моделью {mix['accuracy']:.2%}")
+        if mix["observed"]:
+            status = (f"Первый показ «Формы» · записано до начала {mix['observed']} · "
+                      f"подтверждено результатов {mix['n']}")
+            if mix["n"]:
+                status += (f" · карточки {shown['accuracy']:.2%} · форма {form['accuracy']:.2%} · "
+                           f"форма с базовой моделью {mix['accuracy']:.2%}")
+            st.caption(status)
     except (sqlite3.Error, OSError, ValueError, TypeError):
         st.caption("Сравнение с первым показом временно недоступно.")
 

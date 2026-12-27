@@ -18,7 +18,29 @@ from model.team_form import build_form, extend_archive, predict_form, recent_res
 from storage.user_datasets import load_user_dataset
 
 
-def replay(path, now):
+def _observations(ledger, market):
+    if market:
+        from model.prematch_benchmark import pooled_prematch_cohort, prematch_cohorts
+
+        snapshots = ledger.market_snapshot_rows(model_version=BASE_VERSION)
+        cohorts = prematch_cohorts(snapshots, provider_time_only=True)
+        for row in pooled_prematch_cohort(cohorts):
+            yield (
+                (row["fixture_id"], row["kickoff_at"]),
+                datetime.fromisoformat(row["recorded_at"]),
+                row["market"],
+            )
+        return
+    for entry in board_rows(ledger, version=BASE_VERSION):
+        variants = json.loads(entry["payload"])["variants"]
+        yield (
+            (entry["fixture_id"], entry["kickoff_at"]),
+            datetime.fromisoformat(entry["shown_at"]),
+            (_probabilities(variants["display"]) if "base" in variants else None),
+        )
+
+
+def replay(path, now, *, market=False):
     archive = load_user_dataset("custom_historical_match_rows", db_path=path)
     if not archive:
         return []
@@ -34,25 +56,20 @@ def replay(path, now):
         )
     groups = defaultdict(list)
     seen = set()
-    for entry in board_rows(ledger, version=BASE_VERSION):
-        key = entry["fixture_id"], entry["kickoff_at"]
+    for key, shown, prediction in _observations(ledger, market):
         if key in seen:
             continue
         seen.add(key)
         row = by_id.get(key)
         times = verified_forecast(row) if row else None
-        shown = datetime.fromisoformat(entry["shown_at"])
         if (
             not times
             or not imported <= shown
             or not times[2] <= shown < times[1] < times[3] <= now
         ):
             continue
-        variants = json.loads(entry["payload"])["variants"]
-        if "base" in variants:
-            groups[shown.astimezone(now.tzinfo).date()].append(
-                (row, _probabilities(variants["display"]))
-            )
+        if prediction:
+            groups[shown.astimezone(now.tzinfo).date()].append((row, prediction))
     if not groups:
         return []
     # The static state can be shared only when every result predates the first view by two days.
@@ -107,13 +124,13 @@ def replay(path, now):
     return output
 
 
-def report(rows):
+def report(rows, *, market=False):
     if not rows:
-        print("No matching first views after the archive import.")
+        print("No matching observations after the archive import.")
         return
     y = np.array([OUTCOMES.index(r[2]) for r in rows])
     hits = []
-    for i, name in enumerate(("display", "form")):
+    for i, name in enumerate(("market" if market else "display", "form")):
         p = np.array([[r[i][k] for k in OUTCOMES] for r in rows])
         correct = p.argmax(1) == y
         hits.append(correct)
@@ -140,5 +157,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", default=DB_FILE)
     parser.add_argument("--timezone", required=True)
+    parser.add_argument(
+        "--market",
+        action="store_true",
+        help="Compare the latest verified pre-match odds instead of first views",
+    )
     args = parser.parse_args()
-    report(replay(args.db, datetime.now(ZoneInfo(args.timezone))))
+    report(
+        replay(args.db, datetime.now(ZoneInfo(args.timezone)), market=args.market),
+        market=args.market,
+    )

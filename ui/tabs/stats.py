@@ -696,13 +696,15 @@ def _render_market_audit():
 
 def _render_comparison():
     st.subheader("Сравнение прогнозов 1X2")
-    st.caption("Берём первый показ матча в таблице и подтверждённый итоговый счёт. "
-               "Все выбранные источники сравниваются на одних и тех же матчах.")
     selected = st.multiselect("Источники прогноза", list(NAMES), default=["base", "display"],
                               format_func=NAMES.get, key="display_audit_sources")
     if not selected:
         st.info("Выберите хотя бы один источник.")
         return
+    first = ("первый показ «Формы»" if {"form_v1", "form_mix_v1"}.intersection(selected)
+             else "первый показ матча")
+    st.caption(f"Берём {first} и подтверждённый итоговый счёт. "
+               "Сравниваем источники на одних и тех же матчах в момент показа.")
     try:
         scores = compare_board(ForecastLedger(DB_FILE), selected)
     except (OSError, sqlite3.Error):
