@@ -2957,6 +2957,10 @@ def _form_preview(now, ledger_rows=()):
         pending = schedule_preview_rows(snapshot, now=now)
     except (sqlite3.Error, OSError, KeyError, TypeError, ValueError):
         return
+    _render_form_preview(pending, now, ledger_rows)
+
+
+def _render_form_preview(pending, now, ledger_rows):
     games = [(kickoff.date(), row.get("div"), row.get("league"), row.get("home"), row.get("away"))
              for kickoff, row in pending]
     probabilities = _form_predictions(games, now, ledger_rows)
@@ -3049,7 +3053,7 @@ def render(matrix_n=12, *, best_only=False):
         games = [(f["kickoff"].date(), c.get("div"), c.get("league"), c.get("home_team"), c.get("away_team"))
                  for f in fixtures.values() for c in [f["card"]]]
         for fixture, p in zip(fixtures.values(), _form_predictions(games, now, ledger_rows)):
-            if p and fixture.get("model_for_audit"):
+            if p:
                 fixture["form_v1"] = p
         now = datetime.now(app_timezone())
         fixtures = {key: f for key, f in fixtures.items() if f["kickoff"] > now}
@@ -3059,8 +3063,13 @@ def render(matrix_n=12, *, best_only=False):
             upcoming = [card for card in cards if _dashboard_fixture_identity(card) not in fixtures
                         and (kickoff := fixture_kickoff_local(card)) and kickoff > now]
             if upcoming:
-                with st.expander(f"Расписание без прогноза · {len(upcoming)}"):
-                    st.caption("Для этих матчей пока недостаточно данных о командах или линии 1X2.")
+                with st.expander(f"Без основного прогноза · {len(upcoming)}"):
+                    pending = [
+                        (fixture_kickoff_local(card), {"home": card["home_team"], "away": card["away_team"],
+                                                       "league": card.get("league"), "div": card.get("div")})
+                        for card in upcoming if card.get("home_team") and card.get("away_team")
+                    ]
+                    _render_form_preview(pending, now, ledger_rows)
                     _schedule_preview(upcoming, saved_only=True)
     else:
         _empty_dashboard(data, cards, now, ledger_rows)
