@@ -3730,6 +3730,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             btts_market_odds = dict(r.get("btts_market_odds") or {})
             stat_market_odds = dict(r.get("stat_market_odds") or {})
             asian_handicap_market_odds = dict(r.get("asian_handicap_market_odds") or {})
+            handicap_odds_source = str(r.get("extra_market_source") or "") if asian_handicap_market_odds else ""
             total_odds_source = str(
                 r.get("total_odds_source") or ("sstats" if total_market_odds else "no_market")
             )
@@ -3831,7 +3832,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                                 # market map rather than mixing another provider's
                                 # stale prices into this line.
                                 if group in {
-                                    "total_market_odds", "btts_market_odds", "stat_market_odds"
+                                    "total_market_odds", "btts_market_odds", "stat_market_odds",
+                                    "asian_handicap_market_odds",
                                 } and verified_quotes:
                                     # Remove stale bookmaker provenance alongside stale prices.
                                     # Otherwise devigging can attribute a new provider's quote
@@ -3875,6 +3877,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                                 btts_odds_source = "sstats"
                             if detailed.get("stat_market_odds"):
                                 extra_market_source = "sstats"
+                            if detailed.get("asian_handicap_market_odds"):
+                                handicap_odds_source = "sstats"
 
                     event_id = str(r.get("sstats_event_id") or api_context.get("sstats_event_id") or "").strip()
                     if (
@@ -3984,6 +3988,15 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                     })
                 except (TypeError, ValueError, OverflowError):
                     continue
+            # For research, generate the same fixed half-lines even when no
+            # bookmaker quotes them. An actual price remains a separate field.
+            try:
+                handicap_reference_forecasts = [
+                    {"pick": pick, "probabilities": asian_handicap_probabilities(P["M"], line, side=side)}
+                    for pick, line, side in (("Ф1 -1.5", -1.5, "home"), ("Ф2 +1.5", 1.5, "away"))
+                ]
+            except (TypeError, ValueError, OverflowError):
+                handicap_reference_forecasts = []
             selection_odds = {}
             selection_odds.update(market_odds)
             selection_odds.update(total_market_odds)
@@ -3994,6 +4007,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 **{pick: total_odds_source for pick in total_market_odds},
                 **{pick: btts_odds_source for pick in btts_market_odds},
                 **{pick: extra_market_source for pick in stat_market_odds},
+                **{pick: handicap_odds_source for pick in asian_handicap_market_odds},
             }
             # Value flags are stricter than forecast flags. A full historical
             # bookmaker benchmark must pass before any market enters the selector.
@@ -4271,6 +4285,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 "stat_market_odds": dict(stat_market_odds),
                 "asian_handicap_market_odds": dict(asian_handicap_market_odds),
                 "asian_handicap_forecasts": asian_handicap_forecasts,
+                "handicap_reference_forecasts": handicap_reference_forecasts,
+                "asian_handicap_odds_source": handicap_odds_source,
                 "api_football_fixture_id": None,
                 "sstats_game_id": r.get("sstats_game_id"),
                 "sstats_event_id": api_context.get("sstats_event_id") or r.get("sstats_event_id"),
@@ -4733,6 +4749,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 f"рейтинг команд +{tracked['rating_recorded']}, "
                 f"теневой ансамбль +{tracked.get('selective_ensemble_recorded', 0)}, "
                 f"рынки +{tracked['market_recorded']}, "
+                f"наблюдения других рынков +{tracked.get('research_market_recorded', 0)}, "
+                f"ошибок независимой проверки {tracked.get('research_market_errors', 0)}, "
                 f"предматчевые снимки 1X2 +{tracked['market_snapshots_recorded']}, "
                 f"ошибок записи снимков {tracked['market_snapshot_errors']}, "
                 f"калибровка сохранена {tracked['learning_recorded']}, "

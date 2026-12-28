@@ -972,6 +972,15 @@ def record_scan_forecasts(
                 except Exception:
                     # Calibration audit failures never break raw forecast persistence.
                     stats["learning_errors"] += 1
+    # Research-only observations, distinct from recommendation/portfolio rows.
+    # This optional audit must never invalidate the primary scan snapshots.
+    try:
+        from model.market_observation import record as record_market_observations
+        stats["research_market_recorded"] = record_market_observations(
+            cards, db_path, now=now if legacy_clock else None, timezone_name=timezone_name,
+        )
+    except (ValueError, TypeError, sqlite3.Error):
+        stats["research_market_errors"] = 1
     return stats
 
 
@@ -1348,7 +1357,19 @@ def settle_due_forecasts(
         except (TypeError, ValueError):
             continue
 
+    # Stats (unlike score markets) require the exact verified SStats game ID.
+    # Keep a small separate budget and persistent retry interval.
+    research_stats_settled = 0
+    if sstats_api_key:
+        try:
+            from model.market_observation import settle_stat_observations
+            research_stats_settled = settle_stat_observations(
+                db_path, sstats_api_key, now=now_utc, limit=min(max_fixtures, 4),
+            )
+        except (ValueError, TypeError, sqlite3.Error):
+            errors += 1
     return {
+        "research_stats_settled": research_stats_settled,
         "fixtures_checked": looked_up,
         "forecasts_settled": settled,
         "pending_forecasts": max(0, pending_forecasts - settled),

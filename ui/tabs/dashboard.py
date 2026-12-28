@@ -2830,6 +2830,8 @@ def refresh_live_data():
             # user has another match open. Per-match backoff also applies here.
             due = []
             for card in cards:
+                if not card.get("best_by_market"):
+                    continue
                 kickoff = fixture_kickoff_local(card)
                 event_id = card.get("sstats_event_id") or card.get("sstats_game_id")
                 if not kickoff or not event_id or not timedelta(0) < kickoff - now <= timedelta(minutes=75):
@@ -3017,6 +3019,155 @@ def _empty_dashboard(data, cards, now, ledger_rows=()):
     _schedule_preview(cards)
 
 
+def _render_match_other_markets(fixture, now):
+    """Show independent secondary-model estimates in the analyst view only."""
+    from model.market_observation import LABELS, observations
+    card = fixture.get("card") or {}
+    estimates = observations(card, recorded_at=now)
+    with st.expander("Другие события этого матча · модельные оценки"):
+        if not estimates:
+            st.caption("Недостаточно проверенной истории для дополнительных рынков.")
+            return
+        body = []
+        for r in estimates:
+            family, pick, probability, odds = r[3], r[6], r[7], r[8]
+            body.append(f"<tr><td>{esc(LABELS[family])}</td><td>{esc(pick)}</td>"
+                        f"<td>{probability:.1%}</td>"
+                        f"<td>{odds:.2f}</td></tr>" if odds is not None else
+                        f"<tr><td>{esc(LABELS[family])}</td><td>{esc(pick)}</td>"
+                        f"<td>{probability:.1%}</td><td>—</td></tr>")
+        st.html("<div class='neo-table-scroll'><table class='neo-match-table'>"
+                "<thead><tr><th>Рынок</th><th>Модельный исход</th>"
+                "<th>Вероятность</th><th>Свежая котировка</th></tr></thead>"
+                "<tbody>"+"".join(body)+"</tbody></table></div>")
+        st.caption("Независимые оценочные вероятности. Достоверная точность проверяется "
+                   "отдельно по завершённым матчам; это не рекомендация к ставке.")
+
+
+MARKET_TABS = {
+    "winner": "Исходы 1X2", "goals": "Тоталы", "btts": "Обе забьют",
+    "handicap": "Форы", "corners": "Угловые", "cards": "Карточки",
+}
+
+
+def _secondary_market_groups(cards, now, *, best_only=False):
+    """Separate evidence-based estimates from approved, current market selections."""
+    from model.market_observation import FAMILIES, PRICE_FIELDS, observations
+    groups = {family: {} for family in FAMILIES}
+    for card in cards:
+        kickoff = fixture_kickoff_local(card)
+        if kickoff is None or kickoff <= now:
+            continue
+        if best_only:
+            if not card.get("best_by_market"):
+                continue
+            for event in dashboard_all_market_candidates([card]):
+                family, pick = event.get("family"), event.get("pick")
+                if family not in groups or not event.get("value_verified"):
+                    continue
+                price_field, source_field = PRICE_FIELDS[family]
+                price = num((card.get(price_field) or {}).get(pick))
+                source = (card.get("market_odds_source_by_pick") or {}).get(pick) or card.get(source_field)
+                bookmaker = (card.get("bookmaker_by_pick") or {}).get(pick)
+                if (price is None or price != num(event.get("odds"))
+                        or price < max(BEST_BOARD_MIN_ODDS, MIN_BET_ODDS)
+                        or not is_sstats_market_source(source) or not bookmaker
+                        or not fresh_card_price(card, pick, now)):
+                    continue
+                key = event["fixture_id"]
+                previous = groups[family].get(key)
+                if previous is None or event["probability"] > previous["probability"]:
+                    groups[family][key] = event
+        else:
+            for row in observations(card, recorded_at=now):
+                fixture, _, _, family, model_at, _, pick, probability, odds = row[:9]
+                item = {"fixture_id": fixture, "family": family, "pick": pick,
+                        "probability": probability, "odds": odds, "model_at": model_at,
+                        "date": kickoff.astimezone(now.tzinfo).strftime("%d.%m %H:%M"),
+                        "league": card.get("league") or card.get("div") or "—",
+                        "match": match_name(card)}
+                previous = groups[family].get(fixture)
+                if previous is None or model_at > previous["model_at"]:
+                    groups[family][fixture] = item
+    return {family: sorted(items.values(), key=lambda event:
+            (-event["probability"], event["date"], event["match"]))
+            for family, items in groups.items()}
+
+
+def _render_market_navigation(cards, now, *, best_only):
+    groups = _secondary_market_groups(cards, now, best_only=best_only)
+    family = st.segmented_control(
+        "Рынок", tuple(MARKET_TABS), default="winner", required=True,
+        key="mc_best_market" if best_only else "mc_match_market",
+        format_func=lambda key: MARKET_TABS[key] + (f" ({len(groups[key])})" if key != "winner" else ""),
+    )
+    if family == "winner":
+        return False
+    events = groups[family]
+    if best_only:
+        st.caption("Только подтверждённые отбором события, с текущей точной котировкой. "
+                   "Модельные оценки без подтверждения доступны в разделе «Матчи».")
+        if family == "handicap":
+            st.info("Форы: отдельная проверка ещё не подтверждена; проверенных событий пока нет.")
+        else:
+            st.html(all_market_candidates_html(events[:DASHBOARD_FORECAST_VISIBLE_LIMIT]))
+    else:
+        st.caption("Предматчевые оценки модели по всему горизонту скана. "
+                   "Вероятность не является измеренной точностью. — означает, что свежей точной котировки нет. "
+                   "Это аналитика, не рекомендации к ставке.")
+        if events:
+            st.dataframe([{"Время": r["date"], "Лига": r["league"], "Матч": r["match"],
+                           "Исход": r["pick"], "Вероятность": r["probability"],
+                           "Свежий коэф.": r["odds"]} for r in events],
+                         hide_index=True, width="stretch",
+                         column_config={"Вероятность": st.column_config.NumberColumn(format="percent"),
+                                        "Свежий коэф.": st.column_config.NumberColumn(format="%.2f")})
+        else:
+            st.info("Нет ещё не начавшихся матчей с достаточной историей для этого рынка. "
+                    "Данные обновятся при очередном скане.")
+    return True
+
+
+def _render_other_market_audit(cards, ledger_rows, now, *, best_only):
+    """Expose the actual status of distinct markets, never fabricate a signal."""
+    if best_only:
+        return
+    from model.market_observation import LABELS, report
+
+    with st.expander("Тоталы, форы, угловые, карточки · независимая проверка"):
+        try:
+            records = report(DB_FILE, ledger_rows, now=now)
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            st.caption("Отдельный журнал рынков временно недоступен.")
+            return
+        st.caption("Фиксированные линии и первая запись до начала матча. "
+                   "Строгий отбор — уверенность от 65%, свежая точная котировка от 1,50. "
+                   "Это исследование, а не рекомендации или ставки.")
+        if not any(r["observed"] for r in records):
+            st.info("Новый журнал пуст. Первые наблюдения появятся после следующего скана.")
+        else:
+            body = []
+            for r in records:
+                hit_rate = f"{r['strict_hits']/r['strict_settled']:.1%}" if r["strict_settled"] else "—"
+                interval = (
+                    f"{r['strict_interval'][0]:.1%}–{r['strict_interval'][1]:.1%}"
+                    if r["strict_interval"] else "—"
+                )
+                body.append(
+                    f"<tr><td>{esc(LABELS[r['family']])}</td><td>{r['observed']}</td>"
+                    f"<td>{r['hits']}/{r['settled']}</td><td>{r['strict']}</td>"
+                    f"<td>{r['strict_hits']}/{r['strict_settled']}</td>"
+                    f"<td>{hit_rate}</td><td>{r['strict_days']}</td><td>{interval}</td></tr>"
+                )
+            st.html("<div class='neo-table-scroll'><table class='neo-match-table'>"
+                    "<thead><tr><th>Рынок</th><th>Наблюдений</th><th>Верно/FT</th>"
+                    "<th>Строгих</th><th>Верно/FT строгих</th>"
+                    "<th>Точность</th><th>Дней</th><th>95% интервал</th></tr></thead>"
+                    "<tbody>" + "".join(body) + "</tbody></table></div>")
+        st.caption("До 200 завершённых строгих наблюдений за 20 игровых дней "
+                   "устойчивые 70% не оцениваются. Неполные результаты не засчитываются.")
+
+
 def render(matrix_n=12, *, best_only=False):
     data = st.session_state.get("data") or {}
     cards = [card for card in (data.get("cards") or []) if isinstance(card, dict)]
@@ -3048,12 +3199,15 @@ def render(matrix_n=12, *, best_only=False):
         st.html(_overview_metrics(ledger_rows, now))
         if ledger and ledger_rows:
             _show_board_accuracy(ledger, now)
+    _render_other_market_audit(cards, ledger_rows, now, best_only=best_only)
     scan_failure = data.get("scan_failure")
     if isinstance(scan_failure, dict):
         st.warning(str(scan_failure.get("message") or "Последний скан прерван."))
         previous = _observed_time((data.get("scan_meta") or {}).get("scan_completed_at"))
         if previous:
             st.caption(f"Показаны данные от {previous.astimezone(now.tzinfo):%d.%m.%Y %H:%M %Z}")
+    if _render_market_navigation(cards, now, best_only=best_only):
+        return
     if fixtures:
         games = [(f["kickoff"].date(), c.get("div"), c.get("league"), c.get("home_team"), c.get("away_team"))
                  for f in fixtures.values() for c in [f["card"]]]
@@ -3225,3 +3379,5 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
                 first_visible_kickoff, selection_expires_at, refresh_quote_expires, signal_expiry,
             )), default=None)
             _render_live_match(visible[selected], ledger_rows, shown_signals.get(selected), board_refresh_at)
+            if not best_only:
+                _render_match_other_markets(visible[selected], now)
