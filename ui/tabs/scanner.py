@@ -1124,18 +1124,23 @@ def _backup_imported_archive(reason: str) -> dict:
         return {"ok": False, "state": "backup_error"}
 
 
+def _download_saved_dataset(dataset_key):
+    return _historical_rows_csv(user_datasets.load_user_dataset(dataset_key))
+
+
 def _historical_rows_csv(rows: list[dict]) -> bytes:
     """Serialize validated imported history for a portable local copy."""
     valid = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     if not valid:
         return b""
     columns = sorted({str(key) for row in valid for key in row})
-    buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore")
-    writer.writeheader()
-    writer.writerows(valid)
-    return ("\\ufeff" + buffer.getvalue()).encode("utf-8")
-
+    buffer = io.BytesIO()
+    with io.TextIOWrapper(buffer, encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(valid)
+        stream.flush()
+        return buffer.getvalue()
 
 
 def _merge_sstats_historical_rows(existing_rows, fetched_rows):
@@ -1438,20 +1443,16 @@ def render_ai_refresh(data, candidates, *, button_key):
 
 def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
     D = st.session_state.data
-    # User-imported history must survive Streamlit session recreation and app reboot.
-    for session_key, dataset_key in (
-        ("_custom_historical_match_rows", "custom_historical_match_rows"),
-        ("_historical_context_rows", "historical_context_rows"),
-    ):
-        if session_key not in st.session_state:
-            try:
-                st.session_state[session_key] = user_datasets.load_user_dataset(dataset_key)
-            except Exception as dataset_exc:
-                st.session_state[session_key] = []
-                st.warning(
-                    f"Не удалось восстановить архив {dataset_key}: "
-                    f"{type(dataset_exc).__name__}. Локальная база не изменена."
-                )
+    # Read only small archive metadata during rendering; the verified rows
+    # are loaded only for a scan, explicit export or ablation.
+    dataset_meta = {}
+    for dataset_key in ("custom_historical_match_rows", "historical_context_rows"):
+        try:
+            dataset_meta[dataset_key] = user_datasets.user_dataset_metadata(dataset_key)
+        except Exception as dataset_exc:
+            dataset_meta[dataset_key] = {"row_count": 0}
+            st.warning(f"Не удалось прочитать метаданные архива {dataset_key}: "
+                       f"{type(dataset_exc).__name__}. Локальная база не изменена.")
     # If a legacy app-state snapshot has no cards, recover the latest scan from
     # the durable SQLite card ledger before presenting an empty scanner.
     if not D.get("cards") and not D.get("scan_meta") and not D.get("scan_failure"):
@@ -1614,6 +1615,24 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             "Коэффициенты автоматического сканирования поступают только из SStats. "
             "Резервные расписания не поставляют котировки."
         )
+        st.markdown("**Последние попытки запуска (включая без карточек)**")
+        try:
+            for attempt in ScanLedger(DB_FILE).recent_attempts():
+                stamp = str(attempt["started_at"])
+                try:
+                    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    if parsed.tzinfo is not None:
+                        stamp = parsed.astimezone(app_timezone()).isoformat(timespec="seconds")
+                except ValueError:
+                    pass
+                state = {"running": "запущен, завершение не подтверждено",
+                         "completed": "завершён", "failed": "ошибка",
+                         "partial": "прерван"}.get(attempt["status"], attempt["status"])
+                st.caption(f"{stamp} · {state} · анализ: {attempt['analysed_matches']} · "
+                           f"карточек в архиве: {attempt['saved_card_count']} · "
+                           f"горизонт {attempt['horizon_days']} дн.")
+        except (OSError, sqlite3.Error):
+            st.caption("Журнал попыток временно недоступен.")
         st.markdown("**Сохранённые сканы**")
         st.caption(
             f"Подробности хранятся для {COMPLETED_SCAN_DETAILS_LIMIT} последних завершённых сканов. "
@@ -1751,10 +1770,8 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     saved_context = user_datasets.merge_user_dataset(
                         "historical_context_rows", context_payload["rows"],
                     )
-                    merged_context = user_datasets.load_user_dataset(
-                        "historical_context_rows",
-                    )
-                    st.session_state["_historical_context_rows"] = merged_context
+                    dataset_meta["historical_context_rows"] = saved_context
+                    st.session_state.pop("_historical_context_rows", None)
                     backup_context = (
                         _backup_imported_archive("historical_context_rows")
                         if saved_context["added_rows"] or saved_context["enriched_rows"]
@@ -1787,14 +1804,15 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     "Контекстный CSV не удалось проверить или сохранить: "
                     + f"{type(exc).__name__}: {str(exc)[:160]}"
                 )
-        saved_context_rows = st.session_state.get("_historical_context_rows") or []
-        if saved_context_rows:
+        context_count = int(dataset_meta["historical_context_rows"].get("row_count") or 0)
+        if context_count:
             st.caption(
-                f"Постоянно сохранённый контекстный архив: {len(saved_context_rows)} строк."
+                f"Постоянно сохранённый контекстный архив: {context_count} строк."
             )
             st.download_button(
                 "⬇️ Скачать сохранённый контекстный архив",
-                data=_historical_rows_csv(saved_context_rows),
+                data=bind(_download_saved_dataset, "historical_context_rows"),
+                on_click="ignore",
                 file_name="neuro_bet_context_history_saved.csv",
                 mime="text/csv",
                 key="download_saved_context_history",
@@ -1829,10 +1847,7 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     saved_history = user_datasets.merge_user_dataset(
                         "custom_historical_match_rows", history_payload["rows"],
                     )
-                    merged_history = user_datasets.load_user_dataset(
-                        "custom_historical_match_rows",
-                    )
-                    st.session_state["_custom_historical_match_rows"] = merged_history
+                    dataset_meta["custom_historical_match_rows"] = saved_history
                     if (
                         st.session_state.get("_custom_historical_match_sha256")
                         != saved_history["sha256"]
@@ -1872,30 +1887,34 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
                     "Архив исторических матчей не удалось проверить или сохранить: "
                     + f"{type(exc).__name__}: {str(exc)[:160]}"
                 )
-        custom_historical_rows = st.session_state.get("_custom_historical_match_rows") or []
-        if custom_historical_rows:
+        history_count = int(dataset_meta["custom_historical_match_rows"].get("row_count") or 0)
+        if history_count:
             st.caption(
-                f"Постоянно сохранённый архив обучения: {len(custom_historical_rows)} матчей."
+                f"Постоянно сохранённый архив обучения: {history_count} матчей."
             )
             st.download_button(
                 "⬇️ Скачать сохранённый архив женских лиг / сборных",
-                data=_historical_rows_csv(custom_historical_rows),
+                data=bind(_download_saved_dataset, "custom_historical_match_rows"),
+                on_click="ignore",
                 file_name="neuro_bet_historical_matches_saved.csv",
                 mime="text/csv",
                 key="download_saved_custom_history",
             )
 
-        historical_context_rows = st.session_state.get("_historical_context_rows") or []
         if st.button(
             "🧪 Проверить Base vs Context (walk-forward ablation)",
             key="scanner_context_ablation",
-            disabled=not historical_context_rows,
+            disabled=not context_count,
         ):
-            report = walk_forward_context_ablation(
-                historical_context_rows, min_train=200, min_validation=500
-            )
-            st.session_state["_context_ablation_report"] = report
-            st.session_state["_context_blender"] = report.get("promoted_model") or {}
+            try:
+                historical_context_rows = user_datasets.load_user_dataset("historical_context_rows")
+                report = walk_forward_context_ablation(
+                    historical_context_rows, min_train=200, min_validation=500
+                )
+                st.session_state["_context_ablation_report"] = report
+                st.session_state["_context_blender"] = report.get("promoted_model") or {}
+            except Exception as exc:
+                st.error(f"Контекстный архив не прочитан: {type(exc).__name__}.")
         context_report = st.session_state.get("_context_ablation_report") or {}
         if context_report:
             delta = context_report.get("delta_context_minus_base") or {}
@@ -3213,6 +3232,16 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         st.warning("Скан уже идёт в другой вкладке. Дождитесь его завершения.")
         return
     try:
+        try:
+            custom_historical_rows = user_datasets.load_user_dataset("custom_historical_match_rows")
+            pending = st.session_state.get("_custom_historical_match_rows") or []
+            if pending:
+                # The durable archive wins conflicts, including final scores.
+                custom_historical_rows, _ = _merge_sstats_historical_rows(custom_historical_rows, pending)
+            del pending
+        except Exception as exc:
+            st.error(f"Архив не прочитан: {type(exc).__name__}. Скан остановлен, база не изменена.")
+            return
         _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, schedule_preview, custom_historical_rows)
     finally:
         maintenance.scan_lock.release()
@@ -3402,12 +3431,14 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                         custom_historical_rows, sstats_history_rows,
                     )
                     custom_historical_rows = merged_history
-                    st.session_state["_custom_historical_match_rows"] = merged_history
-                    if merge_stats["added"] or merge_stats["enriched"]:
+                    if (merge_stats["added"] or merge_stats["enriched"]
+                            or st.session_state.get("_custom_historical_match_rows")):
+                        st.session_state["_custom_historical_match_rows"] = merged_history
                         saved_history = user_datasets.save_user_dataset(
                             "custom_historical_match_rows", merged_history,
                         )
                         st.session_state["_custom_historical_match_sha256"] = saved_history["sha256"]
+                        st.session_state.pop("_custom_historical_match_rows", None)
                         logs.append(
                             "💾 Постоянный архив SStats FT сохранён в SQLite: "
                             f"{saved_history['row_count']} строк всего, "

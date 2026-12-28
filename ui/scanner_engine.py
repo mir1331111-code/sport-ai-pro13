@@ -888,9 +888,9 @@ def _train_engine(
         _defer_market_validation(engine, logs)
         update_loader("⏭ Рыночный benchmark отложен; обучаю базовую модель", 0.24, logs)
     training_rows, skipped_rows = prepare_completed_training_rows(
-        history, train_divs,
+        history, train_divs, copy_source_rows=False,
     )
-    # Training rows contain independent copies of the source fields.
+    # _prepare_training_history owns the copied dictionaries.
     del history
     if not training_rows:
         raise RuntimeError(
@@ -911,13 +911,13 @@ def _train_engine(
                 logs,
             )
 
-    training_summary = train_engine_chronologically(
-        engine, engine.match_stats, training_rows,
-        on_progress=_training_progress,
-    )
-    engine.trained_n = training_summary["trained"]
     from model.incremental import record_training_manifest
     record_training_manifest(engine, training_rows)
+    training_summary = train_engine_chronologically(
+        engine, engine.match_stats, training_rows,
+        on_progress=_training_progress, release_processed=True,
+    )
+    engine.trained_n = training_summary["trained"]
     logs.append(
         f"Обучено хронологически: {training_summary['trained']} матчей, "
         f"{training_summary['days']} календарных дней; "

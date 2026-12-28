@@ -749,7 +749,12 @@ def _maintenance_status():
             st.session_state[name] = status
             if status.get("state") != "running" and previous.get("state") == "running":
                 refresh = True
-    if refresh and not st.session_state.get("_scan_in_progress"):
+    # A maintenance tick also runs inline in a full script. Rerunning then
+    # would consume a pending button event before its handler renders.
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+    ctx = get_script_run_ctx(suppress_warning=True)
+    fragment_only = bool(ctx and getattr(ctx, "fragment_ids_this_run", ()))
+    if refresh and fragment_only and not st.session_state.get("_scan_in_progress"):
         st.rerun()
 
 

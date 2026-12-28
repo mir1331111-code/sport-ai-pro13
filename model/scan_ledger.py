@@ -687,6 +687,22 @@ class ScanLedger:
             ).fetchall()
         return [self._decode_run(row) for row in rows]
 
+    def recent_attempts(self, limit: int = 12) -> list[dict]:
+        """Lightweight launch history, including attempts with zero saved cards."""
+        safe_limit = max(1, min(200, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT r.scan_run_id, r.started_at, r.status, r.horizon_days,
+                       r.analysed_matches, r.forecast_cards,
+                       (SELECT COUNT(*) FROM scan_run_cards c
+                        WHERE c.scan_run_id=r.scan_run_id) AS saved_card_count
+                FROM scan_runs r
+                ORDER BY julianday(r.started_at) DESC, r.scan_run_id DESC LIMIT ?
+                """, (safe_limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def recoverable_runs(self) -> list[dict]:
         """List retained completed scans and recent interrupted scans with cards."""
         with self._connect() as conn:

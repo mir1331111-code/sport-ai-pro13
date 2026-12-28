@@ -4,7 +4,7 @@ import os
 
 APP_VERSION = "14.4.19"
 # Display-only deployment marker; deliberately excluded from model cache fingerprints.
-APP_BUILD_ID = "2026.12.28-form-audit"
+APP_BUILD_ID = "2026.12.28-form-audit-recovery"
 DATA_VERSION = 20
 
 # The favorites panel targets seven forecasts when the schedule contains them.
@@ -21,6 +21,7 @@ MIN_FAVORITE_HISTORY = 10
 # A model forecast is labelled strong at or above this event probability.
 # This display classification is separate from Value/EV/Edge/Kelly approval.
 STRONG_FORECAST_MIN_PROB = 0.65
+BEST_BOARD_MIN_ODDS = 1.50
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(_APP_DIR, "neuro.db")

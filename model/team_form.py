@@ -206,16 +206,19 @@ def build_form(rows, as_of, results=()):
     state = Form()
     aliases = defaultdict(set)
     cutoff = 0
-    for game, scores in completed_games(rows, as_of):
+    def capture_aliases():
+        for row in rows:
+            if (
+                isinstance(row, dict)
+                and isinstance(row.get("League"), str)
+                and isinstance(row.get("Div"), str)
+            ):
+                aliases[row["League"]].add(row["Div"])
+            yield row
+
+    for game, scores in completed_games(capture_aliases(), as_of):
         cutoff = game[0]
         state.update(game, scores)
-    for row in rows:
-        if (
-            isinstance(row, dict)
-            and isinstance(row.get("League"), str)
-            and isinstance(row.get("Div"), str)
-        ):
-            aliases[row["League"]].add(row["Div"])
     if cutoff and results:
         extend_archive(state, aliases, results, cutoff)
     return state, dict(aliases)

@@ -39,7 +39,8 @@ def _score(value: Any) -> int | None:
 
 
 def prepare_completed_training_rows(
-    history: dict, divisions: tuple[str, ...] | list[str],
+    history: dict, divisions: tuple[str, ...] | list[str], *,
+    copy_source_rows: bool = True,
 ) -> tuple[list[dict], dict[str, int]]:
     """Flatten only complete, dated historical results and sort globally by day.
 
@@ -76,7 +77,7 @@ def prepare_completed_training_rows(
                 if hg is None or ag is None:
                     skipped["missing_or_invalid_score"] += 1
                     continue
-                row = dict(original)
+                row = dict(original) if copy_source_rows else original
                 row["Div"] = division
                 prepared.append({
                     "home": home,
@@ -105,6 +106,7 @@ def train_engine_chronologically(
     on_progress=None,
     processed_offset: int = 0,
     total_count: int | None = None,
+    release_processed: bool = False,
 ) -> dict[str, int]:
     """Train chronologically, optionally continuing absolute progress counters."""
     if not isinstance(rows, list):
@@ -143,9 +145,13 @@ def train_engine_chronologically(
 
         processed += len(batch)
         days += 1
+        if release_processed:
+            rows[cursor:end] = [None] * len(batch)
         cursor = end
         if on_progress is not None:
             on_progress(processed_offset + processed, absolute_total)
 
+    if release_processed:
+        rows.clear()
     engine.trained_n = processed_offset + processed
     return {"trained": processed_offset + processed, "days": days, "skipped": 0}

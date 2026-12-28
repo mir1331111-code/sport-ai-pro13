@@ -8,9 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from config import DB_FILE
 from storage.sqlite_json import decode_sqlite_json, pack_sqlite_json
@@ -64,6 +65,27 @@ def _connect(db_path: str = DB_FILE) -> sqlite3.Connection:
     return connection
 
 
+def _utf8_digest(payload: str) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    for start in range(0, len(payload), 1024 * 1024):
+        chunk = payload[start:start + 1024 * 1024].encode("utf-8")
+        digest.update(chunk)
+        size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def user_dataset_metadata(dataset_key: str, *, db_path: str = DB_FILE) -> dict:
+    name = str(dataset_key or "").strip()
+    if name not in ALLOWED_DATASETS:
+        raise ValueError(f"Unsupported user dataset: {name!r}")
+    with _connect(db_path) as connection:
+        row = connection.execute(
+            "SELECT row_count, sha256, updated_at FROM user_datasets WHERE dataset_key=?", (name,)
+        ).fetchone()
+    return dict(row) if row is not None else {"row_count": 0, "sha256": "", "updated_at": ""}
+
+
 def save_user_dataset(
     dataset_key: str,
     rows: object,
@@ -88,10 +110,9 @@ def save_user_dataset(
         )
     except (TypeError, ValueError) as exc:
         raise ValueError("User dataset contains unsupported or non-finite values") from exc
-    encoded = payload.encode("utf-8")
-    if len(encoded) > MAX_DATASET_BYTES:
+    digest, size = _utf8_digest(payload)
+    if size > MAX_DATASET_BYTES:
         raise ValueError("User dataset exceeds the 75 MB storage limit")
-    digest = hashlib.sha256(encoded).hexdigest()
     updated_at = datetime.now(timezone.utc).isoformat()
 
     with _connect(db_path) as connection:
@@ -110,18 +131,15 @@ def save_user_dataset(
     return {
         "dataset_key": name,
         "row_count": len(rows),
-        "bytes": len(encoded),
+        "bytes": size,
         "sha256": digest,
         "updated_at": updated_at,
     }
 
 
-def load_user_dataset(
-    dataset_key: str,
-    *,
-    db_path: str = DB_FILE,
-) -> list[dict]:
-    """Load a saved dataset and verify its content hash."""
+def _verified_payload(
+    dataset_key: str, *, db_path: str, expected_digest: str | None = None,
+) -> tuple[str, int]:
     name = str(dataset_key or "").strip()
     if name not in ALLOWED_DATASETS:
         raise ValueError(f"Unsupported user dataset: {name!r}")
@@ -131,17 +149,76 @@ def load_user_dataset(
             (name,),
         ).fetchone()
     if row is None:
-        return []
+        if expected_digest is not None:
+            raise ValueError(f"Stored user dataset {name!r} changed since metadata was read")
+        return "[]", 0
     payload = decode_sqlite_json(row["payload_json"], max_bytes=MAX_DATASET_BYTES)
-    encoded = payload.encode("utf-8")
-    if hashlib.sha256(encoded).hexdigest() != str(row["sha256"]):
+    digest, size = _utf8_digest(payload)
+    expected_count = int(row["row_count"])
+    if size > MAX_DATASET_BYTES or digest != str(row["sha256"]):
         raise ValueError(f"Stored user dataset {name!r} failed its SHA-256 integrity check")
+    if expected_digest is not None and digest != expected_digest:
+        raise ValueError(f"Stored user dataset {name!r} changed since metadata was read")
+    return payload, expected_count
+
+
+def load_user_dataset(
+    dataset_key: str,
+    *,
+    db_path: str = DB_FILE,
+) -> list[dict]:
+    """Load a saved dataset and verify its content hash."""
+    payload, expected_count = _verified_payload(dataset_key, db_path=db_path)
     data = json.loads(payload)
-    if not isinstance(data, list) or len(data) != int(row["row_count"]):
-        raise ValueError(f"Stored user dataset {name!r} has inconsistent row metadata")
+    del payload
+    if not isinstance(data, list) or len(data) != expected_count:
+        raise ValueError(f"Stored user dataset {dataset_key!r} has inconsistent row metadata")
     if any(not isinstance(item, dict) for item in data):
-        raise ValueError(f"Stored user dataset {name!r} contains invalid rows")
+        raise ValueError(f"Stored user dataset {dataset_key!r} contains invalid rows")
     return data
+
+
+_JSON_SPACE = re.compile(r"[ \t\n\r]*")
+
+
+def iter_user_dataset(
+    dataset_key: str, *, db_path: str = DB_FILE, expected_digest: str | None = None,
+) -> Iterator[dict]:
+    """Parse a verified JSON array one row at a time.
+
+    Consumers must finish iteration before caching or publishing their computation:
+    malformed rows, trailing data and inconsistent row counts fail the iteration.
+    The digest is checked before yielding anything so metadata-payload races
+    cannot cache a new archive under an old archive's digest.
+    """
+    payload, count = _verified_payload(
+        dataset_key, db_path=db_path, expected_digest=expected_digest,
+    )
+    skip = lambda i: _JSON_SPACE.match(payload, i).end()
+    decoder = json.JSONDecoder()
+    pos = skip(0)
+    if payload[pos:pos + 1] != "[":
+        raise ValueError("Stored dataset is not a JSON array")
+    pos = skip(pos + 1)
+    rows = 0
+    if payload[pos:pos + 1] != "]":
+        while True:
+            item, pos = decoder.raw_decode(payload, pos)
+            rows += 1
+            if not isinstance(item, dict):
+                raise ValueError("Stored dataset contains invalid rows")
+            if rows > count:
+                raise ValueError("Stored dataset has inconsistent row metadata")
+            yield item
+            pos = skip(pos)
+            token = payload[pos:pos + 1]
+            if token == "]":
+                break
+            if token != ",":
+                raise ValueError("Stored dataset has invalid array syntax")
+            pos = skip(pos + 1)
+    if rows != count or skip(pos + 1) != len(payload):
+        raise ValueError("Stored dataset has inconsistent row metadata or trailing data")
 
 
 def _dataset_row_identity(dataset_key: str, row: dict) -> tuple[str, ...] | None:
@@ -220,18 +297,21 @@ def merge_user_dataset(
         existing_rows: list[dict] = []
         if stored is not None:
             stored_payload = decode_sqlite_json(stored["payload_json"], max_bytes=MAX_DATASET_BYTES)
-            encoded_old = stored_payload.encode("utf-8")
-            if hashlib.sha256(encoded_old).hexdigest() != str(stored["sha256"]):
+            digest_old, size_old = _utf8_digest(stored_payload)
+            if size_old > MAX_DATASET_BYTES or digest_old != str(stored["sha256"]):
                 connection.rollback()
                 raise ValueError(f"Stored user dataset {name!r} failed its SHA-256 integrity check")
+            expected_count = int(stored["row_count"])
+            del stored
             old_payload = json.loads(stored_payload)
-            if not isinstance(old_payload, list) or len(old_payload) != int(stored["row_count"]):
+            del stored_payload
+            if not isinstance(old_payload, list) or len(old_payload) != expected_count:
                 connection.rollback()
                 raise ValueError(f"Stored user dataset {name!r} has inconsistent row metadata")
             if any(not isinstance(row, dict) for row in old_payload):
                 connection.rollback()
                 raise ValueError(f"Stored user dataset {name!r} contains invalid rows")
-            existing_rows = [dict(row) for row in old_payload]
+            existing_rows = old_payload
 
         merged = list(existing_rows)
         by_identity: dict[tuple[str, ...], dict] = {}
@@ -304,11 +384,10 @@ def merge_user_dataset(
             merged, ensure_ascii=False, sort_keys=True,
             separators=(",", ":"), allow_nan=False,
         )
-        encoded = payload.encode("utf-8")
-        if len(encoded) > MAX_DATASET_BYTES:
+        digest, size = _utf8_digest(payload)
+        if size > MAX_DATASET_BYTES:
             connection.rollback()
             raise ValueError("Merged dataset exceeds the 75 MB storage limit")
-        digest = hashlib.sha256(encoded).hexdigest()
         updated_at = datetime.now(timezone.utc).isoformat()
         connection.execute(
             """
@@ -332,7 +411,7 @@ def merge_user_dataset(
         "duplicate_rows": duplicates,
         "conflicts": conflicts,
         "invalid_identity_rows": invalid_identity,
-        "bytes": len(encoded),
+        "bytes": size,
         "sha256": digest,
         "updated_at": updated_at,
     }

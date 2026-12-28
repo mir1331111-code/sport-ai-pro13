@@ -34,7 +34,7 @@ from data.sources import espn_matches
 from storage.scan_state import load_scan_schedule_snapshot, schedule_preview_rows
 from config import (
     APP_VERSION, DB_FILE, DEFAULT_SCAN_HORIZON_DAYS, LLM_PROVIDERS, MIN_FAVORITE_HISTORY,
-    STRONG_FORECAST_MIN_PROB,
+    STRONG_FORECAST_MIN_PROB, BEST_BOARD_MIN_ODDS,
 )
 from betting.risk import MIN_BET_ODDS
 from ui.cards import _LEAGUE_FLAGS
@@ -1986,6 +1986,7 @@ def _focus_fixtures(cards, now, refreshes=None):
             "card": original_card, "refreshed": bool(use_refresh), "kickoff": kickoff, "model": model, "quotes": quotes, "market": market,
             "forecast": forecast, "market_only": use_market, "forecast_model_weight": weight,
             "quote_age": quote_age, "provider_at": provider_at, "consensus": consensus, "provider_time_verified": valid_provider_time,
+            "fresh_quote_picks": {pick for pick in quotes if fresh_card_price(card, pick, now)},
             "model_for_audit": raw_model, "calculated_at": current_calculated, "quote_at": quote_at,
             "context_adjusted": bool(adjusted), "context_model_used": adjusted,
             "verified_forecast": verified_forecast, "selection_summary": selection_summary,
@@ -2927,10 +2928,10 @@ def _schedule_preview(cards, *, saved_only=False):
 @st.cache_resource(max_entries=1, show_spinner=False)
 def _form_history(db_path, digest, day, results):
     # The cache key changes on import, restore or local midnight.
-    from storage.user_datasets import load_user_dataset
+    from storage.user_datasets import iter_user_dataset
     from model.team_form import build_form
 
-    rows = load_user_dataset("custom_historical_match_rows", db_path=db_path)
+    rows = iter_user_dataset("custom_historical_match_rows", db_path=db_path, expected_digest=digest)
     return build_form(rows, day, results)
 
 
@@ -3075,8 +3076,24 @@ def render(matrix_n=12, *, best_only=False):
                     ]
                     _render_form_preview(pending, now, ledger_rows)
                     _schedule_preview(upcoming, saved_only=True)
+    elif best_only:
+        st.info("Пока нет текущих проверенных прогнозов для этой витрины. "
+                "Предварительные оценки без котировок доступны в разделе «Матчи».")
     else:
         _empty_dashboard(data, cards, now, ledger_rows)
+
+
+def _best_board_price_ok(fixture):
+    """Price floor only for the exact displayed outcome, never another pick."""
+    forecast = fixture.get("forecast") or {}
+    if not forecast:
+        return False
+    pick = max(forecast, key=forecast.get)
+    quote = (fixture.get("quotes") or {}).get(pick) or {}
+    price = num(quote.get("odds"))
+    return bool(price is not None and BEST_BOARD_MIN_ODDS <= price <= 100
+                and is_sstats_market_source(quote.get("source"))
+                and pick in fixture.get("fresh_quote_picks", ()))
 
 
 def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_only=False):
@@ -3126,6 +3143,10 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
         "Топ": top, TOP_MARKET_LABEL: market_top, SELECTION_LABEL: selection,
         "Value 1X2": {key: fixtures[key] for key in value_signals},
     }
+    if best_only:
+        ranked = {name: {key: item for key, item in ranked[name].items() if _best_board_price_ok(item)}
+                  for name in (agreement_label, "Топ", "Value 1X2")}
+        st.caption(f"Только проверенные свежие коэффициенты от {BEST_BOARD_MIN_ODDS:.2f} на показанный исход.")
     categories = ranked if best_only else {
         "Сегодня": today, "Завтра": tomorrow,
         "С коэффициентами": {key: fixture for key, fixture in preferred.items() if fixture["quotes"]},
