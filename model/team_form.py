@@ -51,6 +51,7 @@ class Form:
             lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         )
         self.league = defaultdict(lambda: [30, 9, 47, 37])
+        self.last_day = {}
 
     def features(self, game):
         d, division, h, a = game
@@ -83,6 +84,7 @@ class Form:
         d, division, h, a = game
         x = self.strength[division, h]
         y = self.strength[division, a]
+        self.last_day[division] = d
         hg, ag = scores
         diff = hg - ag
         win = 1 if diff > 0 else 0 if diff < 0 else 0.5
@@ -174,10 +176,12 @@ def extend_archive(state, aliases, results, cutoff):
 
     extra = []
     for identity, day, league, home, away, hg, ag in results:
-        if day.toordinal() <= cutoff or not home or not away:
+        if not home or not away:
             continue
         for division in set(aliases.get(league, ())) | {league}:
-            if division not in state.league:
+            if division not in state.league or day.toordinal() <= state.last_day.get(
+                division, cutoff
+            ):
                 continue
             match = _fixture_identity(
                 {
@@ -206,12 +210,15 @@ def build_form(rows, as_of, results=()):
     state = Form()
     aliases = defaultdict(set)
     cutoff = 0
+
     def capture_aliases():
         for row in rows:
             if (
                 isinstance(row, dict)
                 and isinstance(row.get("League"), str)
                 and isinstance(row.get("Div"), str)
+                and (stamp := _parse_match_date(row.get("Date"))) is not None
+                and stamp.toordinal() < as_of.toordinal() - 1
             ):
                 aliases[row["League"]].add(row["Div"])
             yield row
@@ -248,3 +255,22 @@ def predict_form(history, fixtures, as_of):
         for i, p in zip(features, scores):
             result[i] = dict(zip(OUTCOMES, p.tolist()))
     return result
+
+
+def seasonal_estimates(archive, fixtures, as_of):
+    """Use only the engine's completed results, ignoring every odds field."""
+    if not archive or not fixtures:
+        return [None] * len(fixtures)
+    games = [
+        (
+            kickoff.date() if kickoff else None,
+            row.get("Div"),
+            None,
+            row.get("HomeTeam"),
+            row.get("AwayTeam"),
+        )
+        for row, _, kickoff, _ in fixtures
+    ]
+    divisions = {g[1] for g in games if g[1]}
+    history = build_form((r for r in archive if r.get("Div") in divisions), as_of)
+    return predict_form(history, games, as_of)

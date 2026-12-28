@@ -2408,11 +2408,11 @@ def sstats_match_statistics(game_id, api_key: str, logs=None) -> Optional[dict]:
         return None
 
     cache_key = (
-        f"sstats_match_stats_v1_{game_id_text}_"
+        f"sstats_match_stats_v2_{game_id_text}_"
         f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
     )
     cached = cache_get(cache_key, 10 * 60)
-    if isinstance(cached, dict):
+    if isinstance(cached, dict) and str(cached.get("game_id")) == game_id_text:
         return cached
 
     try:
@@ -2443,10 +2443,10 @@ def sstats_match_statistics(game_id, api_key: str, logs=None) -> Optional[dict]:
     stats = data.get("statistics") or {}
     if not isinstance(game, dict) or not isinstance(stats, dict):
         return None
-    try:
-        status = int(game.get("status"))
-    except (TypeError, ValueError):
-        status = None
+    if str(game.get("id") or "").strip() != game_id_text:
+        return None
+    status_raw = str(game.get("status") or "").strip()
+    status = int(status_raw) if re.fullmatch(r"[0-9]{1,3}", status_raw) else None
 
     result = {
         "game_id": game_id_text,

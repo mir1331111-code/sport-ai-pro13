@@ -3559,6 +3559,14 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             fixture[0].get("Div") in TOP_FIVE_LEAGUES and fixture[2] is not None
             and timedelta(0) < fixture[2] - scan_now <= timedelta(hours=48)
         ))
+        from model.team_form import VERSION as form_version, seasonal_estimates
+        try:
+            seasonal_form = seasonal_estimates(
+                getattr(engine, "comparison_rows", None), scan_fixtures, scan_now.date(),
+            )
+        except (OSError, ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
+            logs.append(f"Дополнительная оценка формы недоступна ({type(exc).__name__}).")
+            seasonal_form = [None] * len(scan_fixtures)
         for match_idx, (r, d, kickoff_local, kickoff_time_text) in enumerate(scan_fixtures, 1):
             if match_idx == 1 or match_idx % 5 == 0:
                 update_loader(
@@ -4262,6 +4270,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 "raw_model_probabilities": raw_model_probabilities,
                 "challenger_forecast": challenger_forecast(P, lg, matrix_n=matrix_n),
                 "joint_poisson_forecast": joint_forecast,
+                "seasonal_form": seasonal_form[match_idx - 1],
+                "seasonal_form_version": form_version if seasonal_form[match_idx - 1] else None,
                 "rating_forecast": rating,
                 "rating_version": RATING_VERSION if rating else None,
                 "model_forecast_at": model_forecast_at.isoformat(),

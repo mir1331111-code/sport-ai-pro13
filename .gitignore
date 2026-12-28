@@ -23,3 +23,14 @@ __pycache__/
 .coverage
 htmlcov/
 .DS_Store
+
+# SQLite journals and local database exports
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite.gz
+*.sqlite3.gz
+*.db.gz

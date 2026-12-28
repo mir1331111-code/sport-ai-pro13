@@ -717,6 +717,39 @@ def backup_database_to_gist(
         return _backup_database_to_gist(db_path)
 
 
+def _upload_snapshot(gist_id, token, body, old_manifest, manifest):
+    """Recover a lost PATCH acknowledgement without overwriting a newer backup."""
+    for attempt in range(2):
+        body.seek(0)
+        try:
+            with requests.patch(
+                f"{GITHUB_API}/gists/{gist_id}", headers=_headers(token),
+                data=body, timeout=BACKUP_UPLOAD_TIMEOUT, stream=True,
+            ) as response:
+                if response.status_code == 200:
+                    return response.json()
+                if not 500 <= response.status_code < 600:
+                    raise RuntimeError(f"GitHub Gist backup failed: HTTP {response.status_code}")
+                failure = f"HTTP {response.status_code}"
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.JSONDecodeError) as exc:
+            failure = type(exc).__name__
+
+        # GitHub can commit the update before a gateway returns a 5xx.
+        # The caller still decrypts and integrity-checks the entire readback.
+        latest = _get_gist(gist_id, token)
+        current = _manifest_from_gist(latest, token)
+        if current == manifest:
+            return latest
+        if current != old_manifest or (current is None and any(
+            key.startswith(PART_PREFIX) for key in (latest.get("files") or {})
+        )):
+            raise ValueError("Remote backup changed during upload; remote data was preserved")
+        if attempt:
+            raise RuntimeError(f"GitHub Gist backup failed: {failure}")
+        del latest
+
+
 def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
     gist_id, token, key = _credentials()
     if not token or not key:
@@ -803,16 +836,7 @@ def _backup_database_to_gist(db_path: str | os.PathLike) -> dict[str, Any]:
                 del updates
                 body.seek(0)
                 stage = "upload"
-                with requests.patch(
-                    f"{GITHUB_API}/gists/{gist_id}",
-                    headers=_headers(token),
-                    data=body,
-                    timeout=BACKUP_UPLOAD_TIMEOUT,
-                    stream=True,
-                ) as response:
-                    if response.status_code != 200:
-                        raise RuntimeError(f"GitHub Gist backup failed: HTTP {response.status_code}")
-                    verified = response.json()
+                verified = _upload_snapshot(gist_id, token, body, old_manifest, manifest)
             stage = "verify"
             if verified.get("public") is not False:
                 raise PermissionError("GitHub Gist visibility changed; backup refused")

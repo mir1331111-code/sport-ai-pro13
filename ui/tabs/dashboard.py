@@ -25,7 +25,7 @@ from betting.gate_report import (
     render_near_misses_html, render_status_legend,
 )
 from betting.market_ranking import is_strong_model_1x2, market_forecast_summary, rank_market_forecasts
-from betting.market_consensus import QUOTE_MAX_AGE, fresh_card_price, bookmaker_lines, market_consensus
+from betting.market_consensus import QUOTE_MAX_AGE, fresh_card_price, fresh_quote, bookmaker_lines, market_consensus
 from betting.market_math import PRODUCTION_MODEL_WEIGHT, blend_probability, proportional_devig
 from data.context_data import fixture_row_key
 from data.fixture_merge import is_sstats_market_source
@@ -1982,11 +1982,16 @@ def _focus_fixtures(cards, now, refreshes=None):
                 weight = validated_weight
                 forecast = {pick: blend_probability(model[pick], market[pick], weight) for pick in picks}
                 current_calculated = max(filter(None, (current_calculated, quote_at)))
+        fresh_picks = {pick for pick in quotes if fresh_card_price(card, pick, now)}
+        expires = min((
+            (provider_at or _observed_time(card["odds_received_at_by_pick"][pick])) + QUOTE_MAX_AGE
+            for pick in fresh_picks
+        ), default=None)
         fixture = {
             "card": original_card, "refreshed": bool(use_refresh), "kickoff": kickoff, "model": model, "quotes": quotes, "market": market,
             "forecast": forecast, "market_only": use_market, "forecast_model_weight": weight,
             "quote_age": quote_age, "provider_at": provider_at, "consensus": consensus, "provider_time_verified": valid_provider_time,
-            "fresh_quote_picks": {pick for pick in quotes if fresh_card_price(card, pick, now)},
+            "fresh_quote_picks": fresh_picks, "price_expires": expires,
             "model_for_audit": raw_model, "calculated_at": current_calculated, "quote_at": quote_at,
             "context_adjusted": bool(adjusted), "context_model_used": adjusted,
             "verified_forecast": verified_forecast, "selection_summary": selection_summary,
@@ -2103,18 +2108,20 @@ def _board_rows(fixtures, value_signals, now):
         flag = _LEAGUE_FLAGS.get(card.get("div"), "")
         ai_pick = _board_ai_pick(card)
         kickoff = fixture["kickoff"].astimezone(now.tzinfo)
-        quote = fixture["quotes"].get(max(fixture["forecast"], key=fixture["forecast"].get))
+        pick = max(fixture["forecast"], key=fixture["forecast"].get)
+        fresh = fixture.get("fresh_quote_picks", ())
+        quote = fixture["quotes"].get(pick) if pick in fresh else None
         rows.append({
             "Начало": kickoff.strftime("%H:%M" if kickoff.date() == now.date() else "%d.%m %H:%M"),
             "Матч": match_name(card),
             "Прогноз": _board_favorite(fixture["forecast"]),
             "Форма": _board_favorite({OUTCOME_LABELS[k]: p for k, p in fixture["form_v1"].items()})
             if fixture.get("form_v1") else "—",
-            "Источник": {"market": "Рынок", "calibrated": "Калибровка", "rating": "Рейтинг", "paired": "Две модели",
+            "Источник": {"market": "Рынок" if len(fresh) == 3 else "Архив линии", "calibrated": "Калибровка", "rating": "Рейтинг", "paired": "Две модели",
                          "context": "Контекст", "blend": "Смесь", "base": "Модель"}[display_source(fixture)],
             "Коэф.": quote["odds"] if quote else None,
             "Линия 1X2": " / ".join(
-                f'{fixture["quotes"][pick]["odds"]:.2f}' if pick in fixture["quotes"] else "—"
+                f'{fixture["quotes"][pick]["odds"]:.2f}' if pick in fresh and pick in fixture["quotes"] else "—"
                 for pick in OUTCOME_LABELS.values()
             ),
             SELECTION_LABEL: fixture["selection_summary"] or "—",
@@ -2358,7 +2365,7 @@ def _overview_market(fixture):
     consensus = fixture.get("consensus")
     quote_age = fixture.get("quote_age")
     blend = None
-    if market and model and not fixture["market_only"] and quote_age is not None and quote_age <= QUOTE_MAX_AGE:
+    if market and model and not fixture["market_only"] and len(fixture.get("fresh_quote_picks", ())) == 3 and quote_age is not None and quote_age <= QUOTE_MAX_AGE:
         blend = fixture["forecast"] if shown_weight is not None else {
             pick: blend_probability(model[pick], market[pick]) for pick in market
         }
@@ -2546,7 +2553,9 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
     leader = max(forecast, key=forecast.get)
     picks = {"П1": "Победа хозяев", "X": "Ничья", "П2": "Победа гостей"}
     prices = fixture["quotes"]
+    fresh = fixture.get("fresh_quote_picks", ())
     kind = (
+        "Оценка по рынку · архивная линия" if fixture["market_only"] and len(fresh) != 3 else
         "Линия без маржи · отбор 75%" if fixture.get("selected_market_forecast") else
         "Проверенная линия без маржи" if fixture.get("display_source") == "market" else
         "Базовая модель и Пуассон · 50/50" if fixture.get("display_source") == "paired" else
@@ -2562,7 +2571,8 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
     featured = "".join(
         f"<article class='{'mc-leader' if pick == leader else ''}'><span>{pick} · {label}</span>"
         f"<strong>{forecast[pick]:.1%}</strong><small>"
-        + (f"Коэф. {prices[pick]['odds']:.2f}" if pick in prices else "Коэф. —") + "</small></article>"
+        + (f"Коэф. {prices[pick]['odds']:.2f}" + ("" if pick in fresh else " · архив")
+           if pick in prices else "Коэф. —") + "</small></article>"
         for pick, label in picks.items()
     )
     updated = fixture.get("calculated_at")
@@ -2587,7 +2597,7 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
     if fixture.get("model_for_audit") and fixture.get("market") and fixture.get("quote_age") is not None:
         raw = fixture["model_for_audit"]
         market = fixture["market"]
-        if fixture["quote_age"] <= QUOTE_MAX_AGE:
+        if len(fresh) == 3 and fixture["quote_age"] <= QUOTE_MAX_AGE:
             additional += (
                 f"<div class='mc-verdict'><span>{leader} · модель / рынок без маржи / итог</span>"
                 f"<b>{raw[next(k for k, v in OUTCOME_LABELS.items() if v == leader)]:.1%} / "
@@ -2604,7 +2614,8 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
         additional += f"<div class='mc-verdict'><span>Базовая модель 1X2</span><b>{base}</b></div>"
     if fixture.get("form_v1") and fixture.get("model_for_audit"):
         form_line = " · ".join(f"{OUTCOME_LABELS[k]} {fixture['form_v1'][k]:.1%}" for k in OUTCOMES)
-        additional += f"<div class='mc-verdict'><span>Форма команд · тест</span><b>{form_line}</b></div>"
+        source = "сезонная история" if fixture.get("form_source") == "seasonal" else "архив и журнал"
+        additional += f"<div class='mc-verdict'><span>Форма команд · тест · {source}</span><b>{form_line}</b></div>"
         mix = " · ".join(
             f"{OUTCOME_LABELS[k]} {(fixture['form_v1'][k] + fixture['model_for_audit'][k]) / 2:.1%}"
             for k in OUTCOMES
@@ -2737,29 +2748,44 @@ def _board_odds_identity(fixture):
 
 def _attach_visible_board_odds(fixture, snapshot, now):
     """Display a provider response without replacing the forecast or the Value inputs."""
-    if not isinstance(snapshot, dict) or fixture["quotes"]:
+    if not isinstance(snapshot, dict) or fixture.get("fresh_quote_picks"):
         return fixture
     receipt = _observed_time(snapshot.get("odds_received_at"))
-    if not receipt or not receipt <= now < fixture["kickoff"]:
+    provider = snapshot.get("odds_provider_updated_at")
+    if not receipt or not fresh_quote(receipt, now, provider) or now >= fixture["kickoff"]:
+        return fixture
+    if fixture.get("quote_at") and receipt <= fixture["quote_at"]:
         return fixture
     diagnostics = snapshot.get("one_x_two_diagnostics") or {}
     updated = {**fixture, "quote_diagnostics": diagnostics}
     if diagnostics.get("status") != "confirmed":
-        return updated
+        return fixture if fixture["quotes"] else updated
     prices = {pick: snapshot.get(pick) for pick in OUTCOME_LABELS.values()}
     books = snapshot.get("bookmaker_by_pick") or {}
-    if proportional_devig(prices, tuple(prices), bookmaker_by_pick=books) is None:
-        return updated
+    market = proportional_devig(prices, tuple(prices), bookmaker_by_pick=books)
+    if market is None:
+        return fixture if fixture["quotes"] else updated
     quotes = _dashboard_real_1x2_quotes({
         "market_odds": prices, "bookmaker_by_pick": books, "odds_source": "sstats",
     })
-    return {**updated, "quotes": {quote["pick"]: quote for quote in quotes},
-            "quote_at": receipt, "quote_age": now - receipt}
+    if len(quotes) != 3:
+        return fixture
+    stamp = _observed_time(provider) or receipt
+    # A display-only price refresh must not carry over an old market, EV or benchmark.
+    updated.update(quotes={quote["pick"]: quote for quote in quotes},
+                   quote_at=receipt, quote_age=now - stamp, provider_at=_observed_time(provider),
+                   provider_time_verified=bool(provider), fresh_quote_picks=set(prices),
+                   price_expires=stamp + QUOTE_MAX_AGE, market=market, refreshed=True,
+                   verified_quotes=None, verified_forecast=None, verified_until=None,
+                   selection_summary=None, consensus=None)
+    if fixture["market_only"]:
+        updated.update(forecast=market, calculated_at=receipt)
+    return updated
 
 
 def _lookup_visible_board_odds(fixture, now):
     identity = _board_odds_identity(fixture)
-    if not identity or fixture["quotes"]:
+    if not identity or fixture.get("fresh_quote_picks"):
         return False
     attempts = st.session_state.setdefault("mc_visible_odds_attempts", {})
     if identity in attempts and now - attempts[identity] < timedelta(minutes=15):
@@ -2952,6 +2978,22 @@ def _form_predictions(games, now, ledger_rows):
         # The independent estimate is optional. Leave the primary board usable.
         pass
     return [None] * len(games)
+
+
+def _attach_form(fixture, estimate, now):
+    from model.team_form import VERSION
+
+    card = fixture["card"]
+    if estimate:
+        fixture.update(form_v1=estimate, form_source="archive")
+        return
+    ready = _observed_time(card.get("model_forecast_at"))
+    if (card.get("seasonal_form_version") == VERSION and ready
+            and ready <= now < fixture["kickoff"] and not card.get("model_history_stale")
+            and card.get("model_support_status") == "team_supported"):
+        fallback = _valid_probabilities(card.get("seasonal_form"))
+        if fallback:
+            fixture.update(form_v1=fallback, form_source="seasonal")
 
 
 def _form_preview(now, ledger_rows=()):
@@ -3212,8 +3254,7 @@ def render(matrix_n=12, *, best_only=False):
         games = [(f["kickoff"].date(), c.get("div"), c.get("league"), c.get("home_team"), c.get("away_team"))
                  for f in fixtures.values() for c in [f["card"]]]
         for fixture, p in zip(fixtures.values(), _form_predictions(games, now, ledger_rows)):
-            if p:
-                fixture["form_v1"] = p
+            _attach_form(fixture, p, now)
         now = datetime.now(app_timezone())
         fixtures = {key: f for key, f in fixtures.items() if f["kickoff"] > now}
     if fixtures:
@@ -3303,7 +3344,7 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
         st.caption(f"Только проверенные свежие коэффициенты от {BEST_BOARD_MIN_ODDS:.2f} на показанный исход.")
     categories = ranked if best_only else {
         "Сегодня": today, "Завтра": tomorrow,
-        "С коэффициентами": {key: fixture for key, fixture in preferred.items() if fixture["quotes"]},
+        "С коэффициентами": {key: fixture for key, fixture in preferred.items() if fixture.get("fresh_quote_picks")},
         **ranked, "Все": preferred,
     }
     default = next((name for name, items in ranked.items() if items), "Топ") if best_only else (
@@ -3375,8 +3416,10 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
             signal_expiry = min((
                 visible[key]["quote_at"] + QUOTE_MAX_AGE for key in shown_signals if visible[key]["quote_at"]
             ), default=None)
+            price_expiry = min((f["price_expires"] for f in visible.values()
+                                if f.get("price_expires")), default=None)
             board_refresh_at = min(filter(None, (
-                first_visible_kickoff, selection_expires_at, refresh_quote_expires, signal_expiry,
+                price_expiry, first_visible_kickoff, selection_expires_at, refresh_quote_expires, signal_expiry,
             )), default=None)
             _render_live_match(visible[selected], ledger_rows, shown_signals.get(selected), board_refresh_at)
             if not best_only:

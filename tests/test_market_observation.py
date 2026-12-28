@@ -130,6 +130,29 @@ class MarketObservationTests(unittest.TestCase):
         res={r["family"]:r for r in report(self.db,[score,conflicting],now=later)}
         self.assertEqual(res["goals"]["settled"],0)
 
+    def test_ambiguous_provider_game_id_blocks_even_when_only_one_fixture_is_due(self):
+        other = dict(self.card, forecast_fixture_id="ind:2026-12-29:other",
+                     kickoff_utc=(self.kickoff + timedelta(days=1)).isoformat())
+        record([self.card, other], self.db, now=self.now)
+        fetch = Mock()
+        self.assertEqual(settle_stat_observations(
+            self.db, "test", now=self.kickoff + timedelta(hours=4), fetch=fetch), 0)
+        fetch.assert_not_called()
+
+    def test_unchecked_games_precede_retries_and_early_settlement_is_excluded(self):
+        other = dict(self.card, forecast_fixture_id="ind:2026-12-28:other", sstats_game_id="456")
+        record([self.card], self.db, now=self.now)
+        aft = self.kickoff + timedelta(hours=3)
+        fetch = Mock(return_value=None)
+        settle_stat_observations(self.db, "test", now=aft, fetch=fetch, limit=1)
+        record([other], self.db, now=self.now)
+        settle_stat_observations(self.db, "test", now=aft+timedelta(hours=7), fetch=fetch, limit=1)
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], ["123", "456"])
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE market_observations SET actual=10, settled_at=kickoff_at WHERE family='corners'")
+        corners = next(r for r in report(self.db, [], now=aft) if r["family"]=="corners")
+        self.assertEqual(corners["settled"], 0)
+
     def test_scan_records_nonbetting_observations(self):
         result=record_scan_forecasts([self.card],db_path=self.db,now=self.now,scan_run_id="regular")
         self.assertEqual(result["research_market_recorded"],5)

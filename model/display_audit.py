@@ -67,6 +67,8 @@ def _snapshot(fixture, now):
     data = {"source": display_source(fixture), "variants": variants, "scan": card.get("scan_run_id"),
             "model_at": model_at.isoformat() if model_at else None,
             "ai_model": card.get("deep_analysis_model") if "ai" in variants else None}
+    if "form_v1" in variants:
+        data["form_source"] = fixture.get("form_source", "archive")
     # ROI uses exactly one dated bookmaker triplet, shared by every forecast.
     receipt, updated = fixture.get("quote_at"), fixture.get("provider_at")
     if updated and receipt and fresh_quote(receipt, now, updated) and fixture.get("verified_quotes"):

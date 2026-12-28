@@ -56,7 +56,8 @@ class TeamFormTest(unittest.TestCase):
             "settled_at": "2026-12-27T02:00:00Z",
             "probabilities": {"H": 0.5, "D": 0.3, "A": 0.2},
         }
-        archive = self.rows[1:]
+        # A newer game in a different division must not hide this verified result.
+        archive = self.rows[1:] + [dict(self.rows[0], Div="D2", League="Other")]
 
         def score(item):
             results = tuple(recent_results([item], now))

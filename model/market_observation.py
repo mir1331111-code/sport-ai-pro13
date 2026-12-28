@@ -1,6 +1,6 @@
 """Prospective non-betting audit of independently modelled football events.
 
-Freeze one observation per fixture, kickoff, family and audit version. The
+Freeze the first kickoff and observation per fixture, family and audit version. The
 recommendation ledger and virtual portfolio are deliberately not involved.
 """
 from __future__ import annotations
@@ -213,7 +213,10 @@ def settle_stat_observations(db_path, api_key, *, now=None, limit=4, fetch=None)
     if clock.utcoffset() is None:
         raise ValueError("now must be timezone aware")
     due = defaultdict(list)
+    identities = defaultdict(set)
     for row in _rows(db_path):
+        if row["game_id"]:
+            identities[row["game_id"]].add((row["fixture_id"], row["kickoff_at"]))
         checked, kickoff = _stamp(row["checked_at"]), _stamp(row["kickoff_at"])
         if (row["family"] in ("corners", "cards") and row["actual"] is None
                 and row["game_id"] and kickoff and clock - timedelta(days=14) <= kickoff <= clock - timedelta(hours=2,minutes=15)
@@ -221,7 +224,12 @@ def settle_stat_observations(db_path, api_key, *, now=None, limit=4, fetch=None)
             due[row["game_id"]].append(row)
     result = 0
     eligible = [(game_id,rows) for game_id,rows in due.items()
-                if len({(r["fixture_id"], r["kickoff_at"]) for r in rows}) == 1]
+                if len(identities[game_id]) == 1]
+    # Never let repeatedly missing data consume the entire request budget.
+    eligible.sort(key=lambda pair: min(
+        (_stamp(r["checked_at"]) or datetime.min.replace(tzinfo=timezone.utc))
+        for r in pair[1]
+    ))
     for game_id, rows in eligible[:min(int(limit), 4)]:
         try:
             stats = fetch(game_id, api_key)
@@ -284,7 +292,9 @@ def report(db_path, forecast_rows, *, now=None):
                   "paired_model_brier":[],"paired_market_brier":[]} for f in FAMILIES}
     for r in _rows(db_path):
         recorded, kickoff = _stamp(r["recorded_at"]), _stamp(r["kickoff_at"])
-        if not (recorded and kickoff and recorded < kickoff and recorded <= clock):
+        ready = _stamp(r["model_at"])
+        if not (ready and recorded and kickoff and ready <= recorded < kickoff and recorded <= clock
+                and r["family"] in groups and .5 <= r["probability"] < 1):
             continue
         g = groups[r["family"]]
         g["observed"] += 1
@@ -293,7 +303,7 @@ def report(db_path, forecast_rows, *, now=None):
         g["strict"] += strict
         res = results.get((r["fixture_id"],r["kickoff_at"]))
         stat_time = _stamp(r["settled_at"])
-        if r["family"] in ("corners", "cards") and (stat_time is None or stat_time > clock):
+        if r["family"] in ("corners", "cards") and not (stat_time and kickoff < stat_time <= clock):
             hit = None
         else:
             hit = _hit(r,res)
