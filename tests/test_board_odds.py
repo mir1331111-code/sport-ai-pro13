@@ -179,3 +179,48 @@ class LiveBoardTests(TestCase):
             board._fetch([(str(i), self.kickoff) for i in range(10)], "test", lambda: self.now)
             self.assertEqual(fetch.call_count, 5)
             self.assertEqual(board.blocked_until, self.now + timedelta(minutes=5))
+
+    def test_exact_fallback_event_with_fresh_provider_time_only(self):
+        key = board_odds.identity(dict(self.card, sstats_event_id="ab12CD34"), self.kickoff)
+        for minutes in (3, 34):
+            price = dict(self.snapshot, odds_provider_updated_at=(self.now - timedelta(minutes=minutes)).isoformat())
+            board = board_odds.PriceBoard()
+            with (patch.object(sstats, "sstats_odds_fixture", return_value={"odds_received_at": self.now.isoformat()}),
+                  patch.object(sstats, "sstats_timed_1x2", return_value=(price, "confirmed")) as fallback):
+                board.start([key], "test", self.now, 300, clock=lambda: self.now)
+                fallback.assert_called_once_with("ab12CD34", "test")
+                result = board.read([key], self.now)[0][key]
+                self.assertEqual(bool(result.get("_dated_fallback")), minutes == 3)
+                self.assertEqual("П1" in result, minutes == 3)
+                if minutes == 3:
+                    self.assertFalse(board.read([key], self.now + timedelta(minutes=28))[0])
+
+    def test_no_fallback_for_rate_limit_or_existing_prices(self):
+        key = board_odds.identity(dict(self.card, sstats_event_id="ab12CD34"), self.kickoff)
+        for success in [True, False]:
+            def fetch(game, api_key, logs, **kwargs):
+                if success:
+                    return self.snapshot
+                logs.append("SStats Odds: HTTP 429")
+            board = board_odds.PriceBoard()
+            with (patch.object(sstats, "sstats_odds_fixture", side_effect=fetch),
+                  patch.object(sstats, "sstats_timed_1x2") as fallback):
+                board.start([key], "test", self.now, 300, clock=lambda: self.now)
+                fallback.assert_not_called()
+
+    def test_other_lines_in_each_market_tab(self):
+        from streamlit.testing.v1 import AppTest
+        app = AppTest.from_string("""
+import streamlit as st
+from ui.tabs.dashboard import _render_market_navigation
+_render_market_navigation(st.session_state.cards, st.session_state.clock, best_only=False)
+""")
+        app.session_state["cards"] = [board_odds.display_card(self.card, self.snapshot, self.now, self.kickoff)]
+        app.session_state["clock"] = self.now
+        app.run()
+        for family in ("btts", "goals", "handicap", "corners", "cards"):
+            app.button_group(key="mc_match_market").set_value(family).run()
+            app.toggle(key=f"mc_all_prices_{family}").set_value(True).run()
+            self.assertFalse(app.exception, family)
+            self.assertEqual(len(app.dataframe[0].value), 2)
+            self.assertEqual(set(app.dataframe[0].value["Букмекер"]), {"Book"})

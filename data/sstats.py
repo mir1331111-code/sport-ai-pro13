@@ -3317,6 +3317,7 @@ def sstats_timed_1x2(event_id, api_key: str, *, reference_lines=()) -> tuple[dic
     cached = cache_get(cache_key, 300)
     try:
         if not isinstance(cached, dict):
+            _pace_odds_request()
             response = _sstats_request(
                 "Ls/GameOdds", key, params={"id": event_id}, timeout=(3, 5), session=_timed_odds_session,
             )
@@ -3340,13 +3341,17 @@ _detail_lock = Lock()
 _next_detail = 0.0
 
 
-def _detail_request(game_id, key, timeout):
+def _pace_odds_request():
     global _next_detail
     with _detail_lock:
         delay = _next_detail - time.monotonic()
         if delay > 0:
             time.sleep(delay)
         _next_detail = time.monotonic() + 0.4
+
+
+def _detail_request(game_id, key, timeout):
+    _pace_odds_request()
     return _sstats_request(
         f"Odds/{game_id}", key, params={"opening": "false"}, timeout=timeout,
         session=_timed_odds_session,
@@ -3378,12 +3383,15 @@ def sstats_odds_fixture(game_id, api_key: str, logs=None, *, timeout=(5, 25)) ->
         else:
             payload = response.json()
             data = _sstats_unwrap(payload)
-            if (data is None and isinstance(payload, dict) and "data" in payload
-                    and (payload.get("count") == 0 or str(payload.get("status")).casefold() == "success")):
+            # Nullable properties can be omitted from the SStats envelope.
+            if (data is None and isinstance(payload, dict) and str(payload.get("count")) in {"0", "None"}
+                    and (str(payload.get("count")) == "0"
+                         or str(payload.get("status")).casefold() in {"success", "ok"})):
                 data = []
             if not isinstance(data, list):
                 if logs is not None:
-                    logs.append(f"⚠️ SStats Odds/{game_id}: InvalidPayload")
+                    reason = "EmptyResponse" if data is None else "InvalidPayload"
+                    logs.append(f"⚠️ SStats Odds/{game_id}: {reason}")
                 return None
         result = _sstats_parse_markets(data)
         result["odds_received_at"] = datetime.now(timezone.utc).isoformat()

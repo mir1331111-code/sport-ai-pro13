@@ -2819,14 +2819,20 @@ def _board_prices(cards, now, *, watch=True):
     if watch:
         _watch_prices(board, revision, current)
     status = "Обновляем коэффициенты" if running else "Коэффициенты SStats"
-    status += f" · проверено {len(snapshots)} из {len(keys)}"
+    checked = len(snapshots) + sum(errors.values())
+    status += f" · проверено {min(checked, len(keys))} из {len(keys)}"
     if upcoming > len(keys):
         status += f" · без однозначного ID {upcoming - len(keys)}"
     empty = sum(not snap.get("bookmaker_by_pick") for snap in snapshots.values())
     if empty:
         status += f" · без подтверждённых цен {empty}"
+    fallback = sum(bool(snap.get("_dated_fallback")) for snap in snapshots.values())
+    if fallback:
+        status += f" · из резервного запроса 1X2 {fallback}"
     if errors:
-        status += " · ошибки загрузки " + ", ".join(f"{k} ({v})" for k, v in errors.items())
+        messages = {"EmptyResponse": "в ответе нет данных", "InvalidPayload": "неизвестный формат",
+                    "ValueError": "ответ отклонён", "Timeout": "тайм-аут", "ConnectionError": "нет связи"}
+        status += " · " + ", ".join(f"{messages.get(k, k)} ({v})" for k, v in errors.items())
     if block:
         status += f" · пауза ({block})"
     views = []
@@ -3260,6 +3266,20 @@ def _render_market_navigation(cards, now, *, best_only):
         else:
             st.html(all_market_candidates_html(events[:DASHBOARD_FORECAST_VISIBLE_LIMIT]))
     else:
+        if st.toggle("Все коэффициенты рынка, включая другие линии", key=f"mc_all_prices_{family}"):
+            lines, counts = _live_lines(cards, now)
+            rows = [
+                {"Начало": kickoff.strftime("%d.%m %H:%M"), "Матч": match, **quote, "Лига": league}
+                for kickoff, match, league, quotes in sorted(lines.values(), key=lambda row: row[0])
+                for quote in quotes if quote["Рынок"] == MARKET_TABS[family]
+            ]
+            st.caption(f"Матчей с ценами {counts[family]} · исходов {len(rows)} · полное время матча")
+            if rows:
+                st.dataframe(rows, hide_index=True, width="stretch",
+                             column_config={"Коэф.": st.column_config.NumberColumn(format="%.2f")})
+            else:
+                st.info("У букмекеров пока нет свежей подтверждённой линии на этот рынок.")
+            return True
         st.caption("Предматчевые оценки модели по всему горизонту скана. "
                    "Вероятность не является измеренной точностью. — означает, что свежей точной котировки нет. "
                    "Это аналитика, не рекомендации к ставке.")

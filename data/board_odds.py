@@ -25,7 +25,8 @@ BLOCKS = ("HTTP 401", "HTTP 403", "HTTP 429")
 def identity(card, kickoff):
     game = str(card.get("sstats_game_id") or "").strip()
     if kickoff and game.isascii() and game.isdecimal() and game.strip("0"):
-        return game, kickoff
+        event = str(card.get("sstats_event_id") or "").strip()
+        return game, kickoff, event if re.fullmatch(r"[a-zA-Z0-9]{8}", event) else None
     return None
 
 
@@ -83,12 +84,14 @@ class PriceBoard:
             if not due:
                 return
             self.running = True
+        event_counts = Counter(k[2] for k in keys if k[2])
+        events = {k: k[2] for k in due if k[2] and event_counts[k[2]] == 1}
         if len(keys) == 1:
-            self._fetch(due, api_key, clock)
+            self._fetch(due, api_key, clock, events)
         else:
-            Thread(target=self._fetch, args=(due, api_key, clock), daemon=True, name="market-prices").start()
+            Thread(target=self._fetch, args=(due, api_key, clock, events), daemon=True, name="market-prices").start()
 
-    def _fetch(self, due, api_key, clock):
+    def _fetch(self, due, api_key, clock, events=None):
         failures = 0
         try:
             for key in due:
@@ -98,6 +101,21 @@ class PriceBoard:
                 snapshot = sstats.sstats_odds_fixture(key[0], api_key, logs, timeout=(3, 5))
                 now = clock()
                 block = next((code for code in BLOCKS if any(code in line for line in logs)), None)
+                # Use the dated endpoint only for a missing detailed line.
+                # Never stamp a secondary market with a different response time.
+                event = (events or {}).get(key)
+                if (event and not block and now < key[1]
+                        and not (snapshot or {}).get("bookmaker_by_pick")
+                        and (snapshot is not None or any(
+                            token in line for line in logs for token in ("InvalidPayload", "EmptyResponse")
+                        ))):
+                    timed, status = sstats.sstats_timed_1x2(event, api_key)
+                    now = clock()
+                    if status in BLOCKS:
+                        block = status
+                    elif (timed and status == "confirmed" and timed.get("odds_provider_updated_at")
+                          and fresh_quote(timed.get("odds_received_at"), now, timed["odds_provider_updated_at"])):
+                        snapshot = {**timed, "_dated_fallback": True}
                 with self.lock:
                     self.revision += 1
                     if block:
@@ -111,12 +129,15 @@ class PriceBoard:
                         self.errors.pop(key, None)
                         self.snapshots[key] = snapshot
                         receipt = datetime.fromisoformat(str(snapshot["odds_received_at"]).replace("Z", "+00:00"))
-                        self.retry_at[key] = receipt + timedelta(minutes=22)
+                        updated = snapshot.get("odds_provider_updated_at")
+                        if updated:
+                            receipt = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
+                        self.retry_at[key] = max(now + timedelta(minutes=5), receipt + timedelta(minutes=22))
                     else:
                         # Only network failures justify stopping unrelated games.
                         # A run of unsupported fixtures is common in small leagues.
                         message = logs[-1] if logs else ""
-                        code = re.search(r"HTTP [0-9]{3}\b|Timeout|ConnectionError|InvalidPayload|ValueError", message)
+                        code = re.search(r"HTTP [0-9]{3}\b|Timeout|ConnectionError|InvalidPayload|EmptyResponse|ValueError", message)
                         reason = code[0] if code else "нет ответа"
                         self.errors[key] = reason
                         self.retry_at[key] = now + timedelta(minutes=10)
@@ -133,7 +154,9 @@ class PriceBoard:
     def read(self, keys, now):
         with self.lock:
             current = {key: self.snapshots[key] for key in keys
-                       if key in self.snapshots and fresh_quote(self.snapshots[key]["odds_received_at"], now)}
+                       if key[1] > now and key in self.snapshots and fresh_quote(
+                           self.snapshots[key]["odds_received_at"], now, self.snapshots[key].get("odds_provider_updated_at")
+                       )}
             errors = Counter(self.errors[key] for key in keys if key in self.errors)
             return current, self.revision, self.running, self.block, errors
 
