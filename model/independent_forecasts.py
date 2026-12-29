@@ -972,6 +972,12 @@ def record_scan_forecasts(
                 except Exception:
                     # Calibration audit failures never break raw forecast persistence.
                     stats["learning_errors"] += 1
+    if not legacy_clock:
+        try:
+            from model.selection_journal import record as record_selection
+            stats["consensus_decisions"] = record_selection(ledger, cards, timezone_name=timezone_name)
+        except (sqlite3.Error, TypeError, ValueError, KeyError, ArithmeticError):
+            stats["consensus_errors"] = 1
     # Research-only observations, distinct from recommendation/portfolio rows.
     # This optional audit must never invalidate the primary scan snapshots.
     try:

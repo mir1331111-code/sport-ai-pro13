@@ -4751,6 +4751,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 f"Пуассон +{tracked['joint_poisson_recorded']}, "
                 f"рейтинг команд +{tracked['rating_recorded']}, "
                 f"теневой ансамбль +{tracked.get('selective_ensemble_recorded', 0)}, "
+                f"отбор 1X2 +{tracked.get('consensus_decisions', 0)} "
+                f"(ошибок {tracked.get('consensus_errors', 0)}), "
                 f"рынки +{tracked['market_recorded']}, "
                 f"наблюдения других рынков +{tracked.get('research_market_recorded', 0)}, "
                 f"ошибок независимой проверки {tracked.get('research_market_errors', 0)}, "

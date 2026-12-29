@@ -86,6 +86,16 @@ CREATE TABLE IF NOT EXISTS forecasts (
 CREATE INDEX IF NOT EXISTS idx_forecasts_fixture ON forecasts(fixture_id);
 CREATE INDEX IF NOT EXISTS idx_forecasts_forecast_at ON forecasts(forecast_at);
 CREATE INDEX IF NOT EXISTS idx_forecasts_result ON forecasts(result);
+CREATE TABLE IF NOT EXISTS consensus_trials (
+ version TEXT NOT NULL,
+ fixture_id TEXT NOT NULL,
+ forecast_key TEXT NOT NULL REFERENCES forecasts(forecast_key) ON DELETE CASCADE,
+ kickoff_at TEXT NOT NULL,
+ stage TEXT NOT NULL CHECK(stage IN ('opening','decision')),
+ recorded_at TEXT NOT NULL CHECK(recorded_at < kickoff_at),
+ payload TEXT NOT NULL,
+ PRIMARY KEY(version,fixture_id,stage)
+);
 CREATE TABLE IF NOT EXISTS board_forecasts (
  id INTEGER PRIMARY KEY,
  fixture_id TEXT NOT NULL,

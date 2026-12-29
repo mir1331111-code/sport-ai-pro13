@@ -73,6 +73,21 @@ The command writes JSON, Markdown, P1/X/P2 reliability SVGs and a fail-closed
 paired-market methodology and promotion gates. Market comparison is diagnostic-only unless
 bookmaker capture and kickoff timestamps are verified as timezone-aware and pre-kickoff.
 
+## Prospective 1X2 selection
+
+**Матчи → Отбор 1X2** shows an experimental paper comparison. The first valid observation during the last 24 hours before kickoff freezes a decision even if it is a pass. The scanner and dashboard share the same SQLite journal and cannot reprice that decision. The trial runs when scans finish or the app receives prices while the dashboard is open. It does not place bets, authorize Value picks or replace the original forecast.
+
+* Every decision uses the original verified prediction and a full price triplet from one named bookmaker. At least two distinct bookmakers must supply comparable lines. Prices must have been received within 30 minutes. Provider update times are checked when present.
+* Only results settled before 00:00 UTC on the decision day are used to calibrate the draw probability and the conditional home win probability. Competition IDs separate leagues with identical names. Sparse league estimates shrink toward the global residual for similar matches.
+* The candidate combines 40% calibrated probabilities with 60% median no-vig market probabilities. Selection requires at least 65%, agreement of the calibrated model and a majority of books with the consensus favourite, and a maximum spread of 12 percentage points. A drop of at least two percentage points supported by a majority of common bookmakers blocks selection. Movement uses an earlier observation outside the 24-hour window and at least ten minutes between receipts. Missing movement stays unknown.
+* ROI uses one hypothetical unit per settled prediction and the exact saved price for each method's own outcome. The dashboard separates the prospective sample, the all-match baseline, and a read-only replay of earlier snapshots. The archive is exploratory. High hit rates alone do not establish profitability.
+
+Run the chronological replay against a local SQLite database or a compressed backup, with a split by decision time.
+
+```sh
+python -m scripts.replay_consensus /path/to/backup.sqlite.gz --split 2026-12-22 --timezone Asia/Tashkent
+```
+
 ## Runtime ledger diagnostics
 
 The ledger stores the time each main, AI or market forecast was ready and the time SStats quotes were received when available. The live AI comparison uses forecasts with verified pre-match timing. Older, unverified records remain in the archive.

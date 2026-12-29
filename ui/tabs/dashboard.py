@@ -39,6 +39,8 @@ from config import (
 )
 from betting.risk import MIN_BET_ODDS
 from ui.cards import _LEAGUE_FLAGS
+from ui import selection_report
+from model import selection_journal
 from model.forecast_ledger import ForecastLedger
 from model.error_learner import POOLED_CALIBRATION_METHOD
 from model.forecast_quality import (
@@ -3244,9 +3246,11 @@ def scanner_prices(cards):
     _render_lines(views, datetime.now(app_timezone()))
 
 
-def _render_market_navigation(cards, now, *, best_only):
+def _render_market_navigation(cards, now, *, best_only, trials=None, ledger=None, ledger_rows=()):
     groups = _secondary_market_groups(cards, now, best_only=best_only)
-    tabs = MARKET_TABS if best_only else {**MARKET_TABS, "lines": "Все линии"}
+    tabs = MARKET_TABS if best_only else {
+        "winner": MARKET_TABS["winner"], "trial": "Отбор 1X2", **MARKET_TABS, "lines": "Все линии",
+    }
     family = st.segmented_control(
         "Рынок", tuple(tabs), default="winner", required=True,
         key="mc_best_market" if best_only else "mc_match_market",
@@ -3254,6 +3258,17 @@ def _render_market_navigation(cards, now, *, best_only):
     )
     if family == "winner":
         return False
+    if family == "trial":
+        if trials is None:
+            st.warning("Новый журнал отбора временно недоступен.")
+        else:
+            selection_report.render(trials, now)
+            if ledger:
+                try:
+                    selection_report.historical_report(ledger, ledger_rows, trials)
+                except (sqlite3.Error, TypeError, ValueError, KeyError, ArithmeticError):
+                    st.warning("Архивные коэффициенты временно недоступны.")
+        return True
     if family == "lines":
         _render_lines(cards, now)
         return True
@@ -3366,9 +3381,19 @@ def render(matrix_n=12, *, best_only=False):
     st.html(Path(__file__).with_name("dashboard_overview.css"))
     title = "Лучшие прогнозы" if best_only else "Матчи и прогнозы"
     st.html(f"<header class='mc-dashboard-title'><h1>{title}</h1></header>")
+    trials = None
+    if ledger and ledger_rows:
+        try:
+            selection_journal.record(ledger, views, rows=ledger_rows, updates=updates)
+            now = datetime.now(app_timezone())
+            if not best_only:
+                trials = selection_journal.decisions(ledger, ledger_rows, now=now)
+        except (sqlite3.Error, TypeError, ValueError, KeyError, ArithmeticError):
+            st.warning("Проверка отбора 1X2 временно недоступна. Базовые прогнозы сохранены.")
     if not best_only:
         st.html(_overview_metrics(ledger_rows, now))
         if ledger and ledger_rows:
+            selection_report.baseline_summary(ledger_rows, now)
             _show_board_accuracy(ledger, now)
     _render_other_market_audit(cards, ledger_rows, now, best_only=best_only)
     scan_failure = data.get("scan_failure")
@@ -3379,7 +3404,8 @@ def render(matrix_n=12, *, best_only=False):
             st.caption(f"Показаны данные от {previous.astimezone(now.tzinfo):%d.%m.%Y %H:%M %Z}")
     if price_status:
         st.caption(price_status)
-    if _render_market_navigation(cards if best_only else views, now, best_only=best_only):
+    if _render_market_navigation(cards if best_only else views, now, best_only=best_only,
+                                 trials=trials, ledger=ledger, ledger_rows=ledger_rows):
         return
     if fixtures:
         games = [(f["kickoff"].date(), c.get("div"), c.get("league"), c.get("home_team"), c.get("away_team"))

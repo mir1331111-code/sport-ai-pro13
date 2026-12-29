@@ -1,0 +1,142 @@
+"""The experimental selection is deliberately separate from actionable recommendations."""
+import streamlit as st
+
+from config import BEST_BOARD_MIN_ODDS
+from model.consensus_selection import MIN_PROBABILITY, favorite, scores
+from model.forecast_quality import verified_results
+
+PICKS = {"H": "П1", "D": "X", "A": "П2"}
+REASONS = {"selected": "Отобран", "probability": "Ниже 65%", "spread": "Разброс цен",
+           "agreement": "Нет согласия", "movement": "Линия против"}
+METHODS = {"base": "Базовая модель", "calibrated": "После калибровки",
+           "market": "Букмекеры без маржи", "blend": "Новый расчёт"}
+
+
+def baseline_summary(rows, now):
+    verified = list(verified_results(rows, now=now))
+    strong = [r for r in verified if max(r["probabilities"].values()) >= MIN_PROBABILITY]
+    if strong:
+        hits = sum(favorite(r["probabilities"]) == r["result"] for r in strong)
+        st.caption(f"Уверенность базовой модели от {MIN_PROBABILITY:.0%} · верно {hits} из {len(strong)} "
+                   f"({hits / len(strong):.1%}) · охват {len(strong) / len(verified):.1%} завершённых матчей. "
+                   "Включены прогнозы без коэффициентов.")
+
+
+def _price(row):
+    return row["odds"][row["pick"]]
+
+
+def _match(row, now):
+    p = row["pick"]
+    movement = row["movement"]
+    return {
+        "Начало": row["kickoff"].astimezone(now.tzinfo).strftime("%d.%m %H:%M"),
+        "Матч": row["match"], "Отбор": REASONS[row["reason"]], "Исход": PICKS[p],
+        "Вероятность": row["blend"][p], "Коэф. при записи": _price(row),
+        "Букмекеры за": f"{row['votes']} из {row['books']}",
+        "Движение": f"{movement['delta'][p] * 100:+.1f} п.п." if movement else "—",
+        "База": row["base"][p], "Рынок": row["market"][p], "Ничья": row["blend"]["D"],
+        "Букмекер": row["bookmaker"], "Лига": row["league"],
+        "Записано": row["recorded"].astimezone(now.tzinfo).strftime("%d.%m %H:%M"),
+        "FT": PICKS.get(row["result"], "—"),
+        "Итог, ед.": ((_price(row) if row["result"] == p else 0) - 1) if row["result"] else None,
+    }
+
+
+def _comparison(entries):
+    settled = [e for e in entries if e["result"]]
+    if not settled:
+        st.info("Результатов FT пока нет. После завершения матчей здесь появятся точность и доходность.")
+        return
+    selected = [e for e in settled if e["reason"] == "selected"]
+    priced = [e for e in selected if _price(e) >= BEST_BOARD_MIN_ODDS]
+    strong = [e for e in settled if max(e["base"].values()) >= MIN_PROBABILITY]
+    rows = []
+    for group, items, methods in (
+        ("Вся проверка", settled, METHODS),
+        ("Отобранные", selected, ("base", "market", "blend")),
+        ("База от 65%", strong, ("base",)),
+        (f"Отбор от {BEST_BOARD_MIN_ODDS:.2f}", priced, ("blend",)),
+    ):
+        for name in methods:
+            m = scores(items, name)
+            if m["n"]:
+                rows.append({"Матчи": group, "Метод": METHODS[name], "Верно": f"{m['hits']}/{m['n']}",
+                             "Точность": m["accuracy"], "ROI": m["roi"], "Итог, ед.": m["units"],
+                             "Brier": m["brier"], "Brier ничьей": m["draw_brier"], "Log Loss": m["log_loss"]})
+    st.caption(f"Отбор прошли {len(selected)} из {len(settled)} завершённых матчей "
+               f"({len(selected)/len(settled):.1%}). С коэффициентом от {BEST_BOARD_MIN_ODDS:.2f} · {len(priced)}.")
+    st.dataframe(rows, hide_index=True, width="stretch", column_config={
+        **{k: st.column_config.NumberColumn(format="percent") for k in ("Точность", "ROI")},
+        **{k: st.column_config.NumberColumn(format="%.4f") for k in ("Brier", "Brier ничьей", "Log Loss")},
+        "Итог, ед.": st.column_config.NumberColumn(format="%.2f"),
+    })
+    st.caption("Каждый метод выбирает свой самый вероятный исход по одной и той же линии в момент записи. "
+               "ROI рассчитан при одной условной единице на матч. Чем меньше Brier и Log Loss, тем точнее вероятности.")
+
+
+def render(entries, now):
+    active = [r for r in entries if r["kickoff"] > now]
+    chosen = [r for r in active if r["reason"] == "selected"]
+    completed = [r for r in entries if r["result"]]
+    performance = scores((r for r in completed if r["reason"] == "selected"), "blend")
+    st.subheader("Отбор 1X2 · проверка на новых матчах")
+    st.caption("Первое решение за 24 часа до начала фиксируется один раз. Коэффициенты указаны на момент записи. "
+               "Отбор не добавляет ставки в портфель.")
+    left, middle, right = st.columns(3)
+    left.metric("Отобрано на ближайшие сутки", f"{len(chosen)} из {len(active)}")
+    n = performance["n"]
+    middle.metric("Точность отбора", f"{performance['accuracy']:.1%} · {performance['hits']}/{n}" if n else "—")
+    right.metric("Расчётный ROI отбора", f"{performance['roi']:+.1%}" if n else "—")
+    group = st.radio("Показать", ("Отобранные", "Все решения", "Завершённые"), horizontal=True,
+                     key="trial_filter", label_visibility="collapsed")
+    items = {"Отобранные": chosen, "Все решения": active, "Завершённые": completed[::-1]}[group]
+    if items:
+        st.dataframe([_match(r, now) for r in items], hide_index=True, width="stretch",
+                     column_config={
+                         **{k: st.column_config.NumberColumn(format="percent")
+                            for k in ("Вероятность", "База", "Рынок", "Ничья")},
+                         "Коэф. при записи": st.column_config.NumberColumn(format="%.2f"),
+                         "Итог, ед.": st.column_config.NumberColumn(format="%.2f"),
+                     })
+    elif group == "Отобранные":
+        st.info("Пока нет подходящих матчей. Причины пропуска видны в списке «Все решения».")
+    elif group == "Все решения":
+        st.info("Ждём матчи с базовым прогнозом и свежей линией минимум двух букмекеров.")
+    st.markdown("**Сравнение на одних и тех же матчах**")
+    _comparison(entries)
+    with st.expander("Как работает отбор"):
+        st.write("Модель отдельно оценивает ничью и вероятность победы хозяев при игре без ничьей. "
+                 "Поправки для турнира учитывают только подтверждённые результаты до начала суток по UTC. "
+                 "При малой выборке сильнее влияет общая статистика.")
+        st.write("Итоговая вероятность складывается из 40% откалиброванной модели и 60% медианной оценки "
+                 "букмекеров без маржи. Для отбора нужны вероятность от 65%, согласие модели и большинства "
+                 "букмекеров и разброс вероятностей до 12 процентных пунктов.")
+        st.write("Движение сравнивается по одним и тем же букмекерам на двух снимках с интервалом от 10 минут. "
+                 "Падение вероятности на 2 процентных пункта и более при поддержке большинства исключает матч. "
+                 "Прочерк означает, что сравнимой ранней линии нет. Время получения цены может отличаться "
+                 "от времени её изменения букмекером.")
+
+
+def historical_report(ledger, rows, entries):
+    from model.consensus_selection import BASE, replay
+
+    if not entries:
+        return
+    stop = min(e["recorded"] for e in entries)
+    panel = st.expander("Архив до запуска · проверка на прошлых матчах",
+                        key="trial_archive", on_change="rerun")
+    if panel.open:
+        with panel:
+            raw = ledger.market_snapshot_rows(model_version=BASE)
+            past = [r for r in replay(rows, raw, now=stop) if r["result"] and r["kickoff"] < stop]
+            if not past:
+                st.caption("Пока нет архивных матчей с подходящими линиями.")
+                return
+            first = min(r["recorded"] for r in past)
+            st.caption(f"Пересчёт по датам с {first:%d.%m.%Y} до {stop:%d.%m.%Y %H:%M} UTC. "
+                       f"Матчей с двумя сравнимыми снимками {sum(bool(r['movement']) for r in past)}. "
+                       f"Время обновления поставщика известно для {sum(bool(r['provider']) for r in past)} "
+                       f"из {len(past)} матчей. Для остальных проверено время получения. "
+                       "В статистику новых прогнозов этот пересчёт не входит.")
+            _comparison(past)
