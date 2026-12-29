@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, time, timezone
 from functools import lru_cache
 import json
-from pathlib import Path
+from model.assets import load_bytes
 
 import numpy as np
 
@@ -111,9 +111,9 @@ def _blend(model: dict, market: dict, weight: float = PRODUCTION_MODEL_WEIGHT) -
 @lru_cache(maxsize=1)
 def _archived_calibration() -> dict:
     """Load the historical fit only for the engine on which its inputs were generated."""
-    path = Path(__file__).with_name('calibration_archive_1x2.json')
+    filename = 'calibration_archive_1x2.json'
     try:
-        archive = json.loads(path.read_text(encoding='utf-8'))
+        archive = json.loads(load_bytes(filename))
         if archive['engine_sha256'] != _holdout_code_hash():
             return {}
         return {

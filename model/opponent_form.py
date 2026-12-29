@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from datetime import date, timedelta
 from functools import lru_cache
 from itertools import groupby
-from pathlib import Path
+from model.assets import load_bytes
 
 from data.team_names import normalize_team
 from model.forecast_ledger import OUTCOMES
@@ -87,7 +87,7 @@ def adjusted_form_probabilities(probabilities, gap, weight):
 @lru_cache(maxsize=1)
 def _archive():
     try:
-        asset = json.loads(Path(__file__).with_name("opponent_form_archive.json").read_text(encoding="utf-8"))
+        asset = json.loads(load_bytes("opponent_form_archive.json"))
         if asset["version"] == VERSION:
             return asset
     except (OSError, KeyError, TypeError, ValueError):

@@ -2,7 +2,7 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-from data import sstats
+from data import sstats, sstats_context, sstats_results
 
 
 class _Response:
@@ -831,8 +831,8 @@ class SStatsTests(unittest.TestCase):
 
     @patch.object(sstats, "_sstats_request")
     @patch.object(sstats, "_sstats_timezone", return_value=(None, 2))
-    @patch.object(sstats, "cache_put")
-    @patch.object(sstats, "cache_get", return_value=None)
+    @patch.object(sstats_results, "cache_put")
+    @patch.object(sstats_results, "cache_get", return_value=None)
     def test_legacy_match_id_resolution_requires_exact_unique_match(
         self, _cache_get, _cache_put, _timezone, request_mock
     ):
@@ -855,8 +855,8 @@ class SStatsTests(unittest.TestCase):
 
     @patch.object(sstats, "_sstats_request")
     @patch.object(sstats, "_sstats_timezone", return_value=(None, 2))
-    @patch.object(sstats, "cache_put")
-    @patch.object(sstats, "cache_get", return_value=None)
+    @patch.object(sstats_results, "cache_put")
+    @patch.object(sstats_results, "cache_get", return_value=None)
     def test_legacy_match_id_resolution_rejects_ambiguous_matches(
         self, _cache_get, _cache_put, _timezone, request_mock
     ):
@@ -887,8 +887,8 @@ class SStatsTests(unittest.TestCase):
             }],
         }
         with (
-            patch.object(sstats, "cache_get", return_value=None),
-            patch.object(sstats, "cache_put") as cache_write,
+            patch.object(sstats_results, "cache_get", return_value=None),
+            patch.object(sstats_results, "cache_put") as cache_write,
             patch.object(sstats, "_sstats_timezone", return_value=(None, 2)),
             patch.object(sstats, "_sstats_request", return_value=_Response(200, payload)) as request_mock,
         ):
@@ -940,8 +940,8 @@ class SStatsTests(unittest.TestCase):
             cache[key] = value
 
         with (
-            patch.object(sstats, "cache_get", side_effect=cache_get),
-            patch.object(sstats, "cache_put", side_effect=cache_put),
+            patch.object(sstats_results, "cache_get", side_effect=cache_get),
+            patch.object(sstats_results, "cache_put", side_effect=cache_put),
             patch.object(sstats, "_sstats_timezone", return_value=(None, 2)),
             patch.object(
                 sstats, "_sstats_request", return_value=_Response(200, payload),
@@ -969,8 +969,8 @@ class SStatsTests(unittest.TestCase):
         page_one = [dict(base, id=index) for index in range(1, 1001)]
         page_two = [dict(base, id=1001), dict(base, id=1002, date="2026-11-02T22:00:00Z")]
         with (
-            patch.object(sstats, "cache_get", return_value=None),
-            patch.object(sstats, "cache_put"),
+            patch.object(sstats_results, "cache_get", return_value=None),
+            patch.object(sstats_results, "cache_put"),
             patch.object(sstats, "_sstats_timezone", return_value=(datetime(2026, 11, 3, tzinfo=tz), 5)),
             patch.object(sstats, "_sstats_request", side_effect=[_Response(200, page_one), _Response(200, page_two)]) as request,
         ):
@@ -1002,8 +1002,8 @@ class SStatsTests(unittest.TestCase):
             "awayResult": 1,
         }
         with (
-            patch.object(sstats, "cache_get", return_value=None),
-            patch.object(sstats, "cache_put"),
+            patch.object(sstats_results, "cache_get", return_value=None),
+            patch.object(sstats_results, "cache_put"),
             patch.object(sstats, "_sstats_timezone", return_value=(None, 2)),
             patch.object(
                 sstats, "_sstats_request",
@@ -1016,8 +1016,8 @@ class SStatsTests(unittest.TestCase):
 
         finished = dict(base, status=8)
         with (
-            patch.object(sstats, "cache_get", return_value=None),
-            patch.object(sstats, "cache_put"),
+            patch.object(sstats_results, "cache_get", return_value=None),
+            patch.object(sstats_results, "cache_put"),
             patch.object(sstats, "_sstats_timezone", return_value=(None, 2)),
             patch.object(
                 sstats, "_sstats_request",
@@ -1031,8 +1031,8 @@ class SStatsTests(unittest.TestCase):
             ))
 
     @patch.object(sstats, "_sstats_request")
-    @patch.object(sstats, "cache_put")
-    @patch.object(sstats, "cache_get", return_value=None)
+    @patch.object(sstats_results, "cache_put")
+    @patch.object(sstats_results, "cache_get", return_value=None)
     def test_final_match_statistics_returns_corners_and_all_cards(
         self, _cache_get, cache_write, request_mock
     ):
@@ -1058,8 +1058,8 @@ class SStatsTests(unittest.TestCase):
         cache_write.assert_called_once()
 
     @patch.object(sstats, "_sstats_request")
-    @patch.object(sstats, "cache_put")
-    @patch.object(sstats, "cache_get", return_value=None)
+    @patch.object(sstats_results, "cache_put")
+    @patch.object(sstats_results, "cache_get", return_value=None)
     def test_live_or_extra_time_match_is_not_marked_final(
         self, _cache_get, cache_write, request_mock
     ):
@@ -1076,8 +1076,8 @@ class SStatsTests(unittest.TestCase):
         cache_write.assert_not_called()
 
     @patch.object(sstats, "_sstats_request")
-    @patch.object(sstats, "cache_put")
-    @patch.object(sstats, "cache_get", return_value=None)
+    @patch.object(sstats_results, "cache_put")
+    @patch.object(sstats_results, "cache_get", return_value=None)
     def test_missing_stat_fields_are_not_treated_as_zero(
         self, _cache_get, cache_write, request_mock
     ):
@@ -1098,8 +1098,8 @@ class SStatsTests(unittest.TestCase):
         cache_write.assert_called_once()
 
     @patch.object(sstats, "_sstats_request")
-    @patch.object(sstats, "cache_put")
-    @patch.object(sstats, "cache_get", return_value=None)
+    @patch.object(sstats_context, "cache_put")
+    @patch.object(sstats_context, "cache_get", return_value=None)
     def test_context_enrichment_uses_sstats_ids_for_injuries_lineups_and_referee(
         self, _cache_get, _cache_put, request_mock
     ):
@@ -1173,7 +1173,7 @@ class SStatsTests(unittest.TestCase):
         self.assertFalse(_sstats_context_injuries_confirmed({"status": "success"}))
         self.assertFalse(_sstats_context_injuries_confirmed(None))
 
-    @patch.object(sstats, "_sstats_context_cache_get")
+    @patch.object(sstats_context, "_sstats_context_cache_get")
     def test_unlinked_fixtures_do_not_consume_lineup_budget(self, context_get):
         from datetime import datetime, timezone
 

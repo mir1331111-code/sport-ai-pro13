@@ -32,6 +32,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: requirements.txt
+      - name: Enforce 1500 lines per Python file
+        run: python scripts/check_size.py
+      - name: Fetch pinned model assets and verify checksums
+        run: python -m model.assets
       - name: Install runtime dependencies
         run: |
           python -m pip install --upgrade pip

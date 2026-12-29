@@ -16,6 +16,16 @@ LLM requests are sent directly from the app host to the endpoint shown for the s
 
 Keys entered in the sidebar are saved separately in `.neuro_secrets.json` with owner-only file permissions on the app host. They are not written into `neuro_local.json`, synced through the portfolio Gist, or included in downloaded backups; `.gitignore` excludes the local secret file. If the host uses an ephemeral filesystem or the app is redeployed/restarted, use the host's environment variables or Streamlit Secrets for durable configuration. Re-enter UI-only keys once after upgrading if the earlier version already removed them from portfolio state.
 
+### Лицензия и проверка сборки
+
+Код распространяется по [MIT](LICENSE). Для внешних данных и API действуют условия их поставщиков.
+
+CI проверяет каждый отслеживаемый файл Python, включая тесты. Лимит составляет 1 500 строк с учётом комментариев и пустых строк. Локально проверка запускается командой `python scripts/check_size.py` после `git add`.
+
+Четыре готовые модели и архива доступны в [GitHub Releases](https://github.com/mir1331111-code/sport-ai-pro13/releases/tag/weights-2026-12-29). После клонирования запустите `python -m model.assets` из корня проекта. Загрузчик проверяет SHA-256 по [манифесту](model/SHA256SUMS) и сохраняет файлы в `.model-cache/`. На запущенном сервере модели также загружаются по первому обращению. Для автономного запуска заранее заполните кэш. При несовпадении хеша файл отклоняется.
+
+Для повторного обучения модели формы см. [инструкцию](docs/TEAM_FORM.md). Команда `python -m scripts.train_team_form` требует локального архива матчей и CatBoost. Остальные три файла восстанавливаются из релиза. При обновлении создавайте новый тег с проверенными JSON и SHA256SUMS, меняйте TAG в `model/assets.py` и манифест в одном коммите. Старые релизы нужны для воспроизведения прежних запусков.
+
 ### Deployment
 
 See [DEPLOYMENT.md](DEPLOYMENT.md) for the Streamlit Community Cloud setup, `App.py` entrypoint, and SStats key setup.

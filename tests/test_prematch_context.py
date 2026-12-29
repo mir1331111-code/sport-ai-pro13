@@ -35,7 +35,7 @@ def ls_lineup(side, players, **changes):
 
 
 class PrematchContextTests(unittest.TestCase):
-    @patch("data.sstats._sstats_context_cache_get")
+    @patch("data.sstats_context._sstats_context_cache_get")
     def test_priority_fixture_uses_expected_lineups_two_days_before_kickoff(self, get):
         kickoff = NOW + timedelta(hours=36)
         major = dict(ROW, kickoff_utc=kickoff.isoformat(), date_iso=kickoff.date().isoformat())
@@ -50,7 +50,7 @@ class PrematchContextTests(unittest.TestCase):
         self.assertTrue(saved["predicted_lineup"]["home"]["starting_xi"])
         self.assertFalse(assess_context_quality(saved)["lineup_confirmed"])
 
-    @patch("data.sstats._sstats_context_cache_get")
+    @patch("data.sstats_context._sstats_context_cache_get")
     def test_both_lineup_shapes_and_direct_event_id_survive_game_info_error(self, get):
         def fake(endpoint, _key, _params, **kwargs):
             if endpoint == "Ls/GameInfo":
@@ -88,7 +88,7 @@ class PrematchContextTests(unittest.TestCase):
         self.assertEqual(len(dossier["sstats_context"]["expected_lineup"]["home"]["players"]), 11)
         self.assertFalse(dossier["source_status"]["starting_xi_both_teams_confirmed"])
 
-    @patch("data.sstats._sstats_context_cache_get")
+    @patch("data.sstats_context._sstats_context_cache_get")
     def test_kickoff_and_provider_timestamps(self, get):
         def fake(endpoint, *_args, **_kwargs):
             if endpoint == "Ls/GamePredictedLineups":
@@ -110,7 +110,7 @@ class PrematchContextTests(unittest.TestCase):
         self.assertEqual(started, {})
         get.assert_not_called()
 
-    @patch("data.sstats._sstats_context_cache_get")
+    @patch("data.sstats_context._sstats_context_cache_get")
     def test_numeric_details_supply_xi_without_flashscore_link(self, get):
         roster = [
             {"teamId": team, "playerName": f"{team} Player {i}", "startXI": i < 11}

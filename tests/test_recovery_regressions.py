@@ -159,7 +159,7 @@ class RecoveryRegressions(unittest.TestCase):
             patch.object(scanner.user_datasets, "user_dataset_metadata", return_value={"row_count": 188652}),
             patch.object(scanner.user_datasets, "load_user_dataset", side_effect=AssertionError("unexpected archive load")) as load,
             patch.object(scanner.maintenance, "scan_lock") as lock,
-            patch.object(scanner, "load_scan_schedule_snapshot", return_value=None),
+            patch("ui.tabs.scan_controls.load_scan_schedule_snapshot", return_value=None),
             patch.object(scanner, "_run_scan") as run,
         ):
             lock.acquire.return_value = False

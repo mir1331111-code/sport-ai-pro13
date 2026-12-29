@@ -34,3 +34,6 @@ htmlcov/
 *.sqlite.gz
 *.sqlite3.gz
 *.db.gz
+
+/.model-cache/
+/model/*.json

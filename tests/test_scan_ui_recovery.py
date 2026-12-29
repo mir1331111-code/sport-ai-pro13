@@ -272,6 +272,9 @@ class ScanUIRecoveryTests(unittest.TestCase):
                 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
             with (
                 patch.object(scanner, "DB_FILE", db_path),
+                patch("ui.tabs.scan_controls.DB_FILE", db_path),
+                patch("ui.tabs.scan_controls.datetime", wraps=datetime) as controls_clock,
+                patch("ui.tabs.scan_helpers.datetime", controls_clock),
                 patch.object(sqlite_store, "DB_FILE", db_path),
                 patch.object(scanner, "datetime", wraps=datetime) as clock,
                 patch.object(scanner, "app_timezone", return_value=now.tzinfo),
@@ -282,6 +285,7 @@ class ScanUIRecoveryTests(unittest.TestCase):
                 patch.object(scanner.usage, "set_local_data", return_value=True),
             ):
                 clock.now.return_value = now
+                controls_clock.now.return_value = now
                 app.run()
                 self.assertFalse(app.exception)
                 self.assertTrue(any("Расписание · сегодня 1" in item.label for item in app.expander))
@@ -324,7 +328,8 @@ class ScanUIRecoveryTests(unittest.TestCase):
         )
         app.session_state["data"] = {"cards": previous, "scan_meta": {"status": "completed"}}
         app.session_state["_scanner_autostart_next"] = True
-        with patch("ui.tabs.scanner.ScanLedger") as ledger, \
+        with patch("ui.tabs.scan_controls.ScanLedger") as ledger, \
+                patch("ui.tabs.scanner.ScanLedger", ledger), \
                 patch("ui.tabs.scanner.usage.set_local_data", return_value=True):
             ledger.return_value.runs.return_value = []
             ledger.return_value.start_run.side_effect = RuntimeError("internal provider details")

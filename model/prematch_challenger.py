@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from functools import lru_cache
 import json
-from pathlib import Path
+from model.assets import load_bytes
 
 import numpy as np
 
@@ -30,8 +30,8 @@ FEATURES = (*BASE_FEATURES, "lambda_home", "lambda_away", *STATE_FEATURES)
 @lru_cache(maxsize=1)
 def _load_asset() -> dict:
     try:
-        path = Path(__file__).with_name("prematch_challenger_1x2.json")
-        asset = json.loads(path.read_text(encoding="utf-8"))
+        filename = "prematch_challenger_1x2.json"
+        asset = json.loads(load_bytes(filename))
         if (
             asset["version"] != VERSION or asset["engine_sha256"] != _holdout_code_hash()
             or asset["base_model_version"] != BASE_MODEL_VERSION

@@ -5,7 +5,7 @@ import math
 from collections import defaultdict
 from datetime import date
 from functools import lru_cache
-from pathlib import Path
+from model.assets import load_bytes
 
 import numpy as np
 
@@ -128,7 +128,7 @@ def completed_games(rows, as_of=None):
 
 @lru_cache(maxsize=1)
 def _asset():
-    asset = json.loads(Path(__file__).with_name("team_form_1x2.json").read_text())
+    asset = json.loads(load_bytes("team_form_1x2.json"))
     if (
         asset["version"] != VERSION
         or tuple(asset["features"]) != FEATURES

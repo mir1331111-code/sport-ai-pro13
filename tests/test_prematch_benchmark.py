@@ -139,7 +139,7 @@ class PrematchBenchmarkTests(unittest.TestCase):
         games.append({"id": 77, "status": 8, "homeResult": 4, "awayResult": 0,
                       "homeTeam": {"name": "Scan home 13"}, "awayTeam": {"name": "Away"}})
         with (
-            patch("data.sstats._sstats_completed_games_for_day", return_value=games) as request,
+            patch("data.sstats_results._sstats_completed_games_for_day", return_value=games) as request,
             patch("data.scores.find_match_score") as public_lookup,
             patch("data.sstats.sstats_game_result") as individual_sstats,
         ):
