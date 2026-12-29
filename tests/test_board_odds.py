@@ -1,7 +1,7 @@
 import copy
 from datetime import datetime, timedelta, timezone
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from data import board_odds, sstats
 from ui.tabs import dashboard
@@ -150,3 +150,32 @@ class LiveBoardTests(TestCase):
             ticks = iter([self.now, self.kickoff])
             board._fetch([self.key], "test", lambda: next(ticks))
             self.assertFalse(board.snapshots)
+
+    def test_missing_resource_and_explicit_empty_do_not_stop_later_games(self):
+        board = board_odds.PriceBoard()
+        keys = [(str(i), self.kickoff) for i in range(10)]
+        responses = [Mock(status_code=404) for _ in range(6)]
+        responses.extend([Mock(status_code=204), Mock(status_code=200), Mock(status_code=500), Mock(status_code=200)])
+        responses[7].json.return_value = {"status": "success", "data": None, "count": 0}
+        responses[-1].json.return_value = {"data": [market("Both Teams Score", {"Yes": 1.8, "No": 2})]}
+        with (patch.object(sstats, "cache_get", return_value=None),
+              patch.object(sstats, "cache_put"),
+              patch.object(sstats, "_detail_request", side_effect=responses),
+              patch.object(sstats, "datetime", wraps=datetime) as clock):
+            clock.now.return_value = self.now
+            board._fetch(keys, "test", lambda: self.now)
+        fresh, _, _, block, errors = board.read(keys, self.now)
+        self.assertIsNone(block)
+        self.assertEqual(len(fresh), 9)
+        self.assertEqual(errors, {"HTTP 500": 1})
+        self.assertEqual(fresh[keys[-1]]["btts_market_odds"]["BTTS Да"], 1.8)
+        self.assertFalse(fresh[keys[0]]["bookmaker_by_pick"])
+
+    def test_consecutive_timeouts_pause_requests(self):
+        board = board_odds.PriceBoard()
+        def timeout(game, key, logs, **kwargs):
+            logs.append("SStats Odds: ReadTimeout")
+        with patch.object(sstats, "sstats_odds_fixture", side_effect=timeout) as fetch:
+            board._fetch([(str(i), self.kickoff) for i in range(10)], "test", lambda: self.now)
+            self.assertEqual(fetch.call_count, 5)
+            self.assertEqual(board.blocked_until, self.now + timedelta(minutes=5))

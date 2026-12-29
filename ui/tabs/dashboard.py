@@ -2826,7 +2826,7 @@ def _board_prices(cards, now, *, watch=True):
     if empty:
         status += f" · без подтверждённых цен {empty}"
     if errors:
-        status += f" · ошибок загрузки {errors}"
+        status += " · ошибки загрузки " + ", ".join(f"{k} ({v})" for k, v in errors.items())
     if block:
         status += f" · пауза ({block})"
     views = []

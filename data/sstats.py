@@ -3367,14 +3367,24 @@ def sstats_odds_fixture(game_id, api_key: str, logs=None, *, timeout=(5, 25)) ->
         return cached if isinstance(cached, dict) else None
     try:
         response = _detail_request(game_id, key, timeout)
-        if response.status_code != 200:
+        if response.status_code in (204, 404):
+            # A missing /Odds resource is local to this game. It says
+            # nothing about the next game or the account's access.
+            data = []
+        elif response.status_code != 200:
             if logs is not None:
                 logs.append(f"⚠️ SStats Odds/{game_id}: HTTP {response.status_code}")
             return None
-        payload = response.json() or {}
-        data = _sstats_unwrap(payload)
-        if not isinstance(data, list):
-            return None
+        else:
+            payload = response.json()
+            data = _sstats_unwrap(payload)
+            if (data is None and isinstance(payload, dict) and "data" in payload
+                    and (payload.get("count") == 0 or str(payload.get("status")).casefold() == "success")):
+                data = []
+            if not isinstance(data, list):
+                if logs is not None:
+                    logs.append(f"⚠️ SStats Odds/{game_id}: InvalidPayload")
+                return None
         result = _sstats_parse_markets(data)
         result["odds_received_at"] = datetime.now(timezone.utc).isoformat()
         result["market_names"] = sorted({

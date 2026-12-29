@@ -1,7 +1,9 @@
 """Read-only, per-account refresh of pre-match SStats display prices."""
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
+import re
 from threading import Lock, Thread
 
 from betting.market_consensus import fresh_quote
@@ -62,7 +64,7 @@ class PriceBoard:
         self.block = None
         self.retry_at = {}
         self.snapshots = {}
-        self.errors = set()
+        self.errors = {}
         self.revision = 0
 
     def start(self, keys, api_key, now, limit, *, clock=_utcnow):
@@ -76,7 +78,7 @@ class PriceBoard:
                 if key[1] <= now:
                     self.retry_at.pop(key)
                     self.snapshots.pop(key, None)
-                    self.errors.discard(key)
+                    self.errors.pop(key, None)
             due = [key for key in keys if key[1] > now and self.retry_at.get(key, now) <= now][:limit]
             if not due:
                 return
@@ -106,14 +108,19 @@ class PriceBoard:
                         continue
                     if isinstance(snapshot, dict) and fresh_quote(snapshot.get("odds_received_at"), now):
                         failures = 0
-                        self.errors.discard(key)
+                        self.errors.pop(key, None)
                         self.snapshots[key] = snapshot
                         receipt = datetime.fromisoformat(str(snapshot["odds_received_at"]).replace("Z", "+00:00"))
                         self.retry_at[key] = receipt + timedelta(minutes=22)
                     else:
-                        failures += 1
-                        self.errors.add(key)
-                        self.retry_at[key] = now + timedelta(minutes=5)
+                        # Only network failures justify stopping unrelated games.
+                        # A run of unsupported fixtures is common in small leagues.
+                        message = logs[-1] if logs else ""
+                        code = re.search(r"HTTP [0-9]{3}\b|Timeout|ConnectionError|InvalidPayload|ValueError", message)
+                        reason = code[0] if code else "нет ответа"
+                        self.errors[key] = reason
+                        self.retry_at[key] = now + timedelta(minutes=10)
+                        failures = failures + 1 if reason in {"Timeout", "ConnectionError"} else 0
                         if failures >= 5:
                             self.block = "ошибки загрузки"
                             self.blocked_until = now + timedelta(minutes=5)
@@ -127,7 +134,8 @@ class PriceBoard:
         with self.lock:
             current = {key: self.snapshots[key] for key in keys
                        if key in self.snapshots and fresh_quote(self.snapshots[key]["odds_received_at"], now)}
-            return current, self.revision, self.running, self.block, len(self.errors.intersection(keys))
+            errors = Counter(self.errors[key] for key in keys if key in self.errors)
+            return current, self.revision, self.running, self.block, errors
 
 
 def display_card(card, snapshot, now, kickoff):
