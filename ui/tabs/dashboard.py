@@ -27,6 +27,7 @@ from betting.gate_report import (
 from betting.market_ranking import is_strong_model_1x2, market_forecast_summary, rank_market_forecasts
 from betting.market_consensus import QUOTE_MAX_AGE, fresh_card_price, fresh_quote, bookmaker_lines, market_consensus
 from betting.market_math import PRODUCTION_MODEL_WEIGHT, blend_probability, proportional_devig
+from data import board_odds
 from data.context_data import fixture_row_key
 from data.fixture_merge import is_sstats_market_source
 from data.fixture_time import app_timezone, fixture_kickoff_local
@@ -1277,6 +1278,7 @@ def _dashboard_market_quotes(card, family):
         return []
     fields = {
         "winner": ("market_odds", "odds_source"),
+        "handicap": ("asian_handicap_market_odds", "asian_handicap_odds_source"),
         "goals": ("total_market_odds", "total_odds_source"),
         "btts": ("btts_market_odds", "btts_odds_source"),
         "corners": ("stat_market_odds", "extra_market_source"),
@@ -1983,6 +1985,10 @@ def _focus_fixtures(cards, now, refreshes=None):
                 forecast = {pick: blend_probability(model[pick], market[pick], weight) for pick in picks}
                 current_calculated = max(filter(None, (current_calculated, quote_at)))
         fresh_picks = {pick for pick in quotes if fresh_card_price(card, pick, now)}
+        if (not market or len(fresh_picks) != 3 or
+                len({(card.get("odds_received_at_by_pick") or {}).get(p) for p in picks}) != 1 or
+                not .85 <= sum(1 / q["odds"] for q in quotes.values()) <= 1.35):
+            fresh_picks = set()
         expires = min((
             (provider_at or _observed_time(card["odds_received_at_by_pick"][pick])) + QUOTE_MAX_AGE
             for pick in fresh_picks
@@ -2120,6 +2126,8 @@ def _board_rows(fixtures, value_signals, now):
             "Источник": {"market": "Рынок" if len(fresh) == 3 else "Архив линии", "calibrated": "Калибровка", "rating": "Рейтинг", "paired": "Две модели",
                          "context": "Контекст", "blend": "Смесь", "base": "Модель"}[display_source(fixture)],
             "Коэф.": quote["odds"] if quote else None,
+            "Букмекер": quote["bookmaker"] if quote else "—",
+            "Получено": _quote_time(fixture.get("quote_at"), now) if quote else "—",
             "Линия 1X2": " / ".join(
                 f'{fixture["quotes"][pick]["odds"]:.2f}' if pick in fresh and pick in fixture["quotes"] else "—"
                 for pick in OUTCOME_LABELS.values()
@@ -2134,7 +2142,7 @@ def _board_rows(fixtures, value_signals, now):
     return rows
 
 
-def _select_board_match(fixtures, value_signals, now, *, quotes_first=False):
+def _select_board_match(fixtures, value_signals, now):
     keys = list(fixtures)
     previous = st.session_state.get("mc_selected_fixture")
     default_row = keys.index(previous) if previous in fixtures else 0
@@ -2153,8 +2161,8 @@ def _select_board_match(fixtures, value_signals, now, *, quotes_first=False):
         selection_mode="single-row-required",
         selection_default={"selection": {"rows": [default_row]}},
         alt="Расписание и прогнозы. Выберите строку, чтобы открыть карточку матча.",
-        column_order=("Начало", "Матч", "Прогноз", "Форма", "Источник", "Коэф.", "Исход Value", "Value", "Прогноз ИИ", "Линия 1X2", "Лига")
-        if quotes_first else ("Начало", "Матч", "Прогноз", "Форма", "Источник", "Коэф.", "Исход Value", "Value", "Прогноз ИИ", "Лига"),
+        column_order=("Начало", "Матч", "Прогноз", "Коэф.", "Линия 1X2", "Форма", "Источник",
+                      "Букмекер", "Получено", "Исход Value", "Value", "Прогноз ИИ", "Лига"),
         column_config={
             "Начало": st.column_config.TextColumn(width=72),
             "Источник": st.column_config.TextColumn(width=85),
@@ -2705,8 +2713,6 @@ def _render_live_match(fixture, ledger_rows, value_signal, board_refresh_at):
     kickoff = fixture["kickoff"]
     if kickoff <= now or (board_refresh_at is not None and board_refresh_at < now):
         st.rerun()
-    if _lookup_visible_board_odds(fixture, now):
-        st.rerun()
     card = fixture["card"]
     key = fixture_row_key(card.get("home_team"), card.get("away_team"), card.get("date_iso"))
     if all(key):
@@ -2741,14 +2747,9 @@ def _market_refresh_state():
     return Lock(), {}
 
 
-def _board_odds_identity(fixture):
-    game_id = str(fixture["card"].get("sstats_game_id") or "")
-    return (game_id, fixture["kickoff"]) if game_id.isdecimal() and game_id != "0" else None
-
-
 def _attach_visible_board_odds(fixture, snapshot, now):
     """Display a provider response without replacing the forecast or the Value inputs."""
-    if not isinstance(snapshot, dict) or fixture.get("fresh_quote_picks"):
+    if not isinstance(snapshot, dict) or (fixture.get("fresh_quote_picks") and fixture.get("verified_forecast")):
         return fixture
     receipt = _observed_time(snapshot.get("odds_received_at"))
     provider = snapshot.get("odds_provider_updated_at")
@@ -2763,7 +2764,7 @@ def _attach_visible_board_odds(fixture, snapshot, now):
     prices = {pick: snapshot.get(pick) for pick in OUTCOME_LABELS.values()}
     books = snapshot.get("bookmaker_by_pick") or {}
     market = proportional_devig(prices, tuple(prices), bookmaker_by_pick=books)
-    if market is None:
+    if market is None or not .85 <= sum(1 / float(v) for v in prices.values()) <= 1.35:
         return fixture if fixture["quotes"] else updated
     quotes = _dashboard_real_1x2_quotes({
         "market_odds": prices, "bookmaker_by_pick": books, "odds_source": "sstats",
@@ -2783,41 +2784,78 @@ def _attach_visible_board_odds(fixture, snapshot, now):
     return updated
 
 
-def _lookup_visible_board_odds(fixture, now):
-    identity = _board_odds_identity(fixture)
-    if not identity or fixture.get("fresh_quote_picks"):
-        return False
-    attempts = st.session_state.setdefault("mc_visible_odds_attempts", {})
-    if identity in attempts and now - attempts[identity] < timedelta(minutes=15):
-        return False
-    from data.sstats import sstats_odds_fixture
-    from ui.tabs.scanner import _runtime_secret
+@st.cache_resource(max_entries=16, ttl=6 * 3600)
+def _price_board(account_digest):
+    return board_odds.PriceBoard()
 
+
+@st.fragment(run_every="20s")
+def _watch_prices(board, revision, rendered_at):
+    # Publish partial batches without rerunning the whole dashboard on every request.
+    now = datetime.now(app_timezone())
+    with board.lock:
+        changed = board.revision != revision
+    if (changed and now - rendered_at >= timedelta(seconds=10)) or now - rendered_at >= timedelta(minutes=2):
+        st.rerun()
+
+
+def _board_prices(cards, now, *, watch=True):
+    from ui.tabs.scanner import _runtime_secret, _runtime_int
+
+    keys, upcoming = board_odds.schedule(cards, now)
+    if not keys:
+        return cards, {}, ("Нет ID SStats для получения коэффициентов." if upcoming else "")
     api_key = _runtime_secret("sstats_api_key_input", "SSTATS_API_KEY", "sstats_api_key")
     if not api_key:
-        return False
-    lock, states = _market_refresh_state()
-    if not lock.acquire(blocking=False):
-        return False
-    try:
-        budget = states.setdefault(sha256(api_key.encode()).hexdigest(), {"attempts": {}, "context_attempts": {}})
-        if budget.get("next_detail_at", now) > now:
-            return False
-        budget["next_detail_at"] = now + timedelta(seconds=30)
-        attempts[identity] = now
-    finally:
-        lock.release()
+        return cards, {}, "Обновление коэффициентов отключено. Подключите SStats в настройках."
+    limit = _runtime_int("sstats_board_max", "SSTATS_BOARD_MAX", default=300)
+    if not limit:
+        return cards, {}, "Автообновление коэффициентов отключено в настройках."
+    board = _price_board(sha256(api_key.encode()).hexdigest())
+    if not st.session_state.get("_scan_in_progress"):
+        board.start(keys, api_key, now, limit, clock=lambda: datetime.now(now.tzinfo))
+    current = datetime.now(now.tzinfo)
+    snapshots, revision, running, block, errors = board.read(keys, current)
+    if watch:
+        _watch_prices(board, revision, current)
+    status = "Обновляем коэффициенты" if running else "Коэффициенты SStats"
+    status += f" · проверено {len(snapshots)} из {len(keys)}"
+    if upcoming > len(keys):
+        status += f" · без однозначного ID {upcoming - len(keys)}"
+    empty = sum(not snap.get("bookmaker_by_pick") for snap in snapshots.values())
+    if empty:
+        status += f" · без подтверждённых цен {empty}"
+    if errors:
+        status += f" · ошибок загрузки {errors}"
+    if block:
+        status += f" · пауза ({block})"
+    views = []
+    for card in cards:
+        kickoff = fixture_kickoff_local(card)
+        key = board_odds.identity(card, kickoff)
+        views.append(board_odds.display_card(card, snapshots.get(key), current, kickoff))
+    return views, snapshots, status
 
-    logs = []
-    snapshot = sstats_odds_fixture(identity[0], api_key, logs, timeout=(3, 5))
-    if any(code in entry for entry in logs for code in PROVIDER_BLOCKS):
-        with lock:
-            budget["next_detail_at"] = datetime.now(app_timezone()) + timedelta(minutes=30)
-    verified = _attach_visible_board_odds(fixture, snapshot, datetime.now(app_timezone()))
-    if verified is fixture:
-        return False
-    st.session_state.setdefault("mc_visible_odds", {})[identity] = snapshot
-    return True
+
+def _apply_board_prices(fixtures, views, snapshots, now):
+    # Preserve the forecast inputs. Only newly covered market-only matches
+    # need to enter the fixture list for the first time.
+    extra = []
+    for view in views:
+        key = _dashboard_fixture_identity(view)
+        fixture = fixtures.get(key)
+        if not fixture:
+            if view.get("_display_1x2"):
+                extra.append(view)
+            continue
+        identity = board_odds.identity(fixture["card"], fixture["kickoff"])
+        if identity != board_odds.identity(view, fixture_kickoff_local(view)):
+            continue
+        updated = _attach_visible_board_odds(fixture, snapshots.get(identity), now)
+        fixtures[key] = {**updated, "price_card": view}
+    for key, fixture in _focus_fixtures(extra, now).items():
+        fixtures[key] = {**fixture, "refreshed": True}
+    return dict(sorted(fixtures.items(), key=lambda item: item[1]["kickoff"]))
 
 
 @st.fragment(run_every="5m")
@@ -3064,7 +3102,7 @@ def _empty_dashboard(data, cards, now, ledger_rows=()):
 def _render_match_other_markets(fixture, now):
     """Show independent secondary-model estimates in the analyst view only."""
     from model.market_observation import LABELS, observations
-    card = fixture.get("card") or {}
+    card = fixture.get("price_card") or fixture.get("card") or {}
     estimates = observations(card, recorded_at=now)
     with st.expander("Другие события этого матча · модельные оценки"):
         if not estimates:
@@ -3075,7 +3113,7 @@ def _render_match_other_markets(fixture, now):
             family, pick, probability, odds = r[3], r[6], r[7], r[8]
             body.append(f"<tr><td>{esc(LABELS[family])}</td><td>{esc(pick)}</td>"
                         f"<td>{probability:.1%}</td>"
-                        f"<td>{odds:.2f}</td></tr>" if odds is not None else
+                        f"<td>{odds:.2f} · {esc(r[10])}</td></tr>" if odds is not None else
                         f"<tr><td>{esc(LABELS[family])}</td><td>{esc(pick)}</td>"
                         f"<td>{probability:.1%}</td><td>—</td></tr>")
         st.html("<div class='neo-table-scroll'><table class='neo-match-table'>"
@@ -3125,6 +3163,7 @@ def _secondary_market_groups(cards, now, *, best_only=False):
                 fixture, _, _, family, model_at, _, pick, probability, odds = row[:9]
                 item = {"fixture_id": fixture, "family": family, "pick": pick,
                         "probability": probability, "odds": odds, "model_at": model_at,
+                        "bookmaker": row[10], "quote_at": row[9],
                         "date": kickoff.astimezone(now.tzinfo).strftime("%d.%m %H:%M"),
                         "league": card.get("league") or card.get("div") or "—",
                         "match": match_name(card)}
@@ -3136,15 +3175,82 @@ def _secondary_market_groups(cards, now, *, best_only=False):
             for family, items in groups.items()}
 
 
+def _quote_time(stamp, now):
+    received = _observed_time(stamp)
+    return received.astimezone(now.tzinfo).strftime("%H:%M") if received else "—"
+
+
+def _live_lines(cards, now):
+    """Include actual alternative lines even if a model targets another total."""
+    lines = {}
+    counts = dict.fromkeys(MARKET_TABS, 0)
+    for card in cards:
+        kickoff = fixture_kickoff_local(card)
+        if not kickoff or kickoff <= now:
+            continue
+        rows = []
+        for family, label in MARKET_TABS.items():
+            quotes = [q for q in _dashboard_market_quotes(card, family)
+                      if q["bookmaker"] and is_sstats_market_source(q["source"])
+                      and fresh_card_price(card, q["pick"], now)]
+            times = card.get("odds_received_at_by_pick") or {}
+            if family == "winner":
+                prices = {q["pick"]: q["odds"] for q in quotes}
+                books = {q["pick"]: q["bookmaker"] for q in quotes}
+                if (proportional_devig(prices, MARKET_PICKS, bookmaker_by_pick=books) is None
+                        or len({times.get(p) for p in MARKET_PICKS}) != 1
+                        or not .85 <= sum(1 / v for v in prices.values()) <= 1.35):
+                    continue
+                quotes.sort(key=lambda q: MARKET_PICKS.index(q["pick"]))
+            if quotes:
+                counts[family] += 1
+            for q in quotes:
+                rows.append({"Рынок": label, "Исход": q["pick"], "Коэф.": q["odds"],
+                             "Букмекер": q["bookmaker"], "Получено": _quote_time(times.get(q["pick"]), now)})
+        if rows:
+            key = _dashboard_fixture_identity(card)
+            lines[key] = (kickoff, match_name(card), card.get("league") or "—", rows)
+    return lines, counts
+
+
+def _render_lines(cards, now):
+    lines, counts = _live_lines(cards, now)
+    st.caption("Матчей со свежей линией " + str(len(lines)) + " · " +
+               " · ".join(f"{MARKET_TABS[k]} {v}" for k, v in counts.items()))
+    if not lines:
+        st.info("Свежих котировок с указанным букмекером пока нет.")
+        return
+    names = {key: f"{kickoff:%d.%m %H:%M} · {teams} · {league}" for key, (kickoff, teams, league, _) in
+             sorted(lines.items(), key=lambda x: x[1][0])}
+    selected = st.selectbox("Матч с коэффициентами", list(names), format_func=names.get, key="mc_price_game")
+    st.dataframe(lines[selected][3], width="stretch", hide_index=True,
+                 column_config={"Коэф.": st.column_config.NumberColumn(format="%.2f")})
+    st.caption("Линии на весь матч за последние 30 минут. У каждого исхода указан свой букмекер. "
+               "Здесь доступны также линии без модельного прогноза.")
+
+
+@st.fragment(run_every="30s")
+def scanner_prices(cards):
+    # The scanner's audited decisions continue to use only the saved scan.
+    views, _, status = _board_prices(cards, datetime.now(app_timezone()), watch=False)
+    if status:
+        st.caption(status)
+    _render_lines(views, datetime.now(app_timezone()))
+
+
 def _render_market_navigation(cards, now, *, best_only):
     groups = _secondary_market_groups(cards, now, best_only=best_only)
+    tabs = MARKET_TABS if best_only else {**MARKET_TABS, "lines": "Все линии"}
     family = st.segmented_control(
-        "Рынок", tuple(MARKET_TABS), default="winner", required=True,
+        "Рынок", tuple(tabs), default="winner", required=True,
         key="mc_best_market" if best_only else "mc_match_market",
-        format_func=lambda key: MARKET_TABS[key] + (f" ({len(groups[key])})" if key != "winner" else ""),
+        format_func=lambda key: tabs[key] + (f" ({len(groups[key])})" if key in groups else ""),
     )
     if family == "winner":
         return False
+    if family == "lines":
+        _render_lines(cards, now)
+        return True
     events = groups[family]
     if best_only:
         st.caption("Только подтверждённые отбором события, с текущей точной котировкой. "
@@ -3158,9 +3264,17 @@ def _render_market_navigation(cards, now, *, best_only):
                    "Вероятность не является измеренной точностью. — означает, что свежей точной котировки нет. "
                    "Это аналитика, не рекомендации к ставке.")
         if events:
-            st.dataframe([{"Время": r["date"], "Лига": r["league"], "Матч": r["match"],
+            priced = [r for r in events if r["odds"] is not None]
+            only = st.checkbox(f"Только с коэффициентом ({len(priced)} из {len(events)})",
+                               key=f"mc_priced_{family}")
+            events = priced if only else events
+            if not events:
+                st.info("На точную линию прогноза цены нет. Другие варианты доступны во вкладке «Все линии».")
+                return True
+            st.dataframe([{"Время": r["date"], "Матч": r["match"],
                            "Исход": r["pick"], "Вероятность": r["probability"],
-                           "Свежий коэф.": r["odds"]} for r in events],
+                           "Свежий коэф.": r["odds"], "Букмекер": r["bookmaker"] or "—",
+                           "Получено": _quote_time(r["quote_at"], now), "Лига": r["league"]} for r in events],
                          hide_index=True, width="stretch",
                          column_config={"Вероятность": st.column_config.NumberColumn(format="percent"),
                                         "Свежий коэф.": st.column_config.NumberColumn(format="%.2f")})
@@ -3222,16 +3336,11 @@ def render(matrix_n=12, *, best_only=False):
         updates = recent_refreshes(ledger, now)
     except (OSError, TypeError, ValueError, sqlite3.Error):
         pass
+    views, snapshots, price_status = _board_prices(cards, now)
+    now = datetime.now(app_timezone())
     fixtures = _focus_fixtures(cards, now, updates)
-    visible_snapshots = st.session_state.get("mc_visible_odds") or {}
-    if visible_snapshots:
-        st.session_state["mc_visible_odds"] = {
-            key: quote for key, quote in visible_snapshots.items() if key[1] > now
-        }
-        fixtures = {
-            key: _attach_visible_board_odds(fixture, visible_snapshots.get(_board_odds_identity(fixture)), now)
-            for key, fixture in fixtures.items()
-        }
+    if snapshots:
+        fixtures = _apply_board_prices(fixtures, views, snapshots, now)
     refresh_quote_expires = min((item["rank"][0] + QUOTE_MAX_AGE for item in updates.values()), default=None)
 
     st.html(Path(__file__).with_name("dashboard_overview.css"))
@@ -3248,7 +3357,9 @@ def render(matrix_n=12, *, best_only=False):
         previous = _observed_time((data.get("scan_meta") or {}).get("scan_completed_at"))
         if previous:
             st.caption(f"Показаны данные от {previous.astimezone(now.tzinfo):%d.%m.%Y %H:%M %Z}")
-    if _render_market_navigation(cards, now, best_only=best_only):
+    if price_status:
+        st.caption(price_status)
+    if _render_market_navigation(cards if best_only else views, now, best_only=best_only):
         return
     if fixtures:
         games = [(f["kickoff"].date(), c.get("div"), c.get("league"), c.get("home_team"), c.get("away_team"))
@@ -3405,7 +3516,7 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
                 st.info("В этой группе нет матчей по запросу." if query else "В этой группе пока нет матчей.")
                 return
             selected = _select_board_match(
-                visible, shown_signals, now, quotes_first=category == "С коэффициентами",
+                visible, shown_signals, now,
             )
             try:
                 record_board(ForecastLedger(DB_FILE), visible)

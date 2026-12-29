@@ -13,6 +13,7 @@ import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from typing import Optional
 
 import requests
@@ -171,6 +172,45 @@ def _sstats_flat_bets(odds_payload):
                     yield bet, bookmaker
 
 
+def _asian_pick(label, row):
+    """The first digit can be the side, and the sign belongs to that side."""
+    text = label.casefold().replace("−", "-").replace(",", ".")
+    match = re.fullmatch(
+        r"(home(?: team)?|away(?: team)?|[пф]?[12]|хозяева|гости)"
+        r"(?:\s*\(?\s*([+-]?\s*\d{1,2}(?:\.\d{1,2})?)\s*\)?)?", text,
+    )
+    if not match:
+        return None
+    home = match[1] in {"home", "home team", "1", "п1", "ф1", "хозяева"}
+    raw = match[2]
+    if raw is None:
+        raw = next((row.get(k) for k in ("handicap", "point", "line", "points", "param")
+                    if row.get(k) not in (None, "")), None)
+    try:
+        line = float(str(raw).replace(" ", "").replace(",", ".").replace("−", "-"))
+    except ValueError:
+        return None
+    if not -20 <= line <= 20 or not (line * 4).is_integer():
+        return None
+    return ("Ф1 " if home else "Ф2 ") + (f"{line:+g}" if line else "0")
+
+
+# Exact full-match contracts. Team, period and compound bets share outcome
+# labels with these markets, but settle on different events.
+_BTTS = {"both teams score", "both teams to score", "btts", "обе забьют", "обе команды забьют"}
+_ASIAN = {"asian handicap", "asian handicap goals", "goals asian handicap", "азиатская фора"}
+_GOALS = {
+    "total", "totals", "over under", "over under total", "over under match", "total over under",
+    "total goals", "goals total", "total goal", "goal total", "over under goals", "goals over under",
+    "total goals over under", "total over under goals", "match goals", "match total",
+    "тотал голов", "тотал гола", "голы тотал",
+}
+_CORNERS = {"total corners", "corners total", "corners over under", "over under corners",
+            "total corners over under", "тотал угловых", "угловые тотал"}
+_CARDS = {"total cards", "cards total", "cards over under", "over under cards", "total cards over under",
+          "тотал карточек", "карточки тотал"}
+
+
 def _sstats_parse_markets(odds_payload, *, keep_books=()):
     """Normalize SStats markets while keeping 1X2 odds from one coherent book.
 
@@ -188,13 +228,11 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
     one_x_two_by_book = {}
     complete_by_book = {}
 
-    def _record(selection, odd, bookmaker, group=None):
-        target = prices[group] if group else prices
-        values = target.setdefault(selection, []) if group else target.setdefault(selection, [])
-        values.append((odd, bookmaker))
-        
+    def _record(selection, odd, bookmaker, group):
+        prices[group].setdefault(selection, []).append((odd, bookmaker))
+
     def _market_key(value):
-        return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+        return re.sub(r"[^a-zа-яё0-9]+", " ", str(value or "").casefold()).strip()
 
     def _book_key(value):
         # Provider casing/spacing differences must not count as two books.
@@ -215,21 +253,26 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
             "match winner", "90 minutes result", "90 min result",
             "result after 90 minutes", "1x2 90 minutes", "1x2 regular time",
         }
-        if market in exact:
-            return True
-        return bool(re.search(r"\b(full time|fulltime|90 min|90 minutes)\b.*\b(result|winner)\b", market))
+        return market in exact | {
+            "full time winner", "fulltime winner", "full time match result",
+            "full time match winner", "match result full time", "match winner full time",
+            "1x2 full time", "full time 1x2", "90 minutes winner", "90 min winner",
+        }
 
     for bet, bookmaker in _sstats_flat_bets(odds_payload):
         market_raw = bet.get("marketName") or bet.get("market") or bet.get("name") or ""
         if isinstance(market_raw, dict):
             market_raw = market_raw.get("name") or market_raw.get("title") or ""
         market_name = str(market_raw).strip()
-        market = market_name.casefold()
         price_rows = bet.get("odds") or bet.get("values") or bet.get("outcomes") or []
         if not isinstance(price_rows, list):
             continue
 
         full_time_1x2 = _is_full_time_1x2(market_name)
+        market = _market_key(re.sub(r"\s*\(?\d{1,2}(?:[.,]\d+)?\)?$", "", market_name))
+        market = re.sub(r"^(?:full time|fulltime) | (?:full time|fulltime)$", "", market)
+        if not full_time_1x2 and market not in _BTTS | _ASIAN | _GOALS | _CORNERS | _CARDS:
+            continue
         market_quotes = {}
         for price_row in price_rows:
             if not isinstance(price_row, dict):
@@ -239,9 +282,13 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
                 or price_row.get("valueName") or price_row.get("outcomeName")
                 or price_row.get("selectionName") or price_row.get("outcome") or ""
             ).strip()
+            fields = ("value", "odd", "price", "odds")
+            if not label and any(price_row.get(k) is not None for k in fields[1:]):
+                label = str(price_row.get("value") or "").strip()
+                fields = fields[1:]
             label_norm = label.casefold()
             raw_odd = next(
-                (price_row.get(field) for field in ("value", "odd", "price", "odds")
+                (price_row.get(field) for field in fields
                  if price_row.get(field) not in (None, "")),
                 None,
             )
@@ -275,16 +322,19 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
                 continue
 
             # Both teams to score.
-            if any(term in market for term in ("both teams", "btts", "обе заб", "обе команды забьют")):
+            if market in _BTTS:
                 if label_norm in ("yes", "да", "both", "true"):
                     _record("BTTS Да", odd, bookmaker, "btts_market_odds")
                 elif label_norm in ("no", "нет", "false"):
                     _record("BTTS Нет", odd, bookmaker, "btts_market_odds")
                 continue
 
-            # Totals, including corners/cards. Reject period-specific and handicap
-            # markets before looking at the outcome label: "Over 3.5" alone does not
-            # prove that the market is full-time goals.
+            if market in _ASIAN:
+                pick = _asian_pick(label, price_row)
+                if pick and bookmaker:
+                    _record(pick, odd, bookmaker, "asian_handicap_market_odds")
+                continue
+
             # SStats usually labels totals "Over 2.5"/"Under 2.5",
             # but some feeds put the line first ("2.5 Over") or use
             # the compact Russian forms "ТБ 2.5"/"ТМ 2.5".
@@ -305,19 +355,10 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
                     label_norm,
                 ))
             )
-            is_period_market = any(term in market for term in (
-                "first half", "1st half", "half time", "half-time",
-                "second half", "2nd half", "extra time", "period",
-                "1st period", "2nd period", "3rd period",
-            ))
-            is_handicap_market = any(term in market for term in (
-                "handicap", "asian", "фора", "spread",
-            ))
-            if (is_over or is_under) and not is_period_market and not is_handicap_market:
-                # Some SStats responses put the line in a structured field while
-                # the outcome label is only "Over"/"Under" and marketName is "Total".
-                # Read these fields only after rejecting period/handicap markets above.
-                line = _sstats_line(label) or _sstats_line(market_name)
+            if is_over or is_under:
+                line = _sstats_line(label)
+                if line is None:
+                    line = _sstats_line(market_name)
                 if line is None:
                     for line_value in (
                         price_row.get("point"), price_row.get("line"),
@@ -340,47 +381,13 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
                 if line is None:
                     continue
                 line_text = f"{line:g}"
-                if any(term in market for term in ("corner", "corners", "углов")):
-                    key = ("Угл ТБ " if is_over else "Угл ТМ ") + line_text
-                    _record(key, odd, bookmaker, "stat_market_odds")
-                elif any(term in market for term in ("card", "booking", "карточ")):
-                    key = ("Карты ТБ " if is_over else "Карты ТМ ") + line_text
-                    _record(key, odd, bookmaker, "stat_market_odds")
-                elif (
-                    any(term in market for term in (
-                        "total goals", "goals total", "total goal", "goal total",
-                        "over/under goals", "goals over/under", "goals over under",
-                        "total goals over under", "total over under goals",
-                        "match goals", "match total", "тотал голов", "тотал гола",
-                        "голы тотал",
-                    ))
-                    or (
-                        _market_key(market_name) in {
-                            "total", "totals", "over under", "over under total",
-                            "over under match", "total over under",
-                        }
-                        and not any(term in market for term in (
-                            "team", "home", "away", "player", "corner", "corners",
-                            "углов", "card", "booking", "карточ", "half", "period",
-                        ))
-                    )
-                ):
-                    key = ("ТБ " if is_over else "ТМ ") + line_text
+                key = ("ТБ " if is_over else "ТМ ") + line_text
+                if market in _CORNERS:
+                    _record("Угл " + key, odd, bookmaker, "stat_market_odds")
+                elif market in _CARDS:
+                    _record("Карты " + key, odd, bookmaker, "stat_market_odds")
+                elif market in _GOALS:
                     _record(key, odd, bookmaker, "total_market_odds")
-                continue
-
-            # Asian/European handicap — kept separately; never treated as 1X2.
-            if any(term in market for term in ("handicap", "asian", "фора")):
-                line = _sstats_line(label) or _sstats_line(market_name)
-                if line is None:
-                    continue
-                if any(term in label_norm for term in ("home", " хозя", "п1", "1")):
-                    key = f"Ф1 {line:g}"
-                elif any(term in label_norm for term in ("away", " гост", "п2", "2")):
-                    key = f"Ф2 {line:g}"
-                else:
-                    continue
-                _record(key, odd, bookmaker, "asian_handicap_market_odds")
 
         # A consensus observation must be a complete market row from this response.
         # Conflicting outcomes or alternate rows without update times are ambiguous.
@@ -523,16 +530,15 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
             if credible:
                 valid_by_key[key] = credible
 
-        if group == "asian_handicap_market_odds":
-            for key, credible in valid_by_key.items():
-                best_odd, best_book = max(credible, key=lambda item: item[0])
-                result[group][key] = best_odd
-                if best_book:
-                    result["bookmaker_by_pick"][key] = best_book
-            continue
-
         pair_specs = []
-        if group == "btts_market_odds":
+        if group == "asian_handicap_market_odds":
+            for key in valid_by_key:
+                if key.startswith("Ф1 "):
+                    opposite = -float(key.split()[1])
+                    other = f"Ф2 {opposite:+g}" if opposite else "Ф2 0"
+                    if other in valid_by_key:
+                        pair_specs.append((key, other))
+        elif group == "btts_market_odds":
             pair_specs.append(("BTTS Да", "BTTS Нет"))
         elif group == "total_market_odds":
             seen_lines = set()
@@ -559,9 +565,7 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
                     seen_lines.add(identity)
                     pair_specs.append((f"{prefix} ТБ {line}", f"{prefix} ТМ {line}"))
 
-        paired_keys = set()
         for over_key, under_key in pair_specs:
-            paired_keys.update((over_key, under_key))
             by_book = {}
             for side, key in (("over", over_key), ("under", under_key)):
                 for odd, book in valid_by_key.get(key, []):
@@ -569,13 +573,13 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
                     if not book_key:
                         continue
                     quote = by_book.setdefault(book_key, {"name": book})
-                    quote[side] = max(odd, quote.get(side, 0.0))
+                    quote.setdefault(side, set()).add(odd)
 
             complete_lines = []
             for book_key, quotes in by_book.items():
-                over_odd, under_odd = quotes.get("over"), quotes.get("under")
-                if over_odd is None or under_odd is None:
+                if len(quotes.get("over", ())) != 1 or len(quotes.get("under", ())) != 1:
                     continue
+                over_odd, under_odd = next(iter(quotes["over"])), next(iter(quotes["under"]))
                 overround = (1.0 / over_odd) + (1.0 / under_odd)
                 if not (0.85 <= overround <= 1.35):
                     continue
@@ -599,11 +603,6 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
                     for selection in (over_key, under_key):
                         result["total_market_book_count"][selection] = common_book_count
                         result["total_market_confirmed"][selection] = common_book_count >= 2
-            elif over_rows := valid_by_key.get(over_key):
-                # Invalid/outlier pairs may be displayed, but deliberately lose
-                # bookmaker provenance so they cannot enter the value selector.
-                for selection in (over_key, under_key):
-                    result["bookmaker_by_pick"].pop(selection, None)
 
         # Keep one-sided lines visible as raw reference prices only.
         for key, credible in valid_by_key.items():
@@ -617,7 +616,7 @@ def _sstats_parse_markets(odds_payload, *, keep_books=()):
             # A truly one-sided market has no opposing selection to devig.
             # If its pair was present but invalid, never keep one side's book ID.
             invalid_pair = any(
-                key in pair and pair[0] not in result[group] and pair[1] not in result[group]
+                key in pair and all(side in valid_by_key for side in pair)
                 for pair in pair_specs
             )
             if best_book and not invalid_pair:
@@ -1398,7 +1397,7 @@ def sstats_upcoming_matches(
     horizon = max(1, min(30, int(days or 3)))
     end_date = now.date() + timedelta(days=horizon)
     cache_key = (
-        f"sstats_upcoming_v10_{now.date().isoformat()}_{horizon}_"
+        f"sstats_upcoming_v11_{now.date().isoformat()}_{horizon}_"
         f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
     )
     cached = None if force_refresh else cache_get(cache_key, 900)
@@ -1546,6 +1545,8 @@ def sstats_upcoming_matches(
             "bookmaker_by_pick": normalized.get("bookmaker_by_pick") or {},
             "one_x_two_diagnostics": normalized.get("one_x_two_diagnostics") or {},
             "total_market_odds": normalized.get("total_market_odds") or {},
+            "total_market_book_count": normalized.get("total_market_book_count") or {},
+            "total_market_confirmed": normalized.get("total_market_confirmed") or {},
             "btts_market_odds": normalized.get("btts_market_odds") or {},
             "stat_market_odds": normalized.get("stat_market_odds") or {},
             "asian_handicap_market_odds": normalized.get("asian_handicap_market_odds") or {},
@@ -1566,6 +1567,10 @@ def sstats_upcoming_matches(
         date_key = kickoff_local.date().isoformat()
         date_coverage[date_key] = date_coverage.get(date_key, 0) + 1
 
+    def row_coverage(item):
+        return (bool(item.get("market_odds")), bool(item.get("sstats_game_id")),
+                len(item.get("bookmaker_by_pick") or {}))
+
     # Deduplicate repeated records by kickoff date and ordered teams.
     unique = {}
     for row in rows:
@@ -1577,28 +1582,10 @@ def sstats_upcoming_matches(
         if key_tuple not in unique:
             unique[key_tuple] = row
             continue
-        current = unique[key_tuple]
-        current["total_market_odds"].update(row.get("total_market_odds") or {})
-        current["btts_market_odds"].update(row.get("btts_market_odds") or {})
-        current["stat_market_odds"].update(row.get("stat_market_odds") or {})
-        status_rank = {
-            "missing": 0, "partial": 1, "unverified_bookmaker": 2,
-            "invalid_overround": 3, "confirmed": 4,
-        }
-        current_diag = current.get("one_x_two_diagnostics") or {}
-        incoming_diag = row.get("one_x_two_diagnostics") or {}
-        current_confirmed = current_diag.get("status") == "confirmed"
-        incoming_confirmed = incoming_diag.get("status") == "confirmed"
-        if incoming_confirmed and not current_confirmed:
-            current["market_odds"] = dict(row.get("market_odds") or {})
-            current["odds_source"] = row["odds_source"]
-            current["odds_received_at"] = row["odds_received_at"]
-            current["bookmaker_by_pick"] = dict(row.get("bookmaker_by_pick") or {})
-            current["one_x_two_diagnostics"] = incoming_diag
-        elif not current_confirmed and status_rank.get(incoming_diag.get("status"), 0) > status_rank.get(
-            current_diag.get("status"), 0
-        ):
-            current["one_x_two_diagnostics"] = incoming_diag
+        # Keep a complete row. Combining separate records can move a price
+        # to a different game ID, receipt time or bookmaker.
+        if row_coverage(row) > row_coverage(unique[key_tuple]):
+            unique[key_tuple] = row
     rows = list(unique.values())
     if complete:
         cache_put(cache_key, rows)
@@ -3348,22 +3335,38 @@ def sstats_timed_1x2(event_id, api_key: str, *, reference_lines=()) -> tuple[dic
         return None, "provider_error"
 
 
+# Pace actual network requests across scanner and dashboard sessions.
+_detail_lock = Lock()
+_next_detail = 0.0
+
+
+def _detail_request(game_id, key, timeout):
+    global _next_detail
+    with _detail_lock:
+        delay = _next_detail - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        _next_detail = time.monotonic() + 0.4
+    return _sstats_request(
+        f"Odds/{game_id}", key, params={"opening": "false"}, timeout=timeout,
+        session=_timed_odds_session,
+    )
+
+
 def sstats_odds_fixture(game_id, api_key: str, logs=None, *, timeout=(5, 25)) -> Optional[dict]:
     """Fetch full prematch bookmaker markets for one SStats fixture."""
     key = str(api_key or "").strip()
     if not key or game_id in (None, ""):
         return None
     cache_key = (
-        f"sstats_full_odds_v8_{game_id}_"
+        f"sstats_full_odds_v9_{game_id}_"
         f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
     )
-    cached = cache_get(cache_key, 1800)
+    cached = cache_get(cache_key, 15 * 60)
     if cached is not None:
         return cached if isinstance(cached, dict) else None
     try:
-        response = _sstats_request(
-            f"Odds/{game_id}", key, params={"opening": "false"}, timeout=timeout
-        )
+        response = _detail_request(game_id, key, timeout)
         if response.status_code != 200:
             if logs is not None:
                 logs.append(f"⚠️ SStats Odds/{game_id}: HTTP {response.status_code}")

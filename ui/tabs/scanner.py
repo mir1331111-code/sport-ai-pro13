@@ -1991,6 +1991,12 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
             st.info("Предстоящих матчей с готовым прогнозом пока нет.")
             return
 
+        live_panel = st.expander("Текущие коэффициенты · все линии", key="scan_live_prices", on_change="rerun")
+        if live_panel.open:
+            from ui.tabs.dashboard import scanner_prices
+            with live_panel:
+                scanner_prices(all_cards)
+        st.caption("Ниже — снимок последнего скана. Текущие цены доступны в разделе «Все линии» выше.")
         qualified = _qualified_bet_cards(all_cards)
         try:
             from betting.ranking import rank_score
@@ -2272,6 +2278,14 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
         # each market is recalculated across the complete fixture pool.
         cards_view = qualified if recommendation_mode else all_cards
         market_pool = list(all_cards)
+        if not recommendation_mode and not probability_mode:
+            market_pool = [card for card in market_pool if any(
+                (card.get("bookmaker_by_pick") or {}).get(pick)
+                for field in ("market_odds", "total_market_odds", "btts_market_odds",
+                              "stat_market_odds", "asian_handicap_market_odds")
+                for pick in (card.get(field) or {})
+            )]
+            cards_view = list(market_pool)
         if recommendation_mode:
             st.caption(
                 "Показаны только исходы, прошедшие строгую проверку Value/EV/Edge/Kelly. "
@@ -3527,11 +3541,11 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
         xg_used_count = 0
         # Games/list compact 1X2 can be empty even when Odds/{gameId} has a
         # complete bookmaker line. Fetch details for the whole normal daily slate
-        # (107-140 matches in recent scans), with an environment/Secrets override.
+        # with an environment/Secrets override, including zero to disable.
         sstats_detail_calls = 0
         timed_odds_calls = timed_odds_used = 0
         timed_odds_status = Counter()
-        timed_odds_blocked = False
+        odds_access_blocked = False
         timed_odds_limit = _runtime_int(
             "sstats_timed_odds_max_per_scan", "SSTATS_TIMED_ODDS_MAX_PER_SCAN",
             default=24, minimum=0,
@@ -3539,8 +3553,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
         SSTATS_DETAIL_MAX_PER_SCAN = _runtime_int(
             "sstats_detail_max_per_scan",
             "SSTATS_DETAIL_MAX_PER_SCAN",
-            default=150,
-            minimum=1,
+            default=300,
+            minimum=0,
         )
 
         funnel_counts = {"model": 0, "market_req": 0, "market_got": 0,
@@ -3723,8 +3737,9 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             market_odds = dict(r.get("market_odds") or {})
             quote_received_at = {
                 pick: r.get("odds_received_at")
-                for group in (market_odds, r.get("total_market_odds") or {})
-                for pick in group
+                for field in ("market_odds", "total_market_odds", "btts_market_odds",
+                              "stat_market_odds", "asian_handicap_market_odds")
+                for pick in (r.get(field) or {})
             }
             odds_source = str(r.get("odds_source") or ("sstats" if market_odds else "no_market"))
             bookmaker_by_pick = dict(r.get("bookmaker_by_pick") or {})
@@ -3766,12 +3781,17 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                     sstats_game_id = r.get("sstats_game_id")
                     if (
                         sstats_key and sstats_game_id not in (None, "")
-                        and sstats_detail_calls < SSTATS_DETAIL_MAX_PER_SCAN
+                        and not odds_access_blocked and sstats_detail_calls < SSTATS_DETAIL_MAX_PER_SCAN
                     ):
                         # Keep the funnel's market-request counter in sync with
                         # the detailed SStats lookup attempts shown in diagnostics.
                         funnel_counts["market_req"] += 1
+                        log_start = len(logs)
                         detailed = sstats_odds_fixture(sstats_game_id, sstats_key, logs)
+                        if not detailed and any(code in entry for entry in logs[log_start:]
+                                                for code in ("HTTP 401", "HTTP 403", "HTTP 429")):
+                            odds_access_blocked = True
+                            logs.append("SStats приостановил доступ. Оставшиеся запросы цен пропущены.")
                         sstats_detail_calls += 1
                         if isinstance(detailed, dict):
                             detailed_1x2 = {
@@ -3808,9 +3828,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                                     market_odds, detailed.get("odds_received_at")
                                 ))
                                 selected_book = str(detailed_bookmakers["П1"]).strip()
-                                bookmaker_by_pick = {
-                                    key: selected_book for key in ("П1", "X", "П2")
-                                }
+                                bookmaker_by_pick.update(dict.fromkeys(market_odds, selected_book))
                                 odds_source = "sstats"
                                 one_x_two_diagnostics = detailed_diagnostic
                                 candidates = []
@@ -3833,52 +3851,26 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                                     "stat_market_odds": stat_market_odds,
                                     "asian_handicap_market_odds": asian_handicap_market_odds,
                                 }[group]
-                                verified_quotes = detailed.get(group) or {}
-
-                                # Detailed SStats quotes have explicit
-                                # bookmaker provenance. Replace each complete
-                                # market map rather than mixing another provider's
-                                # stale prices into this line.
-                                if group in {
-                                    "total_market_odds", "btts_market_odds", "stat_market_odds",
-                                    "asian_handicap_market_odds",
-                                } and verified_quotes:
-                                    # Remove stale bookmaker provenance alongside stale prices.
-                                    # Otherwise devigging can attribute a new provider's quote
-                                    # to a bookmaker attached to the replaced quote.
-                                    for old_selection in list(target):
-                                        bookmaker_by_pick.pop(old_selection, None)
-                                        quote_received_at.pop(old_selection, None)
-                                    target.clear()
-                                    if group == "total_market_odds":
-                                        total_market_book_count = dict(
-                                            detailed.get("total_market_book_count") or {}
-                                        )
-                                        total_market_confirmed = dict(
-                                            detailed.get("total_market_confirmed") or {}
-                                        )
-                                    for selection, raw_value in verified_quotes.items():
-                                        try:
-                                            value = float(raw_value)
-                                            if 1.01 < value <= 8.0:
-                                                target[selection] = value
-                                                quote_received_at[selection] = detailed.get("odds_received_at")
-                                                if detailed_bookmakers.get(selection):
-                                                    bookmaker_by_pick[selection] = detailed_bookmakers[selection]
-                                        except (TypeError, ValueError):
-                                            continue
+                                # Replace quotes and provenance together, without combining books.
+                                ceiling = 100 if group == "asian_handicap_market_odds" else 8
+                                verified_quotes = {
+                                    pick: price for pick, price in (detailed.get(group) or {}).items()
+                                    if detailed_bookmakers.get(pick) and isinstance(price, (float, int))
+                                    and 1.01 < price <= ceiling
+                                }
+                                if not verified_quotes:
                                     continue
-
-                                for selection, raw_value in verified_quotes.items():
-                                    try:
-                                        value = float(raw_value)
-                                        current = float(target.get(selection) or 0)
-                                        if value >= current:
-                                            target[selection] = value
-                                            if detailed_bookmakers.get(selection):
-                                                bookmaker_by_pick[selection] = detailed_bookmakers[selection]
-                                    except (TypeError, ValueError):
-                                        continue
+                                for old_selection in target:
+                                    bookmaker_by_pick.pop(old_selection, None)
+                                    quote_received_at.pop(old_selection, None)
+                                target.clear()
+                                target.update(verified_quotes)
+                                if group == "total_market_odds":
+                                    total_market_book_count = dict(detailed.get("total_market_book_count") or {})
+                                    total_market_confirmed = dict(detailed.get("total_market_confirmed") or {})
+                                for selection in verified_quotes:
+                                    quote_received_at[selection] = detailed.get("odds_received_at")
+                                    bookmaker_by_pick[selection] = detailed_bookmakers[selection]
                             if detailed.get("total_market_odds"):
                                 total_odds_source = "sstats"
                             if detailed.get("btts_market_odds"):
@@ -3886,11 +3878,11 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                             if detailed.get("stat_market_odds"):
                                 extra_market_source = "sstats"
                             if detailed.get("asian_handicap_market_odds"):
-                                handicap_odds_source = "sstats"
+                                extra_market_source = handicap_odds_source = "sstats"
 
                     event_id = str(r.get("sstats_event_id") or api_context.get("sstats_event_id") or "").strip()
                     if (
-                        sstats_key and not timed_odds_blocked and kickoff_local
+                        sstats_key and not odds_access_blocked and kickoff_local
                         and model_support_status in {"team_supported", "partial_history"}
                         and re.fullmatch(r"[a-zA-Z0-9]{8}", event_id)
                         and timedelta(0) < kickoff_local - model_forecast_at <= timedelta(hours=48)
@@ -3900,7 +3892,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                         timed_line, timed_status = sstats_timed_1x2(
                             event_id, sstats_key, reference_lines=one_x_two_diagnostics.get("complete_lines") or (),
                         )
-                        timed_odds_blocked = timed_status in {"HTTP 401", "HTTP 403", "HTTP 429"}
+                        odds_access_blocked = timed_status in {"HTTP 401", "HTTP 403", "HTTP 429"}
                         if timed_line:
                             updated = _observed_time(timed_line.get("odds_provider_updated_at"))
                             received = _observed_time(timed_line.get("odds_received_at"))
@@ -4277,6 +4269,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 "model_forecast_at": model_forecast_at.isoformat(),
                 "market_forecast_at": datetime.now(scan_timezone).isoformat(),
                 "odds_received_at_by_pick": quote_received_at,
+                "odds_schema": 2,
                 "odds_provider_updated_at": odds_provider_updated_at,
                 "learning_decision": learning_preview,
                 "over": P["over"], "btts": P["btts"],
