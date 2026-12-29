@@ -155,7 +155,7 @@
 .block-container:has(.st-key-mc_nav) { padding-top: 3.5rem !important; }
 .st-key-mc_nav { padding-bottom: .35rem; border-bottom: 1px solid var(--line); }
 .mc-brand { color: var(--text); font-size: 1.5rem; font-weight: 850; letter-spacing: -.06em; white-space: nowrap; padding-inline-end: .65rem; }
-.mc-brand b { color: #6be2c4; }
+.mc-brand b { color: #d1fc76; }
 .mc-nav-clock { color: var(--muted); font: 600 .72rem 'IBM Plex Mono', monospace; white-space: nowrap; }
 .st-key-mc_nav .stElementContainer:has(.mc-nav-clock) { margin-inline-start: auto; }
 .st-key-mc_nav .stButton > button, .st-key-mc_nav .stPopover > button {
@@ -167,13 +167,27 @@
 }
 .st-key-mc_nav :is(.stButton, .stPopover) > button:hover,
 .st-key-mc_nav .stButton > button[kind="primary"] {
-  background: #19322f !important;
-  border-color: #367768 !important;
-  color: #6be2c4 !important;
+  background: #34314a !important;
+  border-color: #53486c !important;
+  color: #d1fc76 !important;
 }
 .st-key-mc_nav .stButton > button[kind="primary"] p { color: inherit; }
 @media (max-width: 760px) {
   .block-container:has(.st-key-mc_nav) { padding-inline: .75rem !important; }
   .st-key-mc_nav .stElementContainer:has(.mc-nav-clock) { display: none; }
   .st-key-mc_nav :is(.stButton, .stPopover) > button { padding-inline: .45rem !important; }
+}
+
+/* Violet match centre */
+.neo-side-mark i { border:none; width:6px; height:18px; border-radius:1px; background:#151127;
+  transform:skew(-29deg) translateX(-5px); box-shadow:9px 0 #151127; }
+.neo-side-mark i::before { display:none }
+.neo-side-mark i::after { border:none; background:#151127; transform:skew(29deg); top:12px; left:19px; width:5px; height:5px }
+.stApp .neo-side-brand { margin-top:0; border:0; padding-bottom:1rem }
+.stApp section[data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] [data-testid="stRadioOption"] {
+  padding:.62rem .7rem!important; border-radius:12px!important;
+}
+.stApp section[data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] [data-testid="stRadioOption"] p { font-size:.87rem!important }
+@media(min-width:1000px){
+  .stApp:has([data-testid="stSidebar"][data-collapsed=false]) .st-key-mc_nav {display:none!important}
 }

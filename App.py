@@ -33,9 +33,9 @@ if os.environ.get("NEURO_KEEP_PROXY") != "1":
                "ALL_PROXY", "all_proxy", "FTP_PROXY", "ftp_proxy"]:
         os.environ.pop(_k, None)
 
-st.set_page_config(page_title="NEURO BET PRO",
+st.set_page_config(page_title="Sport AI Pro 13",
                    page_icon="🏟", layout="wide",
-                   initial_sidebar_state="collapsed")
+                   initial_sidebar_state="auto")
 
 from config import (APP_VERSION, APP_BUILD_ID, LLM_PROVIDERS, DATA_VERSION,  # noqa: E402
                     AUTO_SETTLE_THROTTLE_SEC, DB_FILE, normalize_llm_provider)
@@ -1413,10 +1413,7 @@ with st.sidebar:
 # ==================== ACTIVE WORKSPACE ====================
 _primary_navigation = {
     "🏠 Дашборд": "Матчи",
-    "⭐ Лучшие прогнозы": "Лучшие прогнозы",
-    "💎 Value / портфель": "Портфель",
-    "📊 Прогнозы": "Статистика",
-    "⚙️ API Center": "Настройки",
+    "🏟 Сканер матчей": "Сканер",
 }
 
 
@@ -1447,11 +1444,6 @@ with st.container(key="mc_nav", horizontal=True, vertical_alignment="center", ga
     )
 
 if active_section in {"🏠 Дашборд", "⭐ Лучшие прогнозы"}:
-    with st.container(horizontal=True, gap="small"):
-        st.button("Сканер матчей", key="mc_open_scanner", icon=":material/radar:",
-                  on_click=_navigate_workspace, args=("🏟 Сканер матчей",))
-        st.button("Качество данных", key="mc_open_quality", icon=":material/fact_check:",
-                  on_click=_navigate_workspace, args=("🧭 Качество данных",))
     dashboard.render(matrix_n, best_only=active_section == "⭐ Лучшие прогнозы")
 else:
     with st.container(key="mc_section"):

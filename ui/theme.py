@@ -10,28 +10,28 @@ import streamlit as st
 CSS = """
 <style>
 :root {
-  --bg: #10141c;
-  --rail: #121822;
-  --panel: #171d29;
-  --panel-raised: #1d2534;
-  --line: #2c3546;
-  --text: #f3f5f8;
-  --muted: #aab5c6;
-  --mint: #a2dec2;
-  --mint-wash: #1b332f;
-  --mint-line: #38564b;
-  --mint-strong: #36c99c;
-  --blue: #83baff;
+  --bg: #141022;
+  --rail: #171326;
+  --panel: #201b32;
+  --panel-raised: #2b2441;
+  --line: #3b3350;
+  --text: #fbf8ff;
+  --muted: #b9b0ce;
+  --mint: #d1fc76;
+  --mint-wash: #34314a;
+  --mint-line: #53486c;
+  --mint-strong: #d1fc76;
+  --blue: #b398ff;
   --amber: #ffc168;
-  --accent: var(--amber);
-  --accent-ink: #2a1a0e;
-  --accent-wash: #352a20;
-  --accent-line: #6d5337;
-  --accent-hover: #ffce8c;
+  --accent: var(--mint);
+  --accent-ink: #151127;
+  --accent-wash: #312a46;
+  --accent-line: #53486c;
+  --accent-hover: #e0ffa3;
   --red: #ff8d91;
   --radius: 14px;
 }
-html, body, .stApp { font-family: 'Golos Text', sans-serif; }
+html, body, .stApp { font-family: 'Manrope', sans-serif; }
 .stApp, [data-testid="stAppViewContainer"] {
   background: var(--bg) !important;
   color: var(--text) !important;

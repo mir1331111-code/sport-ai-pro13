@@ -39,7 +39,7 @@ from config import (
 )
 from betting.risk import MIN_BET_ODDS
 from ui.cards import _LEAGUE_FLAGS
-from ui import selection_report
+from ui import selection_report, comparison
 from model import selection_journal
 from model.forecast_ledger import ForecastLedger
 from model.error_learner import POOLED_CALIBRATION_METHOD
@@ -326,7 +326,7 @@ def _board_rows(fixtures, value_signals, now):
     return rows
 
 
-def _select_board_match(fixtures, value_signals, now):
+def _select_board_match(fixtures, value_signals, now, *, rows=None):
     keys = list(fixtures)
     previous = st.session_state.get("mc_selected_fixture")
     default_row = keys.index(previous) if previous in fixtures else 0
@@ -334,7 +334,7 @@ def _select_board_match(fixtures, value_signals, now):
     # scan can remove rows without redirecting the selection to another match.
     list_id = sha256(json.dumps(keys).encode()).hexdigest()[:16]
     event = st.dataframe(
-        _board_rows(fixtures, value_signals, now),
+        rows if rows is not None else _board_rows(fixtures, value_signals, now),
         key=f"mc_match_rows_{list_id}",
         width="stretch",
         hide_index=True,
@@ -930,7 +930,7 @@ def _render_market_navigation(cards, now, *, best_only, trials=None, ledger=None
     family = st.segmented_control(
         "Рынок", tuple(tabs), default="winner", required=True,
         key="mc_best_market" if best_only else "mc_match_market",
-        format_func=lambda key: tabs[key] + (f" ({len(groups[key])})" if key in groups else ""),
+        label_visibility="collapsed", format_func=lambda key: tabs[key] + (f" ({len(groups[key])})" if key in groups else ""),
     )
     if family == "winner":
         return False
@@ -1062,8 +1062,9 @@ def render(matrix_n=12, *, best_only=False):
     refresh_quote_expires = min((item["rank"][0] + QUOTE_MAX_AGE for item in updates.values()), default=None)
 
     st.html(Path(__file__).with_name("dashboard_overview.css"))
-    title = "Лучшие прогнозы" if best_only else "Матчи и прогнозы"
-    st.html(f"<header class='mc-dashboard-title'><h1>{title}</h1></header>")
+    title = "Лучшие прогнозы" if best_only else "Сравнение прогнозов"
+    st.html(f"<header class='mc-dashboard-title' aria-label='Матчи и прогнозы'><h1>{title}</h1>"
+            f"<time>{now:%d.%m.%Y · %H:%M %Z}</time></header>")
     trials = None
     if ledger and ledger_rows:
         try:
@@ -1074,18 +1075,21 @@ def render(matrix_n=12, *, best_only=False):
         except (sqlite3.Error, TypeError, ValueError, KeyError, ArithmeticError):
             st.warning("Проверка отбора 1X2 временно недоступна. Базовые прогнозы сохранены.")
     if not best_only:
-        st.html(_overview_metrics(ledger_rows, now))
-        if ledger and ledger_rows:
-            selection_report.baseline_summary(ledger_rows, now)
-            _show_board_accuracy(ledger, now)
-    _render_other_market_audit(cards, ledger_rows, now, best_only=best_only)
+        with st.expander("Статистика прогнозов и качество данных"):
+            st.html(_overview_metrics(ledger_rows, now))
+            if ledger and ledger_rows:
+                selection_report.baseline_summary(ledger_rows, now)
+                _show_board_accuracy(ledger, now)
+            _render_other_market_audit(cards, ledger_rows, now, best_only=False)
+            if price_status:
+                st.caption(price_status)
     scan_failure = data.get("scan_failure")
     if isinstance(scan_failure, dict):
         st.warning(str(scan_failure.get("message") or "Последний скан прерван."))
         previous = _observed_time((data.get("scan_meta") or {}).get("scan_completed_at"))
         if previous:
             st.caption(f"Показаны данные от {previous.astimezone(now.tzinfo):%d.%m.%Y %H:%M %Z}")
-    if price_status:
+    if price_status and best_only:
         st.caption(price_status)
     if _render_market_navigation(cards if best_only else views, now, best_only=best_only,
                                  trials=trials, ledger=ledger, ledger_rows=ledger_rows):
@@ -1129,6 +1133,17 @@ def _best_board_price_ok(fixture):
     return bool(price is not None and BEST_BOARD_MIN_ODDS <= price <= 100
                 and is_sstats_market_source(quote.get("source"))
                 and pick in fixture.get("fresh_quote_picks", ()))
+
+
+@st.dialog("Разбор матча", width="large")
+def _match_dialog(fixture, ledger_rows, signal, best_only):
+    now = datetime.now(app_timezone())
+    if fixture["kickoff"] <= now or (fixture.get("price_expires") and fixture["price_expires"] <= now):
+        st.info("Данные изменились. Закройте окно и обновите список.")
+        return
+    st.html(_overview_match(fixture, ledger_rows, signal))
+    if not best_only:
+        _render_match_other_markets(fixture, now)
 
 
 def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_only=False):
@@ -1191,19 +1206,22 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
         "Сегодня" if today else "Все"
     )
     with st.container(key="mc_workspace"):
-        match_list, details = st.columns(2, gap="small")
-        with match_list, st.container(key="mc_board_list", border=True):
-            st.html("<h2 class='mc-board-title'>Расписание</h2>")
-            category = st.segmented_control(
-                "Группа матчей", tuple(categories), default=default,
-                required=True, key="mc_best_filter" if best_only else "mc_match_filter", label_visibility="collapsed",
-                format_func=lambda label: f"{'Топ модели' if label == 'Топ' else label} ({len(categories[label])})",
-            )
-            query = st.text_input(
-                "Поиск по команде", key="mc_match_search", type="search",
-                placeholder="Поиск по команде", icon=":material/search:",
-                label_visibility="collapsed", live=True,
-            )
+        with st.container(key="mc_board_list", gap="small"):
+            filter_key = "mc_best_filter" if best_only else "mc_match_filter"
+            active = st.session_state.get(filter_key) or default
+            with st.container(horizontal=True, gap="small", key="comparison_search", vertical_alignment="center"):
+                with st.popover(active, icon=":material/tune:", width="content"):
+                    st.html(f"<h2 class='mc-board-title'>Расписание · {len(preferred)}</h2>")
+                    category = st.segmented_control(
+                        "Группа матчей", tuple(categories), default=default,
+                        required=True, key=filter_key, label_visibility="collapsed",
+                        format_func=lambda label: f"{'Топ модели' if label == 'Топ' else label} ({len(categories[label])})",
+                    )
+                query = st.text_input(
+                    "Поиск по команде", key="mc_match_search", type="search",
+                    placeholder="Поиск по команде", icon=":material/search:",
+                    label_visibility="collapsed", live=True,
+                )
             visible = _search_fixtures(categories[category], query)
             shown_signals = {
                 key: item for key, item in value_signals.items() if key in visible
@@ -1244,14 +1262,17 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
             if not visible:
                 st.info("В этой группе нет матчей по запросу." if query else "В этой группе пока нет матчей.")
                 return
-            selected = _select_board_match(
-                visible, shown_signals, now,
-            )
+            rows = _board_rows(visible, shown_signals, now)
+            requested = comparison.render(visible, rows, now, best_only)
+            if requested is not None:
+                _match_dialog(visible[requested], ledger_rows, shown_signals.get(requested), best_only)
+            with st.expander("Подробная таблица · все коэффициенты и прогнозы ИИ"):
+                selected = _select_board_match(visible, shown_signals, now, rows=rows)
             try:
                 record_board(ForecastLedger(DB_FILE), visible)
             except (OSError, sqlite3.Error):
                 st.warning("Не удалось сохранить показанные прогнозы для сравнения.")
-        with details:
+        with st.expander("Анализ выбранной строки таблицы"):
             first_visible_kickoff = min(fixture["kickoff"] for fixture in visible.values())
             signal_expiry = min((
                 visible[key]["quote_at"] + QUOTE_MAX_AGE for key in shown_signals if visible[key]["quote_at"]
