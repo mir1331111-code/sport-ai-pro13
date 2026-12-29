@@ -96,6 +96,14 @@ CREATE TABLE IF NOT EXISTS consensus_trials (
  payload TEXT NOT NULL,
  PRIMARY KEY(version,fixture_id,stage)
 );
+CREATE TABLE IF NOT EXISTS trial_prices (
+ version TEXT NOT NULL, fixture_id TEXT NOT NULL, stage TEXT NOT NULL DEFAULT 'decision' CHECK(stage='decision'),
+ kickoff_at TEXT NOT NULL, minutes INTEGER NOT NULL CHECK(minutes IN (60,30,15,5)),
+ bookmaker TEXT NOT NULL, pick TEXT NOT NULL, price REAL NOT NULL CHECK(price>1),
+ updated_at TEXT NOT NULL, received_at TEXT NOT NULL, saved_at TEXT NOT NULL,
+ PRIMARY KEY(version,fixture_id,minutes),
+ FOREIGN KEY(version,fixture_id,stage) REFERENCES consensus_trials(version,fixture_id,stage) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS board_forecasts (
  id INTEGER PRIMARY KEY,
  fixture_id TEXT NOT NULL,

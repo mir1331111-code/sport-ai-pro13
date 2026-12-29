@@ -208,3 +208,11 @@ This is a conservative operational shortlist, not a promise that each event will
 ## Result settlement source order
 
 Score settlement checks ESPN first, then queries football-data.org by fixture ID only when that ID is explicitly tagged as football-data.org, and finally uses date/team matching through football-data.org and OpenLigaDB. The token used by the UI is passed into date-based lookup explicitly rather than relying on a separate Streamlit session-state key. SStats fixture IDs are preserved as SStats provenance and are not mistaken for football-data.org IDs. SStats continues to settle corner/card markets through its verified full-time statistics parser; goal-score settlement is not inferred from undocumented fields.
+
+### Проверка цены в «Матчи → Отбор 1X2»
+
+После запуска приложения фоновый поток проверяет SQLite каждые 45 секунд. Нужен настроенный серверный ключ SStats. Временный ввод ключа в браузере не запускает общий сбор. При закрытии вкладки поток работает до остановки процесса. Спящий сервер пропустит окна сбора. Сразу после запуска время последнего цикла видно в разделе отбора.
+
+Для отобранных матчей с точным ID SStats и совпадающим временем начала запрашивается цена исходного букмекера в течение пяти минут после отметок −60, −30, −15 и −5. До пяти запросов за цикл. При HTTP 401, 403 или 429 сбор приостанавливается на 30 минут. Таблица `trial_prices` хранит наблюдения отдельно от замороженных решений. Время получения и отметка поставщика должны быть позже записи решения. В последнем окне данные поставщика могут быть обновлены максимум за десять минут до начала.
+
+CLV считается после старта по формуле «вход / последняя подтверждённая цена за последние пять минут − 1». Учитываются также более свежие датированные снимки обычного скана. Пропуски не равны нулю. Это последняя доступная котировка, официальная цена закрытия может отличаться. Среднее CLV сопровождается размером выборки. ROI считается только по подтверждённым результатам. После четырёх часов без FT матч попадает в предупреждение и остаётся в списке ожидающих. Сравнение подгруппы с положительным ожиданием носит исследовательский характер и не меняет правила отбора, Value или портфель.

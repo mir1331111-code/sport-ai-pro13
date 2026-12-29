@@ -429,6 +429,12 @@ st.session_state.data = D
 D.setdefault("meta", {})
 # Credentials live outside portfolio data and backup/sync files.
 _saved_ui_secrets = load_local_secrets()
+# Never put a visitor's temporary widget key into a process-wide worker.
+from model import trial_prices
+try:
+    trial_prices.start(DB_FILE, _api_key_default("sstats_api_key", "SSTATS_API_KEY", "sstats_api_key"))
+except (OSError, sqlite3.Error, RuntimeError):
+    log.warning("Не удалось запустить сбор цен отбора")
 # API credentials are session/env/secrets-only, never persisted in local state.
 _secret_keys = SECRET_KEYS
 _secrets_removed = False

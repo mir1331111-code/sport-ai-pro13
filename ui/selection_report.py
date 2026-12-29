@@ -1,4 +1,6 @@
 """The experimental selection is deliberately separate from actionable recommendations."""
+from datetime import timedelta
+
 import streamlit as st
 
 from config import BEST_BOARD_MIN_ODDS
@@ -26,6 +28,10 @@ def _price(row):
     return row["odds"][row["pick"]]
 
 
+def _ev(row):
+    return row["blend"][row["pick"]] * _price(row) - 1
+
+
 def _match(row, now):
     p = row["pick"]
     movement = row["movement"]
@@ -33,8 +39,14 @@ def _match(row, now):
         "Начало": row["kickoff"].astimezone(now.tzinfo).strftime("%d.%m %H:%M"),
         "Матч": row["match"], "Отбор": REASONS[row["reason"]], "Исход": PICKS[p],
         "Вероятность": row["blend"][p], "Коэф. при записи": _price(row),
+        "Ожидание": f"{_ev(row):+.2%}",
+        "Честный кэф.": round(1 / row["blend"][p], 3),
+        "Безубыточность": f"{1 / _price(row):.2%}",
+        "CLV": f"{row['clv']:+.2%}" if "clv" in row else "—",
+        **{f"−{m} мин": row.get("checkpoints", {}).get(m) for m in (60, 30, 15, 5)},
+        "Время цены": "Поставщик" if row.get("provider") else "Только получение",
         "Букмекеры за": f"{row['votes']} из {row['books']}",
-        "Движение": f"{movement['delta'][p] * 100:+.1f} п.п." if movement else "—",
+        "До решения": f"{movement['delta'][p] * 100:+.1f} п.п." if movement else "—",
         "База": row["base"][p], "Рынок": row["market"][p], "Ничья": row["blend"]["D"],
         "Букмекер": row["bookmaker"], "Лига": row["league"],
         "Записано": row["recorded"].astimezone(now.tzinfo).strftime("%d.%m %H:%M"),
@@ -55,6 +67,7 @@ def _comparison(entries):
     for group, items, methods in (
         ("Вся проверка", settled, METHODS),
         ("Отобранные", selected, ("base", "market", "blend")),
+        ("Отбор с ожиданием > 0 · эксперимент", [e for e in selected if _ev(e) > 0], ("blend",)),
         ("База от 65%", strong, ("base",)),
         (f"Отбор от {BEST_BOARD_MIN_ODDS:.2f}", priced, ("blend",)),
     ):
@@ -88,9 +101,34 @@ def render(entries, now):
     n = performance["n"]
     middle.metric("Точность отбора", f"{performance['accuracy']:.1%} · {performance['hits']}/{n}" if n else "—")
     right.metric("Расчётный ROI отбора", f"{performance['roi']:+.1%}" if n else "—")
-    group = st.radio("Показать", ("Отобранные", "Все решения", "Завершённые"), horizontal=True,
+    pending = [r for r in entries if r["kickoff"] <= now and not r["result"]]
+    late = [r for r in pending if now - r["kickoff"] >= timedelta(hours=4)]
+    started = [r for r in entries if r["kickoff"] <= now and r["reason"] == "selected"]
+    changes = [r["clv"] for r in started if "clv" in r]
+    change = f"{sum(changes)/len(changes):+.2%}" if changes else "—"
+    positive = [r for r in chosen if _ev(r) > 0]
+    st.caption(f"Средний CLV {change} · покрытие {len(changes)} из {len(started)} начавшихся отобранных. "
+               f"Ожидают результата {len(pending)} · свыше 4 часов {len(late)}. "
+               f"Из предстоящих отобранных с положительным ожиданием {len(positive)} из {len(chosen)}.")
+    st.caption(f"Время обновления от поставщика есть у {sum(bool(r.get('provider')) for r in entries)} "
+               f"из {len(entries)} решений. Для остальных известно только время получения.")
+    if late:
+        st.warning(f"Нет подтверждённого FT через 4 часа после начала у {len(late)} матчей. "
+                   "Они остаются вне расчёта ROI до подтверждения результата.")
+    with st.expander("Как читать цены и CLV"):
+        st.write("Ожидание = вероятность × коэффициент при записи − 1. Это оценка модели. "
+                 "Отдельная группа с ожиданием выше нуля не меняет отбор и портфель. "
+                 "Честный коэффициент = 1 / вероятность. Безубыточность = 1 / коэффициент при записи.")
+        st.write("До решения показано изменение вероятности без маржи. После решения запрашиваем цены "
+                 "за 60, 30, 15 и 5 минут в течение каждого следующего пятиминутного окна. "
+                 "CLV = коэффициент при записи / последний доступный коэффициент того же букмекера "
+                 "за пять минут до старта − 1. Учитываются только начавшиеся матчи с датированной ценой. "
+                 "Пропуски исключаются. Сбор работает, пока запущен сервер приложения.")
+    group = st.radio("Показать", ("Отобранные", "Все решения", "В игре / ждём FT", "Завершённые",
+                                  "Ожидание > 0"), horizontal=True,
                      key="trial_filter", label_visibility="collapsed")
-    items = {"Отобранные": chosen, "Все решения": active, "Завершённые": completed[::-1]}[group]
+    items = {"Отобранные": chosen, "Все решения": entries, "В игре / ждём FT": pending,
+             "Ожидание > 0": positive, "Завершённые": completed[::-1]}[group]
     if items:
         st.dataframe([_match(r, now) for r in items], hide_index=True, width="stretch",
                      column_config={
@@ -103,6 +141,8 @@ def render(entries, now):
         st.info("Пока нет подходящих матчей. Причины пропуска видны в списке «Все решения».")
     elif group == "Все решения":
         st.info("Ждём матчи с базовым прогнозом и свежей линией минимум двух букмекеров.")
+    else:
+        st.info("В этой группе пока нет матчей.")
     st.markdown("**Сравнение на одних и тех же матчах**")
     _comparison(entries)
     with st.expander("Как работает отбор"):

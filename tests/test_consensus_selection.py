@@ -53,6 +53,61 @@ class SelectionTests(unittest.TestCase):
                                                   model_at=self.start - timedelta(minutes=5),
                                                   recorded_at=at, probabilities=self.base)])
 
+    def capture(self, stamp, *, prices=(1.25, 6., 12.), provider=None, book="One", saved=None, attempts=None):
+        from model.trial_prices import collect
+        card = dict(self.card(stamp, prices), sstats_event_id="12345678")
+        card["one_x_two_diagnostics"]["complete_lines"][0]["bookmaker"] = book
+        card.update(odds_received_at=stamp.isoformat(), odds_provider_updated_at=(provider or stamp).isoformat())
+        ticks = iter([stamp, stamp, saved or stamp])
+        return collect(self.ledger, "test", {} if attempts is None else attempts, cards=[card],
+                       clock=lambda: next(ticks), fetch=lambda *a, **k: (card, "confirmed"))
+
+    def test_four_price_windows_and_immutable_trial(self):
+        from model.trial_prices import enrich
+        self.save(self.at, self.card(self.at))
+        original = self.read(self.at)
+        for minutes in (60, 30, 15, 5):
+            stamp = self.kickoff - timedelta(minutes=minutes)
+            self.assertEqual(self.capture(stamp), "saved")
+            self.assertEqual(self.capture(stamp), "idle")
+        entries = self.read(self.kickoff)
+        self.assertEqual(entries, original)
+        enrich(self.ledger, entries, self.kickoff - timedelta(seconds=1))
+        self.assertNotIn("clv", entries[0])
+        enrich(self.ledger, entries, self.kickoff)
+        self.assertEqual(entries[0]["checkpoints"], dict.fromkeys([60, 30, 15, 5], 1.25))
+        self.assertAlmostEqual(entries[0]["clv"], 1.34 / 1.25 - 1)
+
+    def test_missing_stale_and_late_closing_quotes_not_counted(self):
+        from model.trial_prices import enrich
+        self.save(self.at, self.card(self.at))
+        stamp = self.kickoff - timedelta(minutes=4)
+        self.assertEqual(self.capture(stamp, book="Other"), "no_comparable_price")
+        self.assertEqual(self.capture(stamp, provider=stamp - timedelta(minutes=15)), "stale")
+        self.assertEqual(self.capture(stamp, saved=self.kickoff), "stale")
+        self.assertEqual(self.capture(self.kickoff), "idle")
+        entries = self.read(self.kickoff)
+        enrich(self.ledger, entries, self.kickoff)
+        self.assertNotIn("clv", entries[0])
+
+    def test_later_dated_scan_wins_and_undated_price_is_ignored(self):
+        from model.trial_prices import enrich
+        self.save(self.at, self.card(self.at))
+        self.capture(self.kickoff - timedelta(minutes=5))
+        stamp = self.kickoff - timedelta(minutes=3)
+        card = self.card(stamp, (1.30, 5., 11.))
+        card["odds_provider_updated_at"] = stamp.isoformat()
+        self.snapshot(stamp, card)
+        stamp += timedelta(minutes=1)
+        self.snapshot(stamp, self.card(stamp))
+        entries = self.read(self.kickoff)
+        enrich(self.ledger, entries, self.kickoff)
+        self.assertEqual(entries[0]["close"], 1.30)
+
+    def test_no_price_requests_after_pass(self):
+        self.save(self.at, self.card(self.at, (2.5, 3.2, 2.95)))
+        self.assertEqual(self.capture(self.kickoff - timedelta(minutes=5)), "idle")
+
     def test_freeze_first_decision_even_on_pass_and_unchanged_ledger(self):
         baseline = self.ledger.rows()
         early = self.card(self.at, (2.5, 3.2, 2.95))

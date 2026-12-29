@@ -3262,6 +3262,13 @@ def _render_market_navigation(cards, now, *, best_only, trials=None, ledger=None
         if trials is None:
             st.warning("Новый журнал отбора временно недоступен.")
         else:
+            if ledger:
+                from model import trial_prices
+                try:
+                    trial_prices.enrich(ledger, trials, now)
+                    st.caption(trial_prices.health(DB_FILE))
+                except (sqlite3.Error, TypeError, KeyError, ValueError):
+                    st.warning("Снимки линии временно недоступны.")
             selection_report.render(trials, now)
             if ledger:
                 try:
