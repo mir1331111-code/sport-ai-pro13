@@ -976,12 +976,14 @@ class SStatsTests(unittest.TestCase):
         ):
             index = sstats.sstats_completed_result_index("2026-11-02", "key")
         self.assertEqual(len(index["by_id"]), 1001)
+        self.assertEqual(index["by_id"]["1001"]["kickoff_at"], "2026-11-01T22:15:00+00:00")
         self.assertNotIn("1002", index["by_id"])
         self.assertEqual(index["by_teams"], {})
         self.assertEqual([call.kwargs["params"]["Offset"] for call in request.call_args_list], [0, 1000])
 
     def test_direct_game_requires_matching_id_and_regulation_full_time(self):
-        game = {"id": 9876, "status": 8, "homeResult": 0, "awayResult": 2}
+        game = {"id": 9876, "status": 8, "homeResult": 0, "awayResult": 2,
+                "date": "2026-11-02T18:00:00+03:00"}
         with patch.object(sstats, "_sstats_request", side_effect=[
             _Response(200, {"data": {"game": dict(game, id=17)}}),
             _Response(200, {"data": {"game": dict(game, status=9)}}),
@@ -989,7 +991,9 @@ class SStatsTests(unittest.TestCase):
         ]):
             self.assertIsNone(sstats.sstats_game_result("9876", "key"))
             self.assertIsNone(sstats.sstats_game_result("9876", "key"))
-            self.assertEqual(sstats.sstats_game_result("9876", "key")["away"], 2)
+            result = sstats.sstats_game_result("9876", "key")
+            self.assertEqual(result["away"], 2)
+            self.assertEqual(result["kickoff_at"], "2026-11-02T15:00:00+00:00")
 
     def test_sstats_completed_result_rejects_non_ft_and_ambiguous_fixture(self):
         base = {
