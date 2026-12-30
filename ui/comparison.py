@@ -27,7 +27,22 @@ def summary(key, fixture, row):
     expiry = fixture.get("price_expires")
     if expiry is None:
         price = None
+    market = fixture["market_only"]
+    ev = price * forecast[winner] - 1 if price and not market else None
+    warnings = []
+    if ev is not None:
+        if ev >= .20:
+            warnings.append("Сверьте цену")
+        if not fixture.get("provider_time_verified"):
+            warnings.append("Нет времени линии")
+        if card.get("model_support_status") != "team_supported" or card.get("model_history_stale"):
+            warnings.append("Мало актуальных данных")
+    provider = fixture.get("provider_at")
     return {
+        "market": market, "warning": " · ".join(warnings),
+        "received": row["Получено"],
+        "updated": provider.astimezone(fixture["kickoff"].tzinfo).strftime("%H:%M")
+        if price and provider and fixture.get("provider_time_verified") else None,
         "id": sha256(str(key).encode()).hexdigest()[:24],
         "names": names,
         "badges": [_https_image_url(card.get(k)) for k in ("home_badge", "away_badge")],
@@ -36,7 +51,7 @@ def summary(key, fixture, row):
         "p": forecast, "k": winner, "price": price, "book": row["Букмекер"],
         "expires": expiry.timestamp() if expiry else None,
         "fair": 1 / forecast[winner],
-        "ev": (price * forecast[winner] - 1) if price and not fixture["market_only"] else None,
+        "ev": ev,
     }
 
 

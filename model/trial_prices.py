@@ -69,7 +69,16 @@ def collect(ledger, api_key, attempts, *, clock=utcnow, fetch=sstats_timed_1x2, 
                 decision = json.loads(row["payload"])
                 if decision["reason"] == "selected":
                     pending[key] = row, kickoff, decision
-        tasks = [k for k in pending if k not in done and k not in attempts]
+        # A failed request must not consume the entire five-minute window.
+        tasks = []
+        for key, (_, kickoff, _) in pending.items():
+            previous, count, retry_at = attempts.get(key, (kickoff, 0, now))
+            if previous != kickoff:
+                attempts.pop(key)
+                count, retry_at = 0, now
+            if key not in done and count < 3 and retry_at <= now:
+                tasks.append(key)
+        tasks.sort(key=lambda k: k in attempts)
         if not tasks:
             return "idle"
         if cards is None:
@@ -87,8 +96,9 @@ def collect(ledger, api_key, attempts, *, clock=utcnow, fetch=sstats_timed_1x2, 
         if checked >= 5:
             break
         checked += 1
-        attempts[key] = kickoff
-        quote, status = fetch(event, api_key, reference_lines=(
+        count = attempts[key][1] if key in attempts else 0
+        attempts[key] = kickoff, count + 1, now + timedelta(seconds=45 * (count + 1))
+        quote, status = fetch(event, api_key, received_since=kickoff - minutes * MINUTE, reference_lines=(
             card.get("one_x_two_diagnostics") or {}).get("complete_lines") or ())
         if status in PROVIDER_BLOCKS:
             return status
@@ -102,7 +112,6 @@ def collect(ledger, api_key, attempts, *, clock=utcnow, fetch=sstats_timed_1x2, 
         price = _same_book(lines, d["bookmaker"], d["pick"])
         if received and received < kickoff - minutes * MINUTE:
             # A shared five-minute SStats cache can still contain a prior window.
-            attempts.pop(key, None)
             status = "cached"
             continue
         if not price or not updated or not received or slot(kickoff, received) != minutes:
@@ -195,7 +204,7 @@ class Collector:
         timer = threading.Event()
         while True:
             now = utcnow()
-            attempts = {k: v for k, v in attempts.items() if v > now}
+            attempts = {k: v for k, v in attempts.items() if v[0] > now}
             try:
                 self.status = collect(self.ledger, self.key, attempts)
             except Exception as exc:

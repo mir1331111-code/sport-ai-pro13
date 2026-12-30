@@ -13,7 +13,7 @@ A routine scan reuses the fitted model and refreshes the current fixture feeds. 
 
 1. Open [share.streamlit.io](https://share.streamlit.io/) and switch to the GitHub workspace for mir1331111-code.
 2. Manage the app connected to `mir1331111-code/sport-ai-pro13`, branch `main`, entry point `App.py`.
-3. Before adding credentials or portfolio data, open **Manage app → Settings → Sharing** and select **Only specific people can view this app**. The GitHub repository is public, so a Streamlit app deployed from it is public by default unless its Sharing setting is explicitly changed. This project is single-tenant and has no app-level login or per-user data isolation.
+3. Before adding credentials or portfolio data, open **Manage app → Settings → Sharing** and select **Only specific people can view this app**. The GitHub repository is public, so a Streamlit app deployed from it is public by default unless its Sharing setting is explicitly changed. The dashboard is visible to all viewers. Administrative controls require a separate password. Set SPORTAI_ADMIN_PASSWORD at the top level of Secrets to a unique random password of 24 or more characters. Missing passwords and passwords shorter than 16 characters disable administration. Sign out after use. The session expires after eight hours on the next full page run. Keep Sharing private even when login is enabled.
 4. Open **Manage app → Settings → Secrets** and add the persistent secrets you actually use. Example:
 
    ```toml

@@ -358,6 +358,11 @@ def _validate_data(raw):
 # Streamlit Community Cloud local disks are ephemeral. If a private encrypted
 # Gist is configured, restore only when this local SQLite file has no user rows.
 # Existing local data is never overwritten by this automatic path.
+from ui import access
+_admin = access.login()
+st.session_state["_guest_mode"] = not _admin
+
+
 @st.fragment(run_every="4s")
 def _wait_for_restore():
     status = maintenance.restore.status()
@@ -365,6 +370,8 @@ def _wait_for_restore():
         st.info("Восстанавливаю журнал из резервной копии. Дождитесь завершения проверки.")
     elif status.get("state") in {"restore_error", "error"}:
         st.error("Не удалось восстановить журнал. Запись в пустую базу приостановлена.")
+        if not access.authorized():
+            return
         if st.button("Повторить восстановление"):
             maintenance.restore.start(partial(restore_database_if_empty, DB_FILE), 60, force=True)
             st.rerun()
@@ -416,7 +423,7 @@ def _recover_interrupted_scans(path):
 _recover_interrupted_scans(DB_FILE)
 theme.inject()
 
-if "data" not in st.session_state:
+if not _admin or "data" not in st.session_state:
     st.session_state.data = usage.get_local_data() or {
         "version": DATA_VERSION, "bank": DEFAULT_BANK, "bets": [], "cards": [],
         "funnel": None, "report": [], "meta": {},
@@ -441,10 +448,10 @@ _secrets_removed = False
 for _key in _secret_keys:
     if D["meta"].pop(_key, None) is not None:
         _secrets_removed = True
-if _secrets_removed:
+if _admin and _secrets_removed:
     usage.set_local_data(D)
 D.setdefault("bets", [])
-if "initial_bank" not in D["meta"]:
+if _admin and "initial_bank" not in D["meta"]:
     D["meta"]["initial_bank"] = float(D.get("bank", DEFAULT_BANK))
     usage.set_local_data(D)
 
@@ -819,6 +826,12 @@ if _pending_terminal_navigation in TERMINAL_SECTIONS:
 
 # ==================== SIDEBAR NAVIGATION & SETTINGS ====================
 _maintenance_status()
+if not _admin:
+    st.sidebar.caption(f"Сборка · {APP_BUILD_ID}")
+    st.session_state.data = {k: D[k] for k in ("cards", "scan_meta") if k in D}
+    dashboard.render()
+    dashboard.refresh_live_data()
+    st.stop()
 with st.sidebar:
     st.html(
         "<div class='neo-side-brand' aria-label='Sport-AI-Pro13'>"

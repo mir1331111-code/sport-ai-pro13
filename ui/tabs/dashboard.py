@@ -405,7 +405,8 @@ def _render_live_match(fixture, ledger_rows, value_signal, board_refresh_at):
                     break
         except (OSError, sqlite3.Error, TypeError, ValueError):
             pass
-    refresh_prematch_card(card, kickoff, now)
+    if not st.session_state.get("_guest_mode"):
+        refresh_prematch_card(card, kickoff, now)
     context_pair = card.get("context_forecasts") or {}
     actual_context = _valid_probabilities(context_pair.get("Context")) if context_pair.get("adjustment_applied") else None
     if fixture.get("display_source") != "base" and not fixture["market_only"] and fixture.get("model_for_audit") and actual_context != fixture.get("context_model_used"):
@@ -749,19 +750,19 @@ def _show_board_accuracy(ledger, now):
     try:
         base, shown = compare_board(ledger, ["base", "display"], now=now)
         if shown["n"]:
-            st.caption(f"Первый показ на карточках · {shown['accuracy']:.2%} верно. "
+            st.caption(f"Первая запись в полной таблице матчей · {shown['accuracy']:.2%} верно. "
                        f"Базовая модель на тех же {shown['n']} матчах · {base['accuracy']:.2%}. "
                        "В сводке выше учтён весь журнал базовой модели.")
         shown, form, mix = compare_board(ledger, ["display", "form_v1", "form_mix_v1"], now=now)
         if mix["observed"]:
-            status = (f"Первый показ «Формы» · записано до начала {mix['observed']} · "
+            status = (f"«Форма» в полной таблице · записано до начала {mix['observed']} · "
                       f"подтверждено результатов {mix['n']}")
             if mix["n"]:
                 status += (f" · карточки {shown['accuracy']:.2%} · форма {form['accuracy']:.2%} · "
                            f"форма с базовой моделью {mix['accuracy']:.2%}")
             st.caption(status)
     except (sqlite3.Error, OSError, ValueError, TypeError):
-        st.caption("Сравнение с первым показом временно недоступно.")
+        st.caption("Сравнение с первой записью временно недоступно.")
 
 
 def _empty_dashboard(data, cards, now, ledger_rows=()):
@@ -776,6 +777,8 @@ def _empty_dashboard(data, cards, now, ledger_rows=()):
     completed = _observed_time((data.get("scan_meta") or {}).get("scan_completed_at"))
     if completed and not data.get("scan_failure"):
         st.caption(f"Последнее обновление прогноза · {completed.astimezone(now.tzinfo):%d.%m.%Y %H:%M %Z}")
+    if st.session_state.get("_guest_mode"):
+        return
     st.button("Обновить матчи и прогнозы", key="mc_scan_now", type="primary",
               on_click=_request_dashboard_scan, disabled=bool(st.session_state.get("_scan_in_progress")))
     st.caption(f"Скан на {DEFAULT_SCAN_HORIZON_DAYS} дня с настроенными API. Автодобавление в портфель отключено.")
@@ -1075,8 +1078,12 @@ def render(matrix_n=12, *, best_only=False):
         except (sqlite3.Error, TypeError, ValueError, KeyError, ArithmeticError):
             st.warning("Проверка отбора 1X2 временно недоступна. Базовые прогнозы сохранены.")
     if not best_only:
+        metrics = _forecast_metrics(ledger_rows, now=now)
+        if metrics["n"]:
+            st.caption(f"Базовая модель 1X2 · за всё время · точность {metrics['accuracy']:.1%} "
+                       f"· подтверждено матчей {metrics['n']} · Brier {metrics['brier']:.3f}")
         with st.expander("Статистика прогнозов и качество данных"):
-            st.html(_overview_metrics(ledger_rows, now))
+            st.html(_overview_metrics(ledger_rows, now, metrics=metrics))
             if ledger and ledger_rows:
                 selection_report.baseline_summary(ledger_rows, now)
                 _show_board_accuracy(ledger, now)

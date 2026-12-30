@@ -54,8 +54,8 @@ def _daily_model_accuracy(rows, now):
     return by_day
 
 
-def _overview_metrics(rows, now):
-    metrics = _forecast_metrics(rows, now=now)
+def _overview_metrics(rows, now, *, metrics=None):
+    metrics = metrics or _forecast_metrics(rows, now=now)
     brier = metrics["brier"]
     loss = metrics["log_loss"]
     accuracy = metrics["accuracy"]

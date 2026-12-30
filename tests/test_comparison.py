@@ -32,6 +32,16 @@ class ComparisonTests(unittest.TestCase):
         self.assertAlmostEqual(item["ev"], .63 * 1.9 - 1)
         self.assertAlmostEqual(item["fair"], 1 / .63)
 
+    def test_ev_requires_provider_time_history_and_plausible_price(self):
+        self.assertIn("Нет времени", self.build()["warning"])
+        self.card["odds_provider_updated_at"] = self.now.isoformat()
+        self.assertFalse(self.build()["warning"])
+        self.card["model_history_stale"] = True
+        self.assertIn("данных", self.build()["warning"])
+        self.card["model_history_stale"] = False
+        self.prices["П2"] = 2.1
+        self.assertIn("цену", self.build()["warning"])
+
     def test_no_expected_return_for_market_only(self):
         self.card["model_support_status"] = "prior_only"
         row = self.build()

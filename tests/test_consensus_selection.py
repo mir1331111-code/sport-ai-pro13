@@ -62,6 +62,20 @@ class SelectionTests(unittest.TestCase):
         return collect(self.ledger, "test", {} if attempts is None else attempts, cards=[card],
                        clock=lambda: next(ticks), fetch=lambda *a, **k: (card, "confirmed"))
 
+    def test_failed_close_retries_with_backoff_and_stops_after_save(self):
+        from model.trial_prices import collect
+        self.save(self.at, self.card(self.at))
+        stamp = self.kickoff - timedelta(minutes=5)
+        attempts = {}
+        def fail(seconds):
+            return collect(self.ledger, "test", attempts, clock=lambda: stamp + timedelta(seconds=seconds),
+                           cards=[dict(self.card(stamp), sstats_event_id="12345678")],
+                           fetch=lambda *a, **k: (None, "unavailable"))
+        self.assertEqual([fail(t) for t in (0, 20, 45, 90)], ["unavailable", "idle", "unavailable", "idle"])
+        self.assertEqual(self.capture(stamp + timedelta(seconds=135), attempts=attempts), "saved")
+        self.assertEqual(fail(270), "idle")
+        self.assertEqual(fail(300), "idle")
+
     def test_four_price_windows_and_immutable_trial(self):
         from model.trial_prices import enrich
         self.save(self.at, self.card(self.at))
@@ -294,3 +308,18 @@ render(st.session_state.entries, st.session_state.clock)
         self.assertEqual(stats["market_recorded"], 0)
         self.assertEqual(self.read(datetime.now(timezone.utc))[0]["match"], "New — Club")
         self.assertEqual(card["market_odds"], prices["market_odds"])
+
+
+class TimedCacheTests(unittest.TestCase):
+    def test_previous_window_cannot_consume_closing_request(self):
+        from unittest.mock import patch
+        from data import sstats
+        start = datetime.now(timezone.utc)
+        cached = {"payload": {}, "received_at": (start - timedelta(seconds=1)).isoformat()}
+        with (patch.object(sstats, "cache_get", return_value=cached),
+              patch.object(sstats, "_pace_odds_request"),
+              patch.object(sstats, "_sstats_request") as request):
+            request.return_value.status_code = 429
+            self.assertEqual(sstats.sstats_timed_1x2("12345678", "test", received_since=start),
+                             (None, "HTTP 429"))
+            request.assert_called_once()

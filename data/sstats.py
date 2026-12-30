@@ -1212,7 +1212,7 @@ def sstats_historical_matches_for_fixtures(
     return output
 
 
-def sstats_timed_1x2(event_id, api_key: str, *, reference_lines=()) -> tuple[dict | None, str]:
+def sstats_timed_1x2(event_id, api_key: str, *, reference_lines=(), received_since=None) -> tuple[dict | None, str]:
     """Fetch the provider's dated full-time 1X2 response for an exact Flashscore ID."""
     event_id = str(event_id or "").strip()
     key = str(api_key or "").strip()
@@ -1221,6 +1221,12 @@ def sstats_timed_1x2(event_id, api_key: str, *, reference_lines=()) -> tuple[dic
     key_tag = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
     cache_key = f"sstats_prematch_timed_v3_{event_id}_{key_tag}"
     cached = cache_get(cache_key, 300)
+    if isinstance(cached, dict) and received_since is not None:
+        try:
+            if datetime.fromisoformat(cached["received_at"]) < received_since:
+                cached = None
+        except (TypeError, KeyError, ValueError):
+            cached = None
     try:
         if not isinstance(cached, dict):
             _pace_odds_request()
