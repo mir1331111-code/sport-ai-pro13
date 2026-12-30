@@ -3,6 +3,7 @@ import hashlib
 import json
 import random
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ from storage import sqlite_store, user_datasets
 
 class RemoteSqliteBackupTests(unittest.TestCase):
     def _database(self, path: Path, value: str = "forecast") -> None:
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             conn.execute("CREATE TABLE IF NOT EXISTS sample (value TEXT NOT NULL)")
             conn.execute("INSERT INTO sample(value) VALUES (?)", (value,))
 
@@ -107,7 +108,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
                     patch.object(remote_backup, "_get_gist", side_effect=arrived):
                 result = remote_backup.restore_database_if_empty(target)
             self.assertEqual(result["state"], "local_data_present")
-            with sqlite3.connect(target) as conn:
+            with closing(sqlite3.connect(target)) as conn, conn:
                 self.assertEqual(conn.execute("SELECT value FROM sample").fetchone()[0], "new forecast")
 
     def test_manual_sqlite_backup_round_trip_preserves_rows(self):
@@ -121,7 +122,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
 
             self.assertTrue(result["restored"])
             self.assertEqual(result["tables"]["sample"], 1)
-            with sqlite3.connect(restored) as conn:
+            with closing(sqlite3.connect(restored)) as conn, conn:
                 value = conn.execute("SELECT value FROM sample").fetchone()[0]
             self.assertEqual(value, "model-history")
 
@@ -152,7 +153,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             remote_backup._assert_retained_scan_details(
                 previous, target.read_bytes(), old_counts, restored["tables"],
             )
-            with sqlite3.connect(target) as conn:
+            with closing(sqlite3.connect(target)) as conn, conn:
                 conn.execute("DELETE FROM scan_run_cards WHERE scan_run_id='scan-3'")
             with self.assertRaisesRegex(ValueError, "missing retained scan_run_cards"):
                 remote_backup._assert_retained_scan_details(
@@ -196,7 +197,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
                 "scan_completed_at": "2026-12-01T10:05:00Z", "horizon_days": 1,
             }, cards=[{"fixture_id": "match-1"}])
             gates = [{"gate": "verified prematch line", "message": "Данные источника " * 40_000}]
-            with sqlite3.connect(source) as conn:
+            with closing(sqlite3.connect(source)) as conn, conn:
                 conn.execute(
                     """INSERT OR REPLACE INTO scan_run_decisions
                     (scan_run_id,fixture_id,market_family,status,gates_json)
@@ -216,7 +217,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             source = Path(tmp) / "live.sqlite"
             target = Path(tmp) / "restored.sqlite"
             data = {"cards": ["Состав " * 70_000], "bank": 10000, "bets": []}
-            with sqlite3.connect(source) as conn:
+            with closing(sqlite3.connect(source)) as conn, conn:
                 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
                 conn.executemany("INSERT INTO meta VALUES (?, ?)", [
                     ("app_state_json", json.dumps(data, ensure_ascii=False)),
@@ -227,7 +228,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
                 remote_backup.restore_sqlite_backup_bytes(payload, target)
             remote_backup._assert_app_state_does_not_regress(source.read_bytes(), target.read_bytes())
             remote_backup._assert_app_state_present(target.read_bytes())
-            with sqlite3.connect(target) as conn:
+            with closing(sqlite3.connect(target)) as conn, conn:
                 self.assertEqual(sqlite_store._load_app_state(conn), {"updated_at_ns": 100, "data": data})
             self.assertGreater(source.stat().st_size, 256 * 1024)
 
@@ -268,21 +269,21 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 remote_backup.restore_sqlite_backup_bytes(payload, target)
 
-            with sqlite3.connect(target) as conn:
+            with closing(sqlite3.connect(target)) as conn, conn:
                 value = conn.execute("SELECT value FROM sample").fetchone()[0]
             self.assertEqual(value, "live")
 
     def test_remote_backup_requires_a_valid_durable_app_state_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "missing.sqlite"
-            with sqlite3.connect(missing) as conn:
+            with closing(sqlite3.connect(missing)) as conn, conn:
                 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
                 conn.execute("INSERT INTO meta(key,value) VALUES ('initial_bank','10000')")
             with self.assertRaisesRegex(ValueError, "state is missing"):
                 remote_backup._assert_app_state_present(missing.read_bytes())
 
             malformed = Path(tmp) / "malformed.sqlite"
-            with sqlite3.connect(malformed) as conn:
+            with closing(sqlite3.connect(malformed)) as conn, conn:
                 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
                 conn.executemany(
                     "INSERT INTO meta(key,value) VALUES (?,?)",
@@ -295,7 +296,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
                 remote_backup._assert_app_state_present(malformed.read_bytes())
 
             valid = Path(tmp) / "valid.sqlite"
-            with sqlite3.connect(valid) as conn:
+            with closing(sqlite3.connect(valid)) as conn, conn:
                 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
                 conn.executemany(
                     "INSERT INTO meta(key,value) VALUES (?,?)",
@@ -314,7 +315,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
                 (older, 100, '{"bank":9000}'),
                 (newer, 200, '{"bank":8000}'),
             ):
-                with sqlite3.connect(path) as conn:
+                with closing(sqlite3.connect(path)) as conn, conn:
                     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
                     conn.executemany(
                         "INSERT INTO meta(key,value) VALUES (?,?)",
@@ -336,7 +337,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             paths = []
             for index, payload in enumerate(('{"bank":1}', '{"bank":2}')):
                 path = Path(tmp) / f"snapshot-{index}.sqlite"
-                with sqlite3.connect(path) as conn:
+                with closing(sqlite3.connect(path)) as conn, conn:
                     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
                     conn.executemany(
                         "INSERT INTO meta(key,value) VALUES (?,?)",
@@ -354,7 +355,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
     def test_empty_local_database_is_recognized_as_safe_restore_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "empty.sqlite"
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.execute("CREATE TABLE sample (value TEXT)")
             self.assertFalse(remote_backup._database_has_user_rows(path))
 
@@ -371,7 +372,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
             ):
                 result = remote_backup.restore_database_if_empty(path)
             self.assertEqual(result["state"], "local_data_present")
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 value = conn.execute("SELECT value FROM sample").fetchone()[0]
             self.assertEqual(value, "keep-me")
 
@@ -489,7 +490,7 @@ class RemoteSqliteBackupTests(unittest.TestCase):
     def test_remote_backup_round_trip_accepts_parts_over_legacy_size(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "database.sqlite"
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
                 conn.executemany("INSERT INTO meta VALUES (?, ?)", [
                     ("app_state_updated_at_ns", "100"), ("app_state_json", '{"bank":10000}'),

@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from datetime import datetime, timezone, timedelta
@@ -109,7 +110,7 @@ class ForecastLearningServiceTests(unittest.TestCase):
                 "correction_applied": {"H": True, "D": True, "A": True},
                 "probabilities": {"H": .80, "D": .12, "A": .08},
             }
-            with sqlite3.connect(self.ledger.db_path) as connection:
+            with closing(sqlite3.connect(self.ledger.db_path)) as connection, connection:
                 connection.execute(
                     """INSERT INTO forecast_learning_decisions
                     (forecast_key,raw_probabilities_json,served_probabilities_json,
@@ -151,7 +152,7 @@ class ForecastLearningServiceTests(unittest.TestCase):
         self.ledger.settle(
             key, "H", home_score=1, away_score=0, settled_at=at + timedelta(hours=3),
         )
-        with sqlite3.connect(self.ledger.db_path) as connection:
+        with closing(sqlite3.connect(self.ledger.db_path)) as connection, connection:
             connection.execute(
                 """INSERT INTO forecast_learning_decisions
                 (forecast_key,raw_probabilities_json,served_probabilities_json,
@@ -197,7 +198,7 @@ class ForecastLearningServiceTests(unittest.TestCase):
             )
             self.ledger.settle(key, "H", home_score=1, away_score=0, settled_at=at + timedelta(hours=5))
             written = at + timedelta(minutes=5) if i else at + timedelta(hours=4)
-            with sqlite3.connect(self.ledger.db_path) as connection:
+            with closing(sqlite3.connect(self.ledger.db_path)) as connection, connection:
                 connection.execute("UPDATE forecasts SET created_at=? WHERE forecast_key=?", (written.isoformat(), key))
         preview = service.preview(raw, as_of=now, league="New league")
         self.assertEqual(preview["history_n"], 19)

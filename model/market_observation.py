@@ -9,6 +9,7 @@ import math
 import re
 import random
 import sqlite3
+from storage.sqlite_session import sqlite_session
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -181,7 +182,7 @@ def record(cards, db_path, *, now=None, timezone_name=None):
     rows = [r for c in cards for r in observations(c, recorded_at=clock, timezone_name=timezone_name)]
     if not rows:
         return 0
-    with sqlite3.connect(db_path, timeout=15) as conn:
+    with sqlite_session(db_path, timeout=15) as conn:
         conn.executescript(SCHEMA)
         conn.execute("BEGIN IMMEDIATE")
         if now is None:
@@ -195,7 +196,7 @@ def record(cards, db_path, *, now=None, timezone_name=None):
 
 
 def _rows(db_path):
-    with sqlite3.connect(db_path, timeout=15) as conn:
+    with sqlite_session(db_path, timeout=15) as conn:
         conn.row_factory = sqlite3.Row
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_observations'").fetchone():
             return []
@@ -238,7 +239,7 @@ def settle_stat_observations(db_path, api_key, *, now=None, limit=4, fetch=None)
         valid = (isinstance(stats, dict) and stats.get("finished") is True
                  and stats.get("status") == 8 and str(stats.get("game_id")) == game_id
                  and str(stats.get("source")) == "sstats")
-        with sqlite3.connect(db_path, timeout=15) as conn:
+        with sqlite_session(db_path, timeout=15) as conn:
             for row in rows:
                 value = stats.get(row["family"]) if valid else None
                 key = (row["fixture_id"], row["kickoff_at"], row["version"], row["family"])

@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import re
-import sqlite3
+from storage.sqlite_session import sqlite_session
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -77,9 +77,7 @@ class ContextStore:
             )
 
     def _connect(self):
-        connection = sqlite3.connect(self.db_path, timeout=15)
-        connection.row_factory = sqlite3.Row
-        return connection
+        return sqlite_session(self.db_path, timeout=15, rows=True)
 
     def record_snapshot(
         self,

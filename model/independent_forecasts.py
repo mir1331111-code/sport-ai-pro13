@@ -8,6 +8,7 @@ import unicodedata
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 import sqlite3
+from storage.sqlite_session import sqlite_session
 from pathlib import Path
 from typing import Any
 
@@ -688,7 +689,7 @@ def _load_result_lookup_state(db_path: str | Path) -> dict[str, dict[str, str]]:
     """Load retry deadlines and last-attempt timestamps for each fixture."""
     if str(db_path) == ":memory:":
         return {}
-    with sqlite3.connect(str(db_path), timeout=15) as conn:
+    with sqlite_session(str(db_path), timeout=15) as conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS forecast_result_checks (
                 fixture_id TEXT PRIMARY KEY,
@@ -718,7 +719,7 @@ def _save_result_lookup_state(
     """Persist a bounded retry schedule for this fixture's score lookup."""
     if str(db_path) == ":memory:":
         return
-    with sqlite3.connect(str(db_path), timeout=15) as conn:
+    with sqlite_session(str(db_path), timeout=15) as conn:
         conn.execute(
             """INSERT INTO forecast_result_checks
                 (fixture_id, checked_at, retry_after, last_status)
@@ -733,7 +734,7 @@ def _save_result_lookup_state(
 
 def _sstats_fixture_ids(db_path: str | Path) -> dict[str, str]:
     """Recover unambiguous provider IDs from the existing scan registry."""
-    with sqlite3.connect(str(db_path), timeout=15) as conn:
+    with sqlite_session(str(db_path), timeout=15) as conn:
         if not conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_run_fixtures'"
         ).fetchone():

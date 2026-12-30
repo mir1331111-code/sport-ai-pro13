@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -95,7 +96,7 @@ class UserDatasetStoreTests(unittest.TestCase):
                 "custom_historical_match_rows", [{"fixture_id": "one"}],
                 db_path=path,
             )
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.execute(
                     "UPDATE user_datasets SET payload_json=? WHERE dataset_key=?",
                     ('[{"fixture_id":"tampered"}]', "custom_historical_match_rows"),

@@ -214,7 +214,7 @@ class LiveBoardTests(TestCase):
 import streamlit as st
 from ui.tabs.dashboard import _render_market_navigation
 _render_market_navigation(st.session_state.cards, st.session_state.clock, best_only=False)
-""")
+""", default_timeout=15)
         app.session_state["cards"] = [board_odds.display_card(self.card, self.snapshot, self.now, self.kickoff)]
         app.session_state["clock"] = self.now
         app.run()

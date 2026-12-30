@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -95,7 +96,7 @@ class DurableAppStateTests(unittest.TestCase):
         initial = {"bank": 1000, "bets": [], "stats": {}}
         self.assertTrue(usage.set_local_data(initial))
         self.assertEqual(usage.add_portfolio_bets(initial, [self._candidate(kickoff_offset=-1)], event="scan")[1], [])
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 "CREATE TRIGGER reject_bank_write BEFORE INSERT ON bank_history "
                 "BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END"

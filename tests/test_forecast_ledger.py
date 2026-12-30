@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from datetime import datetime, timezone, timedelta
@@ -144,14 +145,11 @@ class ForecastLedgerTests(unittest.TestCase):
         old_schema = SCHEMA.replace(
             " xg_used INTEGER CHECK(xg_used IS NULL OR xg_used IN (0,1)),\n", ""
         )
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.executescript(old_schema)
         migrated = ForecastLedger(path)
-        columns = {
-            row[1] for row in sqlite3.connect(path).execute(
-                "PRAGMA table_info(forecasts)"
-            ).fetchall()
-        }
+        with closing(sqlite3.connect(path)) as connection:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(forecasts)")}
         self.assertIn("xg_used", columns)
         migrated.record_prediction(
             forecast_key="legacy", fixture_id="legacy", home_team="Home",

@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -180,7 +181,7 @@ class AuditArchiveRestoreTests(unittest.TestCase):
             self.assertEqual(market["result_status"], "won")
             self.assertEqual(market["selection"], "ТБ 2.5")
 
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM bets").fetchone()[0], 1)
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM bank_history").fetchone()[0], 1)
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM decision_snapshots").fetchone()[0], 1)
@@ -202,12 +203,12 @@ class AuditArchiveRestoreTests(unittest.TestCase):
     def test_audit_restore_refuses_to_replace_existing_local_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "neuro.db"
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.execute("CREATE TABLE keep_me (value TEXT)")
                 conn.execute("INSERT INTO keep_me(value) VALUES ('live')")
             with self.assertRaises(FileExistsError):
                 restore_audit_export_bytes(self._archive(), path)
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 self.assertEqual(
                     conn.execute("SELECT value FROM keep_me").fetchone()[0],
                     "live",

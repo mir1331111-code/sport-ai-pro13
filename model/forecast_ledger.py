@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
+from storage.sqlite_session import sqlite_session
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -180,11 +180,8 @@ class ForecastLedger:
             if "market_context_json" not in snapshot_columns:
                 conn.execute("ALTER TABLE forecast_market_snapshots ADD COLUMN market_context_json TEXT")
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+    def _connect(self):
+        return sqlite_session(self.db_path, timeout=15, rows=True, foreign_keys=True)
 
     def record_market_snapshots(self, records: Iterable[Mapping[str, Any]]) -> int:
         """Append immutable full 1X2 observations linked to existing forecasts."""
@@ -617,10 +614,8 @@ class MarketForecastLedger:
             if "odds_received_at" not in columns:
                 conn.execute("ALTER TABLE market_forecasts ADD COLUMN odds_received_at TEXT")
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _connect(self):
+        return sqlite_session(self.db_path, timeout=15, rows=True)
 
     def record_recommendation(
         self, *, forecast_key: str, fixture_id: str, home_team: str, away_team: str,

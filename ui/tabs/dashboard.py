@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import sqlite3
+from storage.sqlite_session import sqlite_session
 from threading import Lock
 import unicodedata
 
@@ -691,7 +692,7 @@ def _form_predictions(games, now, ledger_rows):
         return []
     try:
         from model.team_form import predict_form, recent_results
-        with sqlite3.connect(DB_FILE) as conn:
+        with sqlite_session(DB_FILE) as conn:
             row = conn.execute("SELECT sha256 FROM user_datasets WHERE dataset_key=?",
                                ("custom_historical_match_rows",)).fetchone()
         if row:

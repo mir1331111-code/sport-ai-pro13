@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import tempfile
 from pathlib import Path
 import unittest
@@ -268,7 +269,7 @@ class ScanUIRecoveryTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = str(Path(temp_dir) / "scan.sqlite")
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
             with (
                 patch.object(scanner, "DB_FILE", db_path),

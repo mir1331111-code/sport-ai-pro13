@@ -1,7 +1,7 @@
 """Replay first views on a local database with its original historical import."""
 
 import json
-import sqlite3
+from storage.sqlite_session import sqlite_session
 from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime
@@ -47,7 +47,7 @@ def replay(path, now, *, market=False):
     ledger = ForecastLedger(path)
     rows = ledger.rows(model_version=BASE_VERSION, settled_only=True)
     by_id = {(r["fixture_id"], r["kickoff_at"]): r for r in rows}
-    with sqlite3.connect(path) as conn:
+    with sqlite_session(path) as conn:
         imported = datetime.fromisoformat(
             conn.execute(
                 "SELECT updated_at FROM user_datasets WHERE dataset_key=?",

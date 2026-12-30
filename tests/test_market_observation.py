@@ -1,5 +1,6 @@
 """Research-only cross-market observations: freeze and settle without wagering."""
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -45,7 +46,7 @@ class MarketObservationTests(unittest.TestCase):
         }
 
     def rows(self):
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             return c.execute("SELECT family,pick,odds,actual FROM market_observations ORDER BY family").fetchall()
 
     def test_exact_prices_and_first_immutable_observation(self):
@@ -56,7 +57,7 @@ class MarketObservationTests(unittest.TestCase):
         modified={**self.card,"over":.2,"total_market_odds":{"ТМ 2.5":2.2}}
         self.assertEqual(record([modified], self.db,now=self.now+timedelta(minutes=1)),0)
         self.assertEqual(self.rows(),rows)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             self.assertIsNone(c.execute("SELECT 1 FROM sqlite_master WHERE name='bets'").fetchone())
 
     def test_reschedule_does_not_duplicate_and_market_requires_exact_pair(self):
@@ -148,7 +149,7 @@ class MarketObservationTests(unittest.TestCase):
         record([other], self.db, now=self.now)
         settle_stat_observations(self.db, "test", now=aft+timedelta(hours=7), fetch=fetch, limit=1)
         self.assertEqual([call.args[0] for call in fetch.call_args_list], ["123", "456"])
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE market_observations SET actual=10, settled_at=kickoff_at WHERE family='corners'")
         corners = next(r for r in report(self.db, [], now=aft) if r["family"]=="corners")
         self.assertEqual(corners["settled"], 0)

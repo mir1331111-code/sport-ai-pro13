@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from storage.sqlite_session import sqlite_session
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -208,11 +209,8 @@ class ScanLedger:
                     "ALTER TABLE scan_run_fixtures ADD COLUMN quality_json TEXT NOT NULL DEFAULT '{}'"
                 )
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+    def _connect(self):
+        return sqlite_session(self.db_path, timeout=15, rows=True, foreign_keys=True)
 
     def start_run(
         self,

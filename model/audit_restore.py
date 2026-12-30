@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sqlite3
+from storage.sqlite_session import sqlite_session
 import tempfile
 import zipfile
 from datetime import datetime, timezone
@@ -75,7 +76,7 @@ def _require_list(payload: dict, field: str) -> list[dict]:
 
 
 def _ensure_sqlite_schema(path: Path) -> None:
-    with sqlite3.connect(str(path), timeout=15) as conn:
+    with sqlite_session(str(path), timeout=15) as conn:
         conn.executescript(sqlite_store.SCHEMA)
         columns = {
             str(row[1]) for row in conn.execute(
@@ -208,7 +209,7 @@ def restore_audit_export_bytes(
                     clean[json_column] = None
             forecast_rows.append(clean)
 
-        with sqlite3.connect(str(temporary), timeout=15) as conn:
+        with sqlite_session(str(temporary), timeout=15) as conn:
             conn.execute("PRAGMA foreign_keys=ON")
             with conn:
                 forecast_count = _insert_rows(
@@ -252,7 +253,7 @@ def restore_audit_export_bytes(
             )
             restored_datasets.append(saved_dataset)
 
-        with sqlite3.connect(str(temporary), timeout=15) as conn:
+        with sqlite_session(str(temporary), timeout=15) as conn:
             check = conn.execute("PRAGMA integrity_check").fetchone()
             if not check or str(check[0]).casefold() != "ok":
                 raise ValueError("restored audit SQLite failed integrity_check")

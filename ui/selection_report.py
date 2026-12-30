@@ -108,12 +108,12 @@ def render(entries, now):
     change = f"{sum(changes)/len(changes):+.2%}" if changes else "—"
     positive = [r for r in chosen if _ev(r) > 0]
     st.caption(f"Средний CLV {change} · покрытие {len(changes)} из {len(started)} начавшихся отобранных. "
-               f"Ожидают результата {len(pending)} · свыше 4 часов {len(late)}. "
+               f"Ждём результат по всем решениям · {len(pending)} · свыше 4 часов {len(late)}. "
                f"Из предстоящих отобранных с положительным ожиданием {len(positive)} из {len(chosen)}.")
     st.caption(f"Время обновления от поставщика есть у {sum(bool(r.get('provider')) for r in entries)} "
                f"из {len(entries)} решений. Для остальных известно только время получения.")
     if late:
-        st.warning(f"Нет подтверждённого FT через 4 часа после начала у {len(late)} матчей. "
+        st.warning(f"Матчей без подтверждённого FT спустя 4 часа после начала · {len(late)}. "
                    "Они остаются вне расчёта ROI до подтверждения результата.")
     with st.expander("Как читать цены и CLV"):
         st.write("Ожидание = вероятность × коэффициент при записи − 1. Это оценка модели. "

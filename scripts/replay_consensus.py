@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 from zoneinfo import ZoneInfo
-import sqlite3
+from storage.sqlite_session import sqlite_session
 
 from model.consensus_selection import BASE, MIN_PROBABILITY, favorite, replay, scores
 from model.forecast_ledger import ForecastLedger
@@ -40,7 +40,7 @@ def main():
         if args.database.suffix == ".gz":
             restore_sqlite_backup_bytes(args.database.read_bytes(), copy)
         else:
-            with sqlite3.connect(args.database.resolve().as_uri() + "?mode=ro", uri=True) as src, sqlite3.connect(copy) as dst:
+            with sqlite_session(args.database.resolve().as_uri() + "?mode=ro", uri=True) as src, sqlite_session(copy) as dst:
                 src.backup(dst)
         ledger = ForecastLedger(copy)
         rows = replay(ledger.rows(model_version=BASE), ledger.market_snapshot_rows(model_version=BASE),

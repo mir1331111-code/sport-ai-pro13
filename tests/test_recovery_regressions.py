@@ -236,6 +236,7 @@ class RecoveryRegressions(unittest.TestCase):
         tmp_path = self.tmp_path
         import hashlib
         import sqlite3
+        from contextlib import closing
         from storage.user_datasets import iter_user_dataset, save_user_dataset
         from storage.sqlite_json import pack_sqlite_json
 
@@ -244,7 +245,7 @@ class RecoveryRegressions(unittest.TestCase):
         rows = [{"HomeTeam": "Команда", "note": "],{}😀"} for _ in range(100)]
         first = save_user_dataset(key, rows, db_path=p)
         assert list(iter_user_dataset(key, db_path=p, expected_digest=first["sha256"])) == rows
-        with sqlite3.connect(p) as conn:
+        with closing(sqlite3.connect(p)) as conn, conn:
             payload = conn.execute("SELECT payload_json FROM user_datasets").fetchone()[0]
             conn.execute("UPDATE user_datasets SET payload_json=?",
                          (pack_sqlite_json(payload, max_bytes=1024**2),))
@@ -257,18 +258,18 @@ class RecoveryRegressions(unittest.TestCase):
             ('[{},]', 1), ('[{} {}]', 2), ('[{}] false', 1), ('[0]', 1),
             ('[{}]', 2), ('[{},{}]', 1), ('{}', 0), ('[', 0),
         ]:
-            with sqlite3.connect(p) as conn:
+            with closing(sqlite3.connect(p)) as conn, conn:
                 conn.execute("UPDATE user_datasets SET payload_json=?, row_count=?, sha256=?",
                              (payload, count, hashlib.sha256(payload.encode()).hexdigest()))
             with self.assertRaises(ValueError):
                 list(iter_user_dataset(key, db_path=p))
 
         payload = ' \r\n [ \t { "team": "x" } \n , {} ] \t'
-        with sqlite3.connect(p) as conn:
+        with closing(sqlite3.connect(p)) as conn, conn:
             conn.execute("UPDATE user_datasets SET payload_json=?, row_count=?, sha256=?",
                          (payload, 2, hashlib.sha256(payload.encode()).hexdigest()))
         assert list(iter_user_dataset(key, db_path=p)) == [{"team": "x"}, {}]
-        with sqlite3.connect(p) as conn:
+        with closing(sqlite3.connect(p)) as conn, conn:
             conn.execute("UPDATE user_datasets SET payload_json='[]'")
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             next(iter_user_dataset(key, db_path=p))

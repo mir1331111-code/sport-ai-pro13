@@ -9,7 +9,9 @@ import hashlib
 import json
 import logging
 import re
+from contextlib import contextmanager
 import sqlite3
+from storage.sqlite_session import sqlite_session
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
@@ -48,21 +50,21 @@ def pack_backup_user_datasets(connection: sqlite3.Connection) -> bool:
     return changed
 
 
-def _connect(db_path: str = DB_FILE) -> sqlite3.Connection:
-    connection = sqlite3.connect(db_path, timeout=20)
-    connection.row_factory = sqlite3.Row
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS user_datasets (
-            dataset_key TEXT PRIMARY KEY,
-            payload_json TEXT NOT NULL,
-            row_count INTEGER NOT NULL CHECK(row_count >= 0),
-            sha256 TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+@contextmanager
+def _connect(db_path: str = DB_FILE):
+    with sqlite_session(db_path, timeout=20, rows=True) as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_datasets (
+                dataset_key TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                row_count INTEGER NOT NULL CHECK(row_count >= 0),
+                sha256 TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    return connection
+        yield connection
 
 
 def _utf8_digest(payload: str) -> tuple[str, int]:

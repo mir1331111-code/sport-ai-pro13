@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 import sqlite3
+from storage.sqlite_session import sqlite_session
 import tempfile
 import zlib
 from contextlib import closing, contextmanager
@@ -355,7 +356,7 @@ def _database_has_user_rows(db_path: str | os.PathLike) -> bool:
         return False
     try:
         uri = path.resolve().as_uri() + "?mode=ro"
-        with sqlite3.connect(uri, uri=True, timeout=5) as conn:
+        with sqlite_session(uri, uri=True, timeout=5) as conn:
             tables = [
                 str(row[0]) for row in conn.execute(
                     "SELECT name FROM sqlite_master "
