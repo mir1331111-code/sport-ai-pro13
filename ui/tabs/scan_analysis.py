@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import streamlit as st
+from ui import scan_runtime
 
 from betting.scan_recommendations import _recheck_value_after_priority_context
 from config import LLM_PROVIDERS, MIN_FAVORITE_HISTORY, llm_provider_key_config
@@ -34,7 +35,7 @@ def analyze_shortlist(D, cards, engine, context_store, funnel_counts, matches_wi
     llm_prov = D.get("meta", {}).get(
         "llm_provider", "Groq (бесплатно, быстро)"
     )
-    llm_key = _provider_api_key(llm_prov)
+    llm_key = "" if scan_runtime.scheduled() else _provider_api_key(llm_prov)
     llm_provider_name = _provider_display_name(llm_prov)
     llm_model = D.get("meta", {}).get("llm_model", "")
     llm_done = 0
@@ -151,7 +152,7 @@ def analyze_shortlist(D, cards, engine, context_store, funnel_counts, matches_wi
                         "A": float(card.get("p2") or 0.0),
                     },
                     card.get("api_context") or {},
-                    model=st.session_state.get("_context_blender"),
+                    model=scan_runtime.state().get("_context_blender"),
                 )
                 if hasattr(engine, "match_stats"):
                     try:
@@ -190,7 +191,9 @@ def analyze_shortlist(D, cards, engine, context_store, funnel_counts, matches_wi
             if isinstance(_card, dict):
                 _card.pop("_value_recheck", None)
 
-        if not llm_key:
+        if scan_runtime.scheduled():
+            logs.append("Автоскан · платные разборы ИИ отключены.")
+        elif not llm_key:
             reason = (
                 f"Не задан ключ {llm_provider_key_config(llm_prov)['env']}."
             )

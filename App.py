@@ -222,7 +222,7 @@ def _configured_secret(*keys):
                     value = section.get(key, "")
                     if value:
                         return str(value).strip()
-                if section_name == "sstats":
+                if section_name == "sstats" and "SSTATS_API_KEY" in keys:
                     for alias in ("api_key", "key"):
                         value = section.get(alias, "")
                         if value:
@@ -236,11 +236,7 @@ def _api_key_default(storage_key, env_name, *secret_names):
         env_value = os.environ.get(str(candidate_name), "").strip()
         if env_value:
             return env_value
-    configured = (
-        _configured_secret(env_name, *secret_names, "api_key", "key")
-        if storage_key == "sstats_api_key"
-        else _configured_secret(env_name, *secret_names)
-    )
+    configured = _configured_secret(env_name, *secret_names)
     if configured:
         return configured
     return _saved_ui_secrets.get(storage_key, "")
@@ -358,7 +354,7 @@ def _validate_data(raw):
 # Streamlit Community Cloud local disks are ephemeral. If a private encrypted
 # Gist is configured, restore only when this local SQLite file has no user rows.
 # Existing local data is never overwritten by this automatic path.
-from ui import access
+from ui import access, auto_scan
 _admin = access.login()
 st.session_state["_guest_mode"] = not _admin
 
@@ -826,6 +822,7 @@ if _pending_terminal_navigation in TERMINAL_SECTIONS:
 
 # ==================== SIDEBAR NAVIGATION & SETTINGS ====================
 _maintenance_status()
+auto_scan.mount(_api_key_default, _configured_secret, D)
 if not _admin:
     st.sidebar.caption(f"Сборка · {APP_BUILD_ID}")
     st.session_state.data = {k: D[k] for k in ("cards", "scan_meta") if k in D}

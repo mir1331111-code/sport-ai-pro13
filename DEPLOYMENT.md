@@ -130,3 +130,11 @@ inside the server process from Streamlit Secrets, environment variables, or the
 local owner-only secret file. Leave the input empty to keep using that server-side
 key; type a new value only to replace it. A password field masks typed text visually,
 but its initial value must never be populated with a server-side secret.
+
+## Automatic scans
+
+The server launches a three-calendar-day scan every six hours from the start of the last successful scan (including manual scans). A live process checks the SQLite ledger every minute. Missed intervals coalesce into one run on wake-up. On failure the previous published cards stay available and the worker retries after 30 minutes. Manual and scheduled scans share a lock. Automatic runs do not place virtual bets or call LLM providers. They use server credentials and consume provider quotas, including SStats. The sidebar shows the next attempt in the application timezone.
+
+Auto mode starts when a server SStats key or a prior scan is available. Set the top-level Streamlit secret `SPORTAI_AUTO_SCAN = "off"` to disable it, or `SPORTAI_AUTO_SCAN = "on"` to run even on a fresh installation with public schedule sources only. For uninterrupted operation use an always-on single application process. Streamlit Community Cloud can suspend inactive apps. During suspension no background thread can run.
+
+The “База 65%+” dashboard filter uses the first timestamped base forecast for the exact kickoff. Current prices can change. This confidence subset has its own coverage and is independent of the prospective consensus experiment and portfolio.

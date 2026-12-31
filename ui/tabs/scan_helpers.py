@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial as bind
 
 import streamlit as st
+from ui import scan_runtime
 
 from config import DB_FILE, LLM_PROVIDERS, llm_provider_key_config, normalize_llm_provider
 from data.context_data import fixture_row_key
@@ -122,7 +123,9 @@ MARKET_FORECAST_DISPLAY_LIMIT = 20
 
 def _runtime_secret(session_key: str, *names: str) -> str:
     """Read credentials from the current password widget, environment, or Streamlit secrets."""
-    value = str(st.session_state.get(session_key, "") or "").strip()
+    value = str(scan_runtime.state().get(session_key, "") or "").strip()
+    if scan_runtime.scheduled():
+        return value
     if value:
         return value
     for name in names:
@@ -142,7 +145,7 @@ def _runtime_secret(session_key: str, *names: str) -> str:
                     value = str(section.get(name, "") or "").strip()
                     if value:
                         return value
-                if section_name == "sstats":
+                if section_name == "sstats" and "SSTATS_API_KEY" in names:
                     for alias in ("api_key", "key"):
                         value = str(section.get(alias, "") or "").strip()
                         if value:

@@ -14,6 +14,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import streamlit as st
+from ui import scan_runtime
 
 from config import (
     APP_VERSION, APP_BUILD_ID, LLM_PROVIDERS, DEFAULT_SCAN_HORIZON_DAYS, MAX_SCAN_HORIZON_DAYS,
@@ -120,19 +121,23 @@ def render(min_prob, kelly_frac, matrix_n, min_edge=0.03):
 
 def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, schedule_preview, custom_historical_rows):
     """Run a requested scan independently of Streamlit control rendering."""
-    st.session_state["_scan_in_progress"] = True
+    state = scan_runtime.state()
+    automatic = scan_runtime.scheduled()
+    state["_scan_in_progress"] = True
     explicit_history_refresh = bool(
-        st.session_state.pop("_scanner_force_history_refresh_next", False)
+        state.pop("_scanner_force_history_refresh_next", False)
     )
     explicit_team_history_refresh = bool(
-        st.session_state.pop("_scanner_team_history_refresh_next", False)
+        state.pop("_scanner_team_history_refresh_next", False)
     )
     logs = []
     try:
-        loader_ph = st.empty()
-        log_ph = st.empty()
+        loader_ph = None if automatic else st.empty()
+        log_ph = None if automatic else st.empty()
 
         def update_loader(text, pct, logs=None):
+            if automatic:
+                return
             loader_ph.markdown(
                 f"<div class='nbr-loader'><div class='nbr-ring'></div>"
                 f"<div class='nbr-text'><b>{html.escape(str(text))}</b>"
@@ -160,7 +165,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             date_from=today_date.isoformat(),
             date_to_inclusive=(today_date + timedelta(days=int(days) - 1)).isoformat(),
         )
-        st.session_state["_active_scan_run_id"] = scan_run_id
+        state["_active_scan_run_id"] = scan_run_id
         saved_fixture_snapshots = 0
         logs = [
             f"📦 Сборка {APP_BUILD_ID} · " + (
@@ -194,7 +199,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
         schedule.require_coverage(rows)
         try:
             live_schedule = save_scan_schedule(scan_run_id, datetime.now(scan_timezone), scan_fixtures)
-            _show_schedule_preview(schedule_preview, live_schedule)
+            if not automatic:
+                _show_schedule_preview(schedule_preview, live_schedule)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             logs.append(f"Расписание промежуточного этапа не сохранено: {type(exc).__name__}.")
 
@@ -267,13 +273,13 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                     )
                     custom_historical_rows = merged_history
                     if (merge_stats["added"] or merge_stats["enriched"]
-                            or st.session_state.get("_custom_historical_match_rows")):
-                        st.session_state["_custom_historical_match_rows"] = merged_history
+                            or state.get("_custom_historical_match_rows")):
+                        state["_custom_historical_match_rows"] = merged_history
                         saved_history = user_datasets.save_user_dataset(
                             "custom_historical_match_rows", merged_history,
                         )
-                        st.session_state["_custom_historical_match_sha256"] = saved_history["sha256"]
-                        st.session_state.pop("_custom_historical_match_rows", None)
+                        state["_custom_historical_match_sha256"] = saved_history["sha256"]
+                        state.pop("_custom_historical_match_rows", None)
                         logs.append(
                             "💾 Постоянный архив SStats FT сохранён в SQLite: "
                             f"{saved_history['row_count']} строк всего, "
@@ -538,7 +544,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             context_forecasts = context_probabilities(
                 {"H": P_decision["p1"], "D": P_decision["x"], "A": P_decision["p2"]},
                 api_context,
-                model=st.session_state.get("_context_blender"),
+                model=state.get("_context_blender"),
             )
             verdict["context_quality"] = context_quality
             if not context_quality["strong_value_eligible"] and verdict.get("is_action"):
@@ -1150,6 +1156,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                     f"{type(snapshot_exc).__name__}: {str(snapshot_exc)[:120]}"
                 )
 
+        if automatic and rows and not cards:
+            raise RuntimeError("No predictions for scheduled fixtures")
         if support_by_division:
             division_text = " · ".join(
                 f"{item['league']} [{code}]: "
@@ -1288,6 +1296,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             # SQLite backup is performed only after the complete scan, bets,
             # portfolio state and bank history have all been committed.
         except Exception as exc:
+            if automatic:
+                raise
             logs.append(f"⚠️ Журнал прогнозов ИИ недоступен: {type(exc).__name__}: {str(exc)[:120]}")
 
         # Автодобавление — только в виртуальный портфель, не в аккаунт букмекера.
@@ -1295,11 +1305,11 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
         candidates = []
         new_bets = []
         total_stake = 0.0
-        if auto_add and forecasts_saved:
+        if not automatic and auto_add and forecasts_saved:
             candidates = portfolio_candidates(cards, min_prob, scan_run_id)
         if candidates:
             D, new_bets = usage.add_portfolio_bets(D, candidates, event="scan")
-            st.session_state.data = D
+            state["data"] = D
             total_stake = sum(bet["stake"] for bet in new_bets)
             for bet in new_bets:
                 logs.append(
@@ -1358,6 +1368,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
         D2["report"] = logs
         D2["scan_meta"] = {
             "status": "completed",
+            "automatic": automatic,
             "partial_run": False,
             "scan_run_id": scan_run_id,
             "scan_started_at": scan_now.isoformat(),
@@ -1392,7 +1403,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             "src": unique_fixture_count, "found": matches_with_best,
             "added": len(new_bets), "frozen": total_stake, "llm": llm_done,
         }
-        st.session_state.data = publish_scan_results(
+        state["data"] = publish_scan_results(
             scan_ledger, scan_run_id, D2, timezone_name=getattr(scan_timezone, "key", "UTC"),
         )
 
@@ -1400,9 +1411,9 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
         # durable app-state row are committed to SQLite.
         try:
             _checkpoint_scan(final=True)
-            st.session_state["_sqlite_backup_status"] = maintenance.backup.status()
+            state["_sqlite_backup_status"] = maintenance.backup.status()
         except Exception as backup_exc:
-            st.session_state["_sqlite_backup_status"] = {
+            state["_sqlite_backup_status"] = {
                 "ok": False, "state": "backup_error",
                 "message": f"SQLite backup failed: {type(backup_exc).__name__}",
                 "checked_at": datetime.now().astimezone().isoformat(),
@@ -1419,6 +1430,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
         update_loader(
             f"✅ Готово! автодобавлено {len(new_bets)} ставок · 🤖 {llm_done} LLM",
             1.0, logs)
+        if automatic:
+            return True
         time.sleep(1.2)
         loader_ph.empty()
         log_ph.empty()
@@ -1432,7 +1445,7 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             else f"Сканирование прервано: {type(exc).__name__}."
         )
         _print_log(message)
-        active_run = str(st.session_state.get("_active_scan_run_id") or "")
+        active_run = str(state.get("_active_scan_run_id") or "")
         failed_run = {"scan_run_id": active_run}
         partial_cards = []
         if active_run:
@@ -1444,23 +1457,25 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
             except Exception as partial_exc:
                 _print_log(f"⚠️ Не удалось восстановить скан: {type(partial_exc).__name__}.")
         D2 = _failed_scan_state(
-            st.session_state.get("data") or D, message,
-            run=failed_run, recovered_cards=partial_cards, logs=logs, days=days,
+            state.get("data") or D, message,
+            run=failed_run, recovered_cards=[] if automatic else partial_cards, logs=logs, days=days,
         )
         if isinstance(exc, ScheduleUnavailable):
             D2["scan_failure"].update(
                 status="partial" if partial else "failed", source_status=exc.source_status,
                 attempted_at=datetime.now(app_timezone()).isoformat(), scan_run_id=active_run,
             )
-        st.session_state.data = D2
+        state["data"] = D2
         try:
-            saved = usage.set_local_data(D2, schedule_failure_only=isinstance(exc, ScheduleUnavailable))
+            saved = usage.set_local_data(D2, schedule_failure_only=automatic or isinstance(exc, ScheduleUnavailable))
             if isinstance(saved, dict):
-                st.session_state.data = saved["data"]
+                state["data"] = saved["data"]
             if saved and active_run and _runtime_secret("github_token_input", "GITHUB_TOKEN"):
                 _checkpoint_scan(final=True)
         except Exception as state_exc:
             _print_log(f"⚠️ Не удалось сохранить состояние скана: {type(state_exc).__name__}.")
+        if automatic:
+            return False
         st.rerun()
     except BaseException:
         # Streamlit navigation/stop signals bypass Exception. Preserve partial cards.
@@ -1471,8 +1486,8 @@ def _run_scan(D, days, min_prob, kelly_frac, matrix_n, min_edge, auto_add, sched
                 _print_log(f"Не удалось отметить прерывание: {type(exc).__name__}")
         raise
     finally:
-        st.session_state["_scan_in_progress"] = False
-        st.session_state.pop("_active_scan_run_id", None)
+        state["_scan_in_progress"] = False
+        state.pop("_active_scan_run_id", None)
     # A completed scan should land on the dashboard with the new results visible.
-    st.session_state["_pending_terminal_navigation_v16"] = "🏠 Дашборд"
+    state["_pending_terminal_navigation_v16"] = "🏠 Дашборд"
     st.rerun()

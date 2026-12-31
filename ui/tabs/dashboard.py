@@ -309,7 +309,7 @@ def _board_rows(fixtures, value_signals, now):
             "Форма": _board_favorite({OUTCOME_LABELS[k]: p for k, p in fixture["form_v1"].items()})
             if fixture.get("form_v1") else "—",
             "Источник": {"market": "Рынок" if len(fresh) == 3 else "Архив линии", "calibrated": "Калибровка", "rating": "Рейтинг", "paired": "Две модели",
-                         "context": "Контекст", "blend": "Смесь", "base": "Модель"}[display_source(fixture)],
+                         "context": "Контекст", "blend": "Смесь", "base": "База при записи" if fixture.get("frozen_base") else "Модель"}[display_source(fixture)],
             "Коэф.": quote["odds"] if quote else None,
             "Букмекер": quote["bookmaker"] if quote else "—",
             "Получено": _quote_time(fixture.get("quote_at"), now) if quote else "—",
@@ -1207,6 +1207,7 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
         st.caption(f"Только проверенные свежие коэффициенты от {BEST_BOARD_MIN_ODDS:.2f} на показанный исход.")
     categories = ranked if best_only else {
         "Сегодня": today, "Завтра": tomorrow,
+        selection_report.BASE_GROUP: selection_report.confident_forecasts(fixtures, ledger_rows, now),
         "С коэффициентами": {key: fixture for key, fixture in preferred.items() if fixture.get("fresh_quote_picks")},
         **ranked, "Все": preferred,
     }
@@ -1237,6 +1238,11 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
                 and item["pick"] == max(visible[key]["forecast"], key=visible[key]["forecast"].get)
                 and (visible[key]["quotes"].get(item["pick"]) or {}).get("odds") == item["odds"]
             }
+            if category == selection_report.BASE_GROUP:
+                st.caption("Первый прогноз из журнала 1X2 на все дни скана. Коэффициенты текущие. "
+                           "Фильтр по вероятности не проверяет прибыльность.")
+                selection_report.baseline_summary(ledger_rows, now)
+                shown_signals = {}
             if category == "Value 1X2":
                 shown_signals = {key: value_signals[key] for key in visible}
             if category == agreement_label:
@@ -1277,7 +1283,8 @@ def _render_schedule(fixtures, ledger_rows, now, refresh_quote_expires, *, best_
             with st.expander("Подробная таблица · все коэффициенты и прогнозы ИИ"):
                 selected = _select_board_match(visible, shown_signals, now, rows=rows)
             try:
-                record_board(ForecastLedger(DB_FILE), visible)
+                if category != selection_report.BASE_GROUP:
+                    record_board(ForecastLedger(DB_FILE), visible)
             except (OSError, sqlite3.Error):
                 st.warning("Не удалось сохранить показанные прогнозы для сравнения.")
         with st.expander("Анализ выбранной строки таблицы"):

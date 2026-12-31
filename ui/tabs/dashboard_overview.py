@@ -398,6 +398,7 @@ def _overview_match(fixture, ledger_rows, value_signal=None, *, form=None):
     prices = fixture["quotes"]
     fresh = fixture.get("fresh_quote_picks", ())
     kind = (
+        "Первый прогноз базовой модели" if fixture.get("frozen_base") else
         "Оценка по рынку · архивная линия" if fixture["market_only"] and len(fresh) != 3 else
         "Линия без маржи · отбор 75%" if fixture.get("selected_market_forecast") else
         "Проверенная линия без маржи" if fixture.get("display_source") == "market" else

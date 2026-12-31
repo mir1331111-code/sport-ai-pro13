@@ -6,12 +6,49 @@ import streamlit as st
 from config import BEST_BOARD_MIN_ODDS
 from model.consensus_selection import MIN_PROBABILITY, favorite, scores
 from model.forecast_quality import verified_results
+from model.independent_forecasts import _observed_time, _valid_probabilities
 
 PICKS = {"H": "П1", "D": "X", "A": "П2"}
 REASONS = {"selected": "Отобран", "probability": "Ниже 65%", "spread": "Разброс цен",
            "agreement": "Нет согласия", "movement": "Линия против"}
 METHODS = {"base": "Базовая модель", "calibrated": "После калибровки",
            "market": "Букмекеры без маржи", "blend": "Новый расчёт"}
+
+
+BASE_GROUP = "База 65%+"
+
+
+def confident_forecasts(fixtures, rows, now):
+    """Use exactly the original probabilities scored in the verified baseline."""
+    by_match = {}
+    for row in rows:
+        if not row.get("timing_verified") or row.get("result") or not row.get("fixture_id"):
+            continue
+        kickoff = _observed_time(row.get("kickoff_at"))
+        if not kickoff or kickoff <= now:
+            continue
+        ready, saved = (_observed_time(row.get(k)) for k in ("forecast_at", "created_at"))
+        if ready and saved and ready <= saved <= now:
+            key = row["fixture_id"], kickoff
+            if key not in by_match or by_match[key][0] > saved:
+                by_match[key] = saved, ready, row
+    selected = {}
+    for key, fixture in fixtures.items():
+        card = fixture["card"]
+        identity = card.get("forecast_fixture_id") or card.get("fixture_id")
+        frozen = by_match.get((identity, fixture["kickoff"]))
+        if not frozen:
+            continue
+        _, ready, row = frozen
+        probabilities = _valid_probabilities(row.get("probabilities"))
+        if probabilities and max(probabilities.values()) >= MIN_PROBABILITY:
+            selected[key] = {
+                **fixture, "forecast": {PICKS[k]: probabilities[k] for k in PICKS},
+                "market_only": False, "display_source": "base", "forecast_model_weight": None,
+                "calculated_at": ready, "context_adjusted": False, "context_model_used": None,
+                "model_for_audit": probabilities, "frozen_base": True,
+            }
+    return dict(sorted(selected.items(), key=lambda pair: -max(pair[1]["forecast"].values())))
 
 
 def baseline_summary(rows, now):

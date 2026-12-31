@@ -12,6 +12,7 @@ import time
 from datetime import datetime, timedelta
 
 import streamlit as st
+from ui import scan_runtime
 
 from config import (
     APP_VERSION, DATA_VERSION, DIV_NAMES, DIV_TO_TSDB, DISK_CACHE_DIR,
@@ -156,7 +157,7 @@ def _promote_stable_engine_cache(candidate, stable_key, logs=None):
         shared.setdefault("engines", {})[stable_key] = candidate
     try:
         stable_session_key = f"_trained_engine_{stable_key}"
-        st.session_state[stable_session_key] = candidate
+        scan_runtime.state()[stable_session_key] = candidate
     except Exception:
         pass
     try:
@@ -990,7 +991,7 @@ def has_cached_engine(
             return True
 
         try:
-            candidate = st.session_state.get(f"_trained_engine_{key}")
+            candidate = scan_runtime.state().get(f"_trained_engine_{key}")
         except Exception:
             candidate = None
         if (
@@ -1022,7 +1023,7 @@ def has_cached_engine(
             with guard:
                 shared.setdefault("engines", {})[key] = candidate
             try:
-                st.session_state[f"_trained_engine_{key}"] = candidate
+                scan_runtime.state()[f"_trained_engine_{key}"] = candidate
             except Exception:
                 pass
             if key != stable_key:
@@ -1184,7 +1185,7 @@ def _load_engine(
             with stable_guard:
                 shared_stable.setdefault("engines", {})[stable_key] = engine
             try:
-                st.session_state[stable_session_key] = engine
+                scan_runtime.state()[stable_session_key] = engine
             except Exception:
                 pass
             logs.append(
@@ -1226,7 +1227,7 @@ def _load_engine(
 
     update_loader("🔎 Проверяю кэш модели по отпечатку истории и xG...", 0.20, logs)
     try:
-        session_engine = st.session_state.get(session_key)
+        session_engine = scan_runtime.state().get(session_key)
         if (session_engine is not None
                 and hasattr(session_engine, "match_stats")
                 and getattr(session_engine, "trained_n", 0) > 0):
@@ -1255,7 +1256,7 @@ def _load_engine(
     cached = _cached_engine()
     if cached is not None:
         try:
-            st.session_state[session_key] = cached
+            scan_runtime.state()[session_key] = cached
         except Exception:
             pass
         logs.append(
@@ -1273,7 +1274,7 @@ def _load_engine(
         cached = _cached_engine()
         if cached is not None:
             try:
-                st.session_state[session_key] = cached
+                scan_runtime.state()[session_key] = cached
             except Exception:
                 pass
             logs.append(
@@ -1300,7 +1301,7 @@ def _load_engine(
         cached = _cached_engine()
         if cached is not None:
             try:
-                st.session_state[session_key] = cached
+                scan_runtime.state()[session_key] = cached
             except Exception:
                 pass
             logs.append(
@@ -1326,7 +1327,7 @@ def _load_engine(
                     with guard:
                         shared.setdefault("engines", {})[cache_key] = cached_engine
                     try:
-                        st.session_state[session_key] = cached_engine
+                        scan_runtime.state()[session_key] = cached_engine
                     except Exception:
                         pass
                     logs.append(
@@ -1364,8 +1365,8 @@ def _load_engine(
             shared.setdefault("engines", {})[cache_key] = engine
             shared.setdefault("engines", {})[stable_key] = engine
         try:
-            st.session_state[session_key] = engine
-            st.session_state[stable_session_key] = engine
+            scan_runtime.state()[session_key] = engine
+            scan_runtime.state()[stable_session_key] = engine
         except Exception:
             pass
         return engine
