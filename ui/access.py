@@ -83,6 +83,7 @@ def login():
         st.rerun()
     password = _password()
     st.sidebar.caption("Sport AI · Только просмотр")
+    st.space(60)  # Keep the first guest control below the fixed Streamlit toolbar.
     if _pass_active():
         _file_login(password)
     if password:
