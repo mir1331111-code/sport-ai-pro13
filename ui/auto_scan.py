@@ -86,8 +86,28 @@ class Scheduler:
             timer.wait(60)
 
 
+def _published(meta, now):
+    if meta.get("status") != "completed" or meta.get("partial_run"):
+        return None
+    try:
+        stamp = datetime.fromisoformat(meta["scan_completed_at"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    if stamp.tzinfo is None or stamp > now:
+        return None
+    return stamp.astimezone(now.tzinfo)
+
+
 def mount(key, secret, data):
     global _worker
+    now = datetime.now(app_timezone())
+    published = _published(data.get("scan_meta") or {}, now)
+    if published:
+        message = f"Последний успешный скан · {published:%d.%m %H:%M %Z}"
+        if now.timestamp() - published.timestamp() > (INTERVAL + RETRY).total_seconds():
+            st.sidebar.warning(message + " · расписание устарело")
+        else:
+            st.sidebar.caption(message)
     settings = {
         "sstats_api_key_input": key("sstats_api_key", "SSTATS_API_KEY", "sstats_api_key"),
         "fdorg_token_input": key("fdorg_token", "FDORG_TOKEN", "fdorg_token"),

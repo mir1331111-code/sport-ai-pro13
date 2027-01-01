@@ -27,6 +27,13 @@ class ScheduledScanTests(unittest.TestCase):
         self.now = datetime.now(timezone.utc)
         self.worker = auto_scan.Scheduler({"sstats_api_key_input": "test"})
 
+    def test_only_completed_published_snapshot_has_timestamp(self):
+        meta = {"scan_completed_at": self.now.isoformat(), "status": "completed"}
+        self.assertEqual(auto_scan._published(meta, self.now), self.now)
+        for override in ({"partial_run": True}, {"status": "failed"}, {"scan_completed_at": "bad"},
+                         {"scan_completed_at": (self.now + timedelta(hours=1)).isoformat()}):
+            self.assertIsNone(auto_scan._published({**meta, **override}, self.now))
+
     def test_deadline_restart_and_manual_lock(self):
         ScanLedger(self.path).record_run("manual", metadata={
             "scan_started_at": self.now.isoformat(), "scan_completed_at": self.now.isoformat(),
