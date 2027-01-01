@@ -1,0 +1,28 @@
+name: Scheduled scan and price check
+on:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/scan.yml', 'scripts/scheduled_check.cjs']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduled-scan
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'mir1331111-code/sport-ai-pro13' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
+      - name: Check due work and confirm recent price collection cycle
+        run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" CHROME="$(which google-chrome)" node scripts/scheduled_check.cjs

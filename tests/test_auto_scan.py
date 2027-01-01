@@ -98,3 +98,27 @@ class ScheduledScanTests(unittest.TestCase):
         self.assertFalse(group([later, dict(row, probabilities={"H": .55, "D": .25, "A": .20})]))
         self.assertFalse(group([dict(row, timing_verified=False)]))
         self.assertFalse(group([dict(row, kickoff_at=(kickoff + timedelta(minutes=1)).isoformat())]))
+
+
+class ExternalCheckTests(unittest.TestCase):
+    def test_job_waits_for_due_work_and_reports_failure(self):
+        now = datetime.now(timezone.utc)
+        worker = Mock()
+        with patch.object(sqlite_store, "SQLITE_BOOT_OK", True):
+            for state, due, expected in (
+                ("waiting", None, "pending"), ("waiting", now, "pending"),
+                ("running", None, "pending"), ("error", now + auto_scan.RETRY, "failed"),
+                ("waiting", now + auto_scan.INTERVAL, "ready"),
+            ):
+                worker.status = state, due, None
+                self.assertEqual(auto_scan.scheduler_health(worker, now), expected)
+
+    def test_prices_require_recent_successful_cycle(self):
+        from model import trial_prices
+        now = datetime.now(timezone.utc)
+        worker = Mock(status="idle", last=now)
+        with patch.dict(trial_prices._collectors, {"test": worker}):
+            self.assertEqual(trial_prices.cycle_health("test", now), "ready")
+            self.assertEqual(trial_prices.cycle_health("test", now + timedelta(minutes=3)), "pending")
+            worker.status = "HTTP 429"
+            self.assertEqual(trial_prices.cycle_health("test", now), "failed")

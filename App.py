@@ -823,6 +823,9 @@ if _pending_terminal_navigation in TERMINAL_SECTIONS:
 # ==================== SIDEBAR NAVIGATION & SETTINGS ====================
 _maintenance_status()
 auto_scan.mount(_api_key_default, _configured_secret, D)
+if st.query_params.get("sportai_job") == "schedule":
+    auto_scan.scheduled_check()
+    st.stop()
 if not _admin:
     st.sidebar.caption(f"Сборка · {APP_BUILD_ID}")
     st.session_state.data = {k: D[k] for k in ("cards", "scan_meta") if k in D}

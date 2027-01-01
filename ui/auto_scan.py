@@ -50,6 +50,7 @@ def _execute(settings):
 class Scheduler:
     def __init__(self, settings):
         self.settings = settings
+        self.wake = threading.Event()
         self.retry = None
         self.status = ("waiting", None, None)
         self.thread = threading.Thread(target=self.run, daemon=True, name="sportai-six-hour-scan")
@@ -80,10 +81,10 @@ class Scheduler:
         self.status = ("error", self.retry, revision)
 
     def run(self):
-        timer = threading.Event()
         while True:
+            self.wake.clear()
             self.tick(datetime.now(timezone.utc))
-            timer.wait(60)
+            self.wake.wait(60)
 
 
 def _published(meta, now):
@@ -151,3 +152,32 @@ def _show_status():
         st.warning("Скан не завершён. " + label)
     else:
         st.caption(label)
+
+def scheduled_check():
+    # A guest may wake the normal scheduler, never override its deadline or retry lock.
+    if _worker and _worker.settings:
+        state, due, _ = _worker.status
+        if state != "running" and due and due <= datetime.now(timezone.utc):
+            _worker.wake.set()
+    _check_result()
+
+
+@st.fragment(run_every="5s")
+def _check_result():
+    from model.trial_prices import cycle_health
+
+    now = datetime.now(timezone.utc)
+    result = scheduler_health(_worker, now)
+    prices = cycle_health(DB_FILE, now)
+    st.text(f"SPORTAI_JOB scan={result} prices={prices}")
+
+
+def scheduler_health(worker, now):
+    if not worker or not worker.settings or not worker.thread.is_alive() or not sqlite_store.SQLITE_BOOT_OK:
+        return "disabled"
+    state, due, _ = worker.status
+    if state == "error" and due and due > now:
+        return "failed"
+    if state == "waiting" and due and now < due <= now + INTERVAL:
+        return "ready"
+    return "pending"

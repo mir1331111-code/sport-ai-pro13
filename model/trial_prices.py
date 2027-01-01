@@ -238,3 +238,15 @@ def health(path):
     if not worker.last:
         return "Запуск фоновой проверки цен…"
     return f"Фоновая проверка цен · последний цикл {worker.last:%H:%M:%S} UTC"
+
+
+def cycle_health(path, now):
+    """Report a recent worker cycle, never imply that a quote was available."""
+    worker = _collectors.get(str(path))
+    if not worker or not worker.key or not worker.thread.is_alive():
+        return "disabled"
+    if worker.status in PROVIDER_BLOCKS or worker.status == "error":
+        return "failed"
+    if not worker.last or not timedelta(0) <= now - worker.last <= timedelta(seconds=120):
+        return "pending"
+    return "ready"

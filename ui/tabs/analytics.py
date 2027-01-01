@@ -772,6 +772,17 @@ def _render_selective_ensemble(ledger, model_version):
         st.caption("25% базовой модели и 75% рейтинга по прошлым линиям. "
                    "Пять ведущих лиг, одинаковая достаточная история команд; "
                    "фиксированный отбор при вероятности от 65%. Ставки и прогнозы на экране не меняются.")
+        archive = Path(__file__).resolve().parents[2] / "docs/ratings/selective-economics-2027-01-01.json"
+        if archive.is_file():
+            historical = json.loads(archive.read_text(encoding="utf-8"))["holdout_economics"]["pooled"]
+            low, high = historical["roi_interval_95"]
+            st.caption(
+                f"Архив Bet365 · 2025/26 — 23.12.2026 · по 1 ед. · с ценой {historical['priced']}/{historical['selected']} · "
+                f"прибыль {historical['profit_units']:+.2f} ед. · ROI {historical['roi']:+.2%} "
+                f"(95% от {low:+.2%} до {high:+.2%}). Средний коэффициент выигрышей "
+                f"{historical['mean_winning_odds']:.3f}, для безубыточности {historical['break_even_winning_odds']:.3f}. "
+                "Время получения цены неизвестно. Ниже отдельно показаны новые прогнозы."
+            )
         report = evaluate_candidate(ledger, model_version, SELECTIVE_ENSEMBLE_VERSION,
                                     as_of=datetime.now(timezone.utc), minimum=ENSEMBLE_THRESHOLD)
         subset = report["selected"]
