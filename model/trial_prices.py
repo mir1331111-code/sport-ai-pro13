@@ -86,23 +86,43 @@ def collect(ledger, api_key, attempts, *, clock=utcnow, fetch=sstats_timed_1x2, 
     events = _events(cards)
     status = "no_fixture"
     checked = 0
+    checks = []
+
+    def note(reason, requested=True):
+        checks.append((VERSION, fixture, minutes, now.isoformat(), reason, int(requested)))
+
     for key in tasks:
         fixture, minutes = key
         row, kickoff, d = pending[key]
         mapping = events.get((fixture, kickoff), {})
-        if len(mapping) != 1 or slot(kickoff, clock()) != minutes:
+        if len(mapping) != 1:
+            note("ambiguous" if mapping else "no_fixture", False)
+            continue
+        if slot(kickoff, clock()) != minutes:
+            note("expired", False)
             continue
         event, card = next(iter(mapping.items()))
         if checked >= 5:
-            break
+            note("queue", False)
+            continue
         checked += 1
         count = attempts[key][1] if key in attempts else 0
         attempts[key] = kickoff, count + 1, now + timedelta(seconds=45 * (count + 1))
-        quote, status = fetch(event, api_key, received_since=kickoff - minutes * MINUTE, reference_lines=(
-            card.get("one_x_two_diagnostics") or {}).get("complete_lines") or ())
+        # A failed first check can cache a stale/empty response for the entire slot.
+        since = now if count else kickoff - minutes * MINUTE
+        try:
+            quote, status = fetch(event, api_key, received_since=since, reference_lines=(
+                card.get("one_x_two_diagnostics") or {}).get("complete_lines") or ())
+        except Exception as exc:
+            logging.warning("Timed price request: %s", type(exc).__name__)
+            quote, status = None, "provider_error"
         if status in PROVIDER_BLOCKS:
-            return status
+            note(status)
+            for other in tasks[tasks.index(key) + 1:]:
+                checks.append((VERSION, *other, now.isoformat(), "blocked", 0))
+            break
         if not quote:
+            note(status)
             continue
         received = _observed_time(quote.get("odds_received_at"))
         updated = _observed_time(quote.get("odds_provider_updated_at"))
@@ -113,8 +133,10 @@ def collect(ledger, api_key, attempts, *, clock=utcnow, fetch=sstats_timed_1x2, 
         if received and received < kickoff - minutes * MINUTE:
             # A shared five-minute SStats cache can still contain a prior window.
             status = "cached"
+            note(status)
             continue
         if not price or not updated or not received or slot(kickoff, received) != minutes:
+            note("no_timestamp" if not updated or not received else "wrong_book" if not price else "expired")
             status = "no_comparable_price"
             continue
         with ledger._connect() as conn:
@@ -122,9 +144,10 @@ def collect(ledger, api_key, attempts, *, clock=utcnow, fetch=sstats_timed_1x2, 
             stamp = clock().astimezone(timezone.utc)
             if not (_observed_time(row["recorded_at"]) < updated and stamp < kickoff
                     and fresh_quote(received, stamp, updated) and kickoff - updated <= (minutes + 5) * MINUTE):
+                note("expired" if stamp >= kickoff else "stale")
                 status = "stale"
                 continue
-            conn.execute("""
+            cursor = conn.execute("""
                 INSERT INTO trial_prices(version,fixture_id,kickoff_at,minutes,bookmaker,pick,price,
                                          updated_at,received_at,saved_at)
                 SELECT t.version,t.fixture_id,t.kickoff_at,?,?,?,?,?,?,? FROM consensus_trials t
@@ -134,7 +157,18 @@ def collect(ledger, api_key, attempts, *, clock=utcnow, fetch=sstats_timed_1x2, 
                 ON CONFLICT DO NOTHING
             """, (minutes, d["bookmaker"], d["pick"], price, updated.isoformat(), received.isoformat(),
                   stamp.isoformat(), VERSION, fixture, row["payload"], kickoff.isoformat()))
-            status = "saved"
+            status = "saved" if cursor.rowcount else "changed"
+            note(status)
+    if checks:
+        with ledger._connect() as conn:
+            conn.executemany("""
+                INSERT INTO trial_price_checks(version,fixture_id,minutes,checked_at,reason,requests)
+                VALUES (?,?,?,?,?,?)
+                ON CONFLICT(version,fixture_id,minutes) DO UPDATE SET
+                    checked_at=excluded.checked_at, reason=excluded.reason,
+                    requests=trial_price_checks.requests+excluded.requests
+                WHERE excluded.requests>0 OR trial_price_checks.requests=0
+            """, checks)
     return status
 
 
@@ -145,6 +179,10 @@ def enrich(ledger, entries, now):
         return
     with ledger._connect() as conn:
         rows = conn.execute("SELECT * FROM trial_prices WHERE version=?", (VERSION,)).fetchall()
+        for check in conn.execute("SELECT * FROM trial_price_checks WHERE version=?", (VERSION,)):
+            entry = selected.get(check["fixture_id"])
+            if entry and _observed_time(check["checked_at"]) <= now:
+                entry.setdefault("price_checks", {})[check["minutes"]] = (check["reason"], check["requests"])
         # Ordinary scans can have a newer price than the scheduled request.
         snapshots = conn.execute("""
             SELECT t.fixture_id,s.kickoff_at,s.odds_received_at,s.recorded_at,s.market_context_json

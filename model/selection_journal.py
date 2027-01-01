@@ -6,6 +6,7 @@ import json
 
 from betting.market_consensus import bookmaker_lines, fresh_quote
 from data.fixture_time import fixture_kickoff_local
+from model.paper_edge import freeze
 from model.consensus_selection import (
     BASE, VERSION, LOOKBACK, WINDOW, Calibration, decide, observation, saved_observation,
 )
@@ -102,6 +103,8 @@ def record(ledger, cards, *, rows=None, updates=None, timezone_name=None, clock=
     for key, item in pending.items():
         opening = item["kickoff"] - now > WINDOW
         payload = _opening(item) if opening else decide(item, references.get(key), calibration)
+        if not opening:
+            payload["edge_trial"] = freeze(payload)
         prepared.append((item, "opening" if opening else "decision",
                          json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))))
 

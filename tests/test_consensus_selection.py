@@ -76,6 +76,27 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(fail(270), "idle")
         self.assertEqual(fail(300), "idle")
 
+    def test_trial_and_retry_diagnostics_survive_reload(self):
+        from model.trial_prices import collect, enrich
+        from model.paper_edge import VERSION
+        self.save(self.at, self.card(self.at))
+        original = self.read(self.at)[0]["edge_trial"]
+        self.assertEqual(original["version"], VERSION)
+        stamp = self.kickoff - timedelta(minutes=5)
+        attempts, cutoffs = {}, []
+        def fetch(*args, **kwargs):
+            cutoffs.append(kwargs["received_since"])
+            return None, "no_timestamp"
+        for offset in (0, 45):
+            collect(self.ledger, "test", attempts, clock=lambda: stamp + timedelta(seconds=offset),
+                    cards=[dict(self.card(stamp), sstats_event_id="12345678")], fetch=fetch)
+        self.assertEqual(cutoffs, [stamp, stamp + timedelta(seconds=45)])
+        entries = self.read(self.kickoff)
+        enrich(self.ledger, entries, self.kickoff)
+        self.assertEqual(entries[0]["price_checks"][5], ("no_timestamp", 2))
+        self.assertEqual(entries[0]["edge_trial"], original)
+        self.assertNotIn("clv", entries[0])
+
     def test_four_price_windows_and_immutable_trial(self):
         from model.trial_prices import enrich
         self.save(self.at, self.card(self.at))

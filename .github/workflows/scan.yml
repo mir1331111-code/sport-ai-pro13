@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/scan.yml', 'scripts/scheduled_check.cjs']
+    paths: ['.github/workflows/scan.yml', 'scripts/scheduled_check.cjs', 'model/trial_prices.py', 'ui/auto_scan.py']
 
 permissions:
   contents: read

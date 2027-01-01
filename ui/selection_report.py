@@ -104,7 +104,7 @@ def _comparison(entries):
     for group, items, methods in (
         ("Вся проверка", settled, METHODS),
         ("Отобранные", selected, ("base", "market", "blend")),
-        ("Отбор с ожиданием > 0 · эксперимент", [e for e in selected if _ev(e) > 0], ("blend",)),
+        ("Ожидание > 0 · включая старые решения", [e for e in selected if _ev(e) > 0], ("blend",)),
         ("База от 65%", strong, ("base",)),
         (f"Отбор от {BEST_BOARD_MIN_ODDS:.2f}", priced, ("blend",)),
     ):
@@ -152,6 +152,8 @@ def render(entries, now):
     if late:
         st.warning(f"Матчей без подтверждённого FT спустя 4 часа после начала · {len(late)}. "
                    "Они остаются вне расчёта ROI до подтверждения результата.")
+    from ui import paper_edge
+    paper_edge.render(entries, now)
     with st.expander("Как читать цены и CLV"):
         st.write("Ожидание = вероятность × коэффициент при записи − 1. Это оценка модели. "
                  "Отдельная группа с ожиданием выше нуля не меняет отбор и портфель. "
